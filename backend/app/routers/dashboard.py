@@ -33,9 +33,13 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     obls = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == t,
                                                        ObligationInstance.record_to_seq.is_(None))).scalars().all()
     latest = _latest_snapshots(db, t)
-    uncertain = dict(db.execute(select(ApplicabilityEvaluation.entity_id, func.count()).where(
-        ApplicabilityEvaluation.tenant_id == t, ApplicabilityEvaluation.outcome == "UNCERTAIN")
-        .group_by(ApplicabilityEvaluation.entity_id)).all())
+    # UNCERTAIN applicability (STA-REQ-031) is each subject and definition whose latest evaluation is UNCERTAIN, counted
+    # once, from the same latest evaluations as applicability_outcomes below; never every UNCERTAIN evaluation recorded.
+    evaluations = _latest_evaluations(db, t)
+    uncertain: dict[str | None, int] = {}
+    for ev in evaluations:
+        if ev.outcome == "UNCERTAIN":
+            uncertain[ev.entity_id] = uncertain.get(ev.entity_id, 0) + 1
     ents = db.execute(select(LegalEntity).where(LegalEntity.tenant_id == t)).scalars().all()
     by_entity = []
     totals = {"PROVEN": 0, "NOT_PROVEN": 0, "FAILING": 0, "REQUIRES_REVIEW": 0, "NO_SNAPSHOT": 0}
@@ -70,7 +74,10 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         .where(ObligationOccurrence.tenant_id == t, ObligationOccurrence.fulfilled_at.is_(None))).all()
         if lineage in adopted_lineages]
     return {
-        "as_of": {**current_watermark(db), "valid_at": now},
+        # ZA-TIM-001 §03 / §16: the operational dashboard answers "What is the current obligation state?" in the CURRENT
+        # perspective (valid_at now, known_at the latest committed watermark), echoing both resolved values and the
+        # perspective; each derived state names its own source and its coordinates in `provenance`.
+        "as_of": {**current_watermark(db), "valid_at": now, "perspective": "CURRENT"},
         "denominator_rule": "Counts cover ADOPTED applicable obligations for the tenant; UNCERTAIN applicability is reported separately, never silently excluded.",
         "assurance_totals": totals, "by_entity": by_entity,
         "determinations": {s: sum(1 for d in dets if d.state == s) for s in ("PROPOSED", "IN_REVIEW", "ADOPTED", "REJECTED")}
@@ -87,8 +94,42 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
                                                               for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}},
         "connectors": [{"name": c.name, "certification": c.certification, "release": c.release_availability,
                         "runtime_health": c.runtime_health} for c in db.execute(select(ConnectorDefinition)).scalars()],
-        **_trends(db, t, arts, obls, latest),
+        **_trends(db, t, arts, obls, latest, evaluations),
         "language_note": "Assure reports evidential states against named requirement versions and periods — never an unqualified compliance claim.",
+        "provenance": _provenance(obls, latest, evaluations),
+    }
+
+
+def _provenance(obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot], evaluations: list) -> dict:
+    """The authoritative records the derived states above were computed from (ZA-STA-001 STA-REQ-028: "Current-state
+    caches MUST reference the authoritative immutable evaluation/snapshot ID and watermark and MUST NOT become independent
+    authority"; §12 "carries its ID/watermark"; ZA-TIM-001 TIM-REQ-030: the temporal model's own coordinates, no local
+    "as of"). Read from exactly the rows the figures used, so every reference is the record behind a displayed state:
+
+      * assurance_states: one entry per current obligation (obligations[].state / period / period_split_pct, and, for the
+        ADOPTED ones, by_entity[].assurance_counts and assurance_totals): its latest snapshot (_latest_snapshots) with
+        the snapshot's ID, record cutoff (its knowledge watermark, a record_seq of this cell), stored perspective, valid
+        period and creation time, or null with state null when it has none (counted NO_SNAPSHOT when ADOPTED).
+      * applicability_outcomes: the latest evaluation of each subject and obligation definition (_latest_evaluations),
+        which applicability_outcomes counts and by_entity[].uncertain_evaluations counts when UNCERTAIN, with its ID,
+        effective instant (valid time), record cutoff and own record_seq.
+
+    Nothing is inferred: a value the record does not hold is not shown (a snapshot stores its cutoff as a sequence, not as
+    a recorded_at). Ordered by lineage, and by subject then definition."""
+    def snapshot_ref(s: AssuranceSnapshot | None) -> dict | None:
+        return None if s is None else {
+            "snapshot_id": s.snapshot_id, "record_cutoff_seq": s.record_cutoff_seq, "perspective": s.perspective,
+            "period_from": s.period_from, "period_to": s.period_to, "created_at": s.created_at}
+    return {
+        "assurance_states": [{"obligation_lineage_id": o.lineage_id, "entity_id": o.entity_id, "lifecycle": o.lifecycle,
+                              "state": latest[o.lineage_id].state if o.lineage_id in latest else None,
+                              "snapshot": snapshot_ref(latest.get(o.lineage_id))}
+                             for o in sorted(obls, key=lambda o: (o.lineage_id, o.revision_id))],
+        "applicability_outcomes": [{"evaluation_id": ev.evaluation_id, "subject_id": ev.subject_id,
+                                    "obligation_definition_id": ev.obligation_definition_id, "entity_id": ev.entity_id,
+                                    "outcome": ev.outcome, "effective_at": ev.effective_at,
+                                    "record_cutoff_seq": ev.record_cutoff_seq, "record_seq": ev.record_seq}
+                                   for ev in evaluations],
     }
 
 
@@ -101,11 +142,36 @@ def attention(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
             "open_fact_requests": db.query(FactRequest).filter(*_open_fact_requests(t)).count()}
 
 
+def _latest_evaluations(db, t: str) -> list:
+    """The latest evaluation of each subject and obligation definition of the tenant (its ID, subject, definition,
+    entity, outcome, effective_at, record cutoff and record_seq), from one query that returns those rows only, ordered
+    by subject then definition.
+
+    The latest is the evaluation made with the newest knowledge, ordered exactly as engines/applicability.latest_evaluation
+    orders it for the determination, the fact-change impact and the rule-publication impact: the highest record cutoff,
+    then the highest record_seq (each persisted evaluation takes its own value from the cell's record sequence, so there is
+    no tie). An evaluation requested later at an earlier record cutoff is history ("what did Assure know then?",
+    TIM-REQ-006), never the current applicability."""
+    rank = func.row_number().over(
+        partition_by=(ApplicabilityEvaluation.subject_id, ApplicabilityEvaluation.obligation_definition_id),
+        order_by=(ApplicabilityEvaluation.record_cutoff_seq.desc(), ApplicabilityEvaluation.record_seq.desc()))
+    E = ApplicabilityEvaluation
+    ranked = select(E.evaluation_id, E.subject_id, E.obligation_definition_id, E.entity_id, E.outcome, E.effective_at,
+                    E.record_cutoff_seq, E.record_seq, rank.label("latest_rank")).where(E.tenant_id == t).subquery()
+    return db.execute(select(ranked.c.evaluation_id, ranked.c.subject_id, ranked.c.obligation_definition_id,
+                             ranked.c.entity_id, ranked.c.outcome, ranked.c.effective_at, ranked.c.record_cutoff_seq,
+                             ranked.c.record_seq).where(ranked.c.latest_rank == 1)
+                      .order_by(ranked.c.subject_id, ranked.c.obligation_definition_id)).all()
+
+
 def _latest_snapshots(db, t: str) -> dict[str, AssuranceSnapshot]:
-    """Each obligation lineage's newest assurance snapshot, from one query."""
+    """Each obligation lineage's newest assurance snapshot, from one query, in the order the obligation register and the
+    assurance engine use for "latest" (routers/assurance register; engines/assurance prior snapshot): created_at, then
+    snapshot ID, both descending. Ordered on created_at alone, two snapshots of one lineage created at the same instant
+    were chosen by physical row order."""
     latest: dict[str, AssuranceSnapshot] = {}
     for s in db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == t)
-                        .order_by(AssuranceSnapshot.created_at.desc())).scalars():
+                        .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())).scalars():
         latest.setdefault(s.obligation_lineage_id, s)
     return latest
 
@@ -122,9 +188,11 @@ def _months(n: int) -> list[str]:
     return out[::-1]
 
 
-def _trends(db, t: str, arts: list, obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot]) -> dict:
+def _trends(db, t: str, arts: list, obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot],
+            evaluations: list) -> dict:
     """Chart series for the overview. Counts only — never a blended compliance score. Reuses the artifacts, current
-    obligations and newest snapshots the dashboard already read, and reads only the columns the charts count."""
+    obligations, newest snapshots and latest evaluations the dashboard already read, and reads only the columns the
+    charts count."""
     months = _months(6)
     ev = {m: 0 for m in months}
     for a in arts:
@@ -137,13 +205,8 @@ def _trends(db, t: str, arts: list, obls: list[ObligationInstance], latest: dict
         if k in tr:
             tr[k]["PASS" if result == "PASS" else "FAIL" if result in ("FAIL", "ERROR") else "OTHER"] += 1
     outcomes = {"APPLIES": 0, "DOES_NOT_APPLY": 0, "UNCERTAIN": 0}
-    latest_outcome: dict[tuple, str] = {}
-    for subject_id, odef_id, outcome in db.execute(select(
-            ApplicabilityEvaluation.subject_id, ApplicabilityEvaluation.obligation_definition_id, ApplicabilityEvaluation.outcome)
-            .where(ApplicabilityEvaluation.tenant_id == t).order_by(ApplicabilityEvaluation.record_seq)):
-        latest_outcome[(subject_id, odef_id)] = outcome
-    for outcome in latest_outcome.values():
-        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    for latest_ev in evaluations:  # the latest evaluation of each subject and definition (_latest_evaluations)
+        outcomes[latest_ev.outcome] = outcomes.get(latest_ev.outcome, 0) + 1
     defs = {d.obligation_definition_id: d for d in db.execute(select(ObligationDefinition).where(
         ObligationDefinition.obligation_definition_id.in_({o.obligation_definition_id for o in obls}))).scalars()}
     subjects = {s.subject_id: s for s in db.execute(select(Subject).where(Subject.subject_id.in_({o.subject_id for o in obls}))).scalars()}

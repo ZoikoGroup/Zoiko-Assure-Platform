@@ -861,6 +861,7 @@ def reevaluate_for_fact(db: Session, *, tenant_id: str, holder: Subject, fd: Fac
     fact_impact_plan the caller computed and locked before writing the fact; without it the plan is computed and locked
     here, which is only safe in a transaction that has not yet taken the record sequence."""
     results = []
+    failed: set[tuple[str, str]] = set()  # (subject, definition) scopes whose re-run was refused
     if plan is None:
         plan = fact_impact_plan(db, tenant_id=tenant_id, holder=holder, fd=fd)
         lock_fact_impact(db, tenant_id, plan)
@@ -878,18 +879,33 @@ def reevaluate_for_fact(db: Session, *, tenant_id: str, holder: Subject, fd: Fac
             results.append({"subject": s.display_name, "obligation": od.key, "outcome": ev.outcome})
         except HTTPException as e:
             results.append({"subject": s.display_name, "obligation": od.key, "error": e.detail})
+            failed.add((s.subject_id, od.obligation_definition_id))
     # Resolve the fact requests this write satisfies (ZA-APP-001 §11 B step 6 "Resolve FactRequest if requirement
     # satisfied"), and only those: a request another linked evaluation still needs stays actionable (APP-REQ-010).
+    # A request one of whose linked evaluations this write failed to re-run is not resolved either: its note would say
+    # "linked evaluations re-run" (§11 B output "FRQ-1 RESOLVED + AE2": the resolution comes with the re-run). It stays
+    # OPEN / IN_PROGRESS, unchanged, and the failure is reported in this write's response.
     from ..platform import current_watermark
     known_seq = current_watermark(db)["record_seq"]  # this transaction's: the fact just written and the re-runs above
     for fr in db.execute(select(FactRequest).where(FactRequest.tenant_id == tenant_id,
                                                    FactRequest.subject_id == holder.subject_id,
                                                    FactRequest.fact_definition_id == fd.fact_definition_id,
                                                    FactRequest.status.in_(["OPEN", "IN_PROGRESS"]))).scalars():
-        if _request_satisfied(db, tenant_id, fr, fd, known_seq):
+        if _request_satisfied(db, tenant_id, fr, fd, known_seq) and not _linked_rerun_failed(db, tenant_id, fr, failed):
             fr.status = "RESOLVED"
             fr.resolution = "Resolved by recorded FactAssertion; linked evaluations re-run."
     return results
+
+
+def _linked_rerun_failed(db: Session, tenant_id: str, fr: FactRequest, failed: set[tuple[str, str]]) -> bool:
+    """Whether the re-run of a scope (subject, obligation definition) of an evaluation `fr` links was refused by this
+    fact write. A refused re-run of a scope the request does not link does not concern it. Read-only."""
+    if not failed:
+        return False
+    linked = sorted({str(i) for i in (fr.linked_evaluation_ids or [])})
+    E = ApplicabilityEvaluation
+    return any(tuple(scope) in failed for scope in db.execute(
+        select(E.subject_id, E.obligation_definition_id).where(E.tenant_id == tenant_id, E.evaluation_id.in_(linked))))
 
 
 def _request_satisfied(db: Session, tenant_id: str, fr: FactRequest, fd: FactDefinition, known_seq: int) -> bool:

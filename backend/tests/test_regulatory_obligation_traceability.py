@@ -277,7 +277,7 @@ def test_an_obligation_whose_definition_cannot_be_found_is_reported_not_a_failur
     with _tampered("assurance_obligation_instance_revision", "revision_id", rev, obligation_definition_id="definition-gone"):
         (o,) = [o for o in _get("/api/obligations", cco) if o["lineage_id"] == S["lineage"]]
         assert o["definition"] == {"obligation_definition_id": "definition-gone", "key": None, "title": None,
-                                   "schedule_kind": None, "missing": True}
+                                   "schedule_kind": None, "coverage_mode": None, "missing": True}  # GLS-REQ-018
         d = _get(f"/api/obligations/{S['lineage']}", cco)
         assert d["definition"]["missing"] is True and d["provisions"] == []
         assert "OBLIGATION_DEFINITION_MISSING" in _codes(d["regulatory_provenance"]["integrity"])

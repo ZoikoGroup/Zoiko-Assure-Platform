@@ -458,23 +458,28 @@ def test_shadow_counts_an_uncomparable_timestamp_as_an_execution_error_and_publi
 def test_shadow_counts_a_single_match_with_an_unknown_row_as_an_execution_error(client, world):
     """Defect 3 in shadow: a subject meeting one branch of a SINGLE_MATCH node with the other branch UNKNOWN was counted
     as an APPLIES transition and the release went ahead. It is a runtime invariant breach (RUL §07), an execution error
-    that blocks publication (RUL §15)."""
+    (RUL §15). Since RUL-REQ-013 is proven on AST content too, this node (its branches test different facts, so nothing
+    proves them exclusive) is refused at review with RUL_DECISION_OVERLAP before any vector or shadow run, so it reaches
+    neither shadow nor publication; the shadow's own accounting of the breach is checked on the engine."""
+    from conftest import shadow_impact_of
+    from app.db import AdminSession
+    from app.models import RuleDraft
     t = _tag()
     single = _node("ANY", t, _pred(t, "eu", EU, "EQ", "BOOLEAN", True),
                    _pred(t, "type", TYPE, "EQ", "ENUM", "CREDIT_INSTITUTION"), single_match=True)
     vectors = [_vec("P", "POSITIVE", {EU: True, TYPE: "PAYMENT_INSTITUTION"}, "APPLIES"),
                _vec("N", "NEGATIVE", {EU: False, TYPE: "PAYMENT_INSTITUTION"}, "DOES_NOT_APPLY"),
                _vec("U", "UNKNOWN", {EU: UNK, TYPE: "PAYMENT_INSTITUTION"}, "UNCERTAIN")]
-    did = _reviewed(client, _body(ast=single, vectors=vectors))
-    before = _shadow(client, did)
+    did = _draft(client, _body(ast=single, vectors=vectors))
+    r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_OVERLAP", r.text
+    with AdminSession() as db:
+        assert (db.get(RuleDraft, did).status, db.get(RuleDraft, did).vector_report) == ("VALIDATION_FAILED", None)
+    before = shadow_impact_of(S["odef"], single)
     _subject(client, "single", {TYPE: "CREDIT_INSTITUTION"})  # established_in_eu unknown
-    after = _shadow(client, did)
+    after = shadow_impact_of(S["odef"], single)
     assert after["execution_errors"] - before["execution_errors"] == 1
     assert after["transition_buckets"] == before["transition_buckets"]
-    fp = db_fingerprint()
-    r = _publish(client, did)
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "SHADOW_IMPACT_INCOMPLETE", r.text
-    assert db_fingerprint() == fp
 
 
 def test_publication_impact_counts_an_uncomparable_timestamp_as_failed(client, world, monkeypatch):

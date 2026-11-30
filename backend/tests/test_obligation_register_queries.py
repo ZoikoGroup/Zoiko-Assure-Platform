@@ -76,8 +76,10 @@ def _reference(db, tenant):
         d = to_dict(o)
         od = db.get(ObligationDefinition, o.obligation_definition_id)
         subject = db.get(Subject, o.subject_id)
-        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind} if od else
-                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind"))
+        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind,
+                            "coverage_mode": od.coverage_mode} if od else  # GLS-REQ-018 (test_coverage_mode_reads)
+                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind",
+                                    "coverage_mode"))
         d["subject"] = to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name")
         snap = db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == tenant,
                                                           AssuranceSnapshot.obligation_lineage_id == o.lineage_id)
@@ -234,7 +236,8 @@ def test_the_register_is_the_per_row_result_on_mixed_data():
         assert by[tied]["open_exceptions"] == 2 and by[no_subject]["open_exceptions"] == 1
         assert by[no_snapshot]["latest_snapshot"] is None and by[no_snapshot]["open_exceptions"] == 0
         assert by[no_definition]["definition"] == {"obligation_definition_id": f"{w.p}-no-such-definition", "key": None,
-                                                   "title": None, "schedule_kind": None, "missing": True}
+                                                   "title": None, "schedule_kind": None, "coverage_mode": None,
+                                                   "missing": True}
         assert by[no_subject]["subject"] == {"subject_id": missing_subject, "display_name": None, "missing": True}
         assert len([o for o in got if o["lineage_id"] == no_snapshot]) == 1  # closed revisions are not listed
         _, got_b = _measure(db, _register, b)

@@ -401,8 +401,8 @@ jobs:
           --require test_inline_set_literal_validation=46
           --require test_rule_runtime_invariant_validation=29
           --require test_evaluator_build_replay_governance=8
-          --require test_decision_table_semantic_duplicates=16
-          --require test_raw_ast_decision_table_duplicates=26
+          --require test_decision_table_semantic_duplicates=43
+          --require test_raw_ast_decision_table_duplicates=47
           --require test_decimal_canonicalization_guard=33
           --require test_date_timestamp_input_integrity=17
           --require test_effective_date_utc=31
@@ -411,7 +411,7 @@ jobs:
           --require test_temporal_failure_paths=10
           --require test_obligation_transition_integrity=10
           --require test_attestation_api_contract=7
-          --require test_idempotency_replay_integrity=10
+          --require test_idempotency_replay_integrity=20
           --require test_regulatory_obligation_chain=6
           --require test_rule_supersession_adoption=6
           --require test_catalog_api_contract=10
@@ -427,7 +427,7 @@ jobs:
           --require test_fact_change_impact=20
           --require test_manual_issue_creation=18
           --require test_control_state_history=10
-          --require test_assurance_comparison=17
+          --require test_assurance_comparison=22
           --require test_obligation_register_queries=8
           --require test_subject_applicability_history=16
           --require test_fact_request_resolution_view=17
@@ -441,12 +441,22 @@ jobs:
           --require test_control_evaluation_integrity=62
           --require test_issue_creation_events=11
           --require test_evidence_conflict_integrity=16
-          --require test_historical_knowledge_comparison=8
+          --require test_historical_knowledge_comparison=15
           --require test_requirement_lifecycle_integrity=9
           --require test_source_lifecycle_concurrency=8
           --require test_remediation_cycle=16
-          --require test_fact_request_resolution_integrity=14
+          --require test_fact_request_resolution_integrity=25
           --require test_obligation_closure_valid_time=6
+          --require test_dashboard_uncertain_applicability=18
+          --require test_controlled_code_writers=27
+          --require test_unknown_fact_reason_codes=20
+          --require test_coverage_mode_reads=7
+          --require test_rule_engine_regression_coverage=107
+          --require test_assurance_rollup_regression_coverage=65
+          --require test_exception_treatment_scope=7
+          --require test_control_state_provenance=12
+          --require test_dossier_control_resolution=9
+          --require test_applicability_evaluator_purity=37
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"

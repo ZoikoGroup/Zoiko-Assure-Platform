@@ -183,6 +183,14 @@ def assert_code(dimension: str, code: str) -> str:
     return code
 
 
+def assert_reason_code(code: str) -> str:
+    """Reject reason codes the dictionary does not define (GLS-REQ-008, §08: REASON_CODES). Exact, case-sensitive
+    membership, as assert_code: nothing is trimmed, upper-cased or replaced."""
+    if code not in REASON_CODES:
+        raise ValueError(f"Undeclared reason code: {code}")
+    return code
+
+
 def dictionary_payload() -> dict:
     return {
         "dictionary_version": DICTIONARY_VERSION,

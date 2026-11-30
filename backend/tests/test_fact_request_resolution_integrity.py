@@ -16,14 +16,22 @@ covered, withdrawn, conflicting or expired fact, or a link that cannot be found 
 Decided from current knowledge; the request row keeps no history and no column is added.
 
 Before the fix, every open request for the fact was resolved on any write (applicability.reevaluate_for_fact).
+
+The linked re-runs (ZA-APP-001 §11 B steps 4-6, output "FRQ-1 RESOLVED + AE2"): the write re-runs the scope (subject,
+obligation definition) of every evaluation the request links. A request one of whose linked re-runs this write failed is
+not resolved: it keeps its status and its (empty) resolution, so nothing says "linked evaluations re-run" when one was
+refused; the refusal is in the write's response. The fact write and the re-runs that succeeded stand (unchanged: a
+refused re-run is reported, not fatal); a write that fails closed rolls back whole. Before this, such a request was
+RESOLVED with "Resolved by recorded FactAssertion; linked evaluations re-run."
 """
 from __future__ import annotations
 
 import secrets
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from conftest import H, add_principal
 
@@ -35,6 +43,7 @@ INSTR = f"FRI-{TAG.upper()}-REG"
 F, FX = f"fri{TAG}.flag", f"fri{TAG}.expiring"   # FX expires one day after it is recorded
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 RESOLVED_TEXT = "Resolved by recorded FactAssertion; linked evaluations re-run."
+BASE = f"FRI_{TAG.upper()}_F"  # the key of the module's definition whose rule needs F
 W: dict = {}
 
 
@@ -122,9 +131,9 @@ def world(client):
     assert rv.status_code in (200, 201), rv.text
     assert client.post(f"/api/catalog/requirements/{rv.json()['requirement_version_id']}/verify",
                        headers=H(LEGAL)).status_code == 200
-    W["odef"] = {F: _publish(client, f"FRI_{TAG.upper()}_F", F, rv.json(), src.json()),
+    W["odef"] = {F: _publish(client, BASE, F, rv.json(), src.json()),
                  FX: _publish(client, f"FRI_{TAG.upper()}_X", FX, rv.json(), src.json())}
-    W["client"] = client
+    W["client"], W["requirement"], W["src"] = client, rv.json(), src.json()
     return True
 
 
@@ -149,9 +158,10 @@ def _actor(tenant: str) -> str:
     return CCO_A if tenant == TA else CCO_B
 
 
-def _evaluate(sid, at: datetime, key: str = F, tenant: str = TA) -> dict:
+def _evaluate(sid, at: datetime, key: str = F, tenant: str = TA, *, odef: str | None = None) -> dict:
     r = W["client"].post("/api/applicability/evaluations", headers=H(_actor(tenant)),
-                         json={"subject_id": sid, "obligation_definition_id": W["odef"][key], "effective_at": _iso(at)})
+                         json={"subject_id": sid, "obligation_definition_id": odef or W["odef"][key],
+                               "effective_at": _iso(at)})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -403,3 +413,233 @@ def test_another_organisations_requests_are_untouched(world):
     assert _only_request(b)["status"] == "OPEN"
     _write(b, ago(400), tenant=TB)
     assert _only_request(b)["status"] == "RESOLVED"
+
+
+# ------------------------------------------------------------------------ the linked re-runs (§11 B steps 4-6, "+ AE2")
+def _definition() -> tuple[str, str]:
+    """A further ObligationDefinition whose rule needs F (EQ(F, True)), the calling test's own: (ID, key)."""
+    key = f"FRI_{TAG.upper()}_F_{secrets.token_hex(3).upper()}"
+    return _publish(W["client"], key, F, W["requirement"], W["src"]), key
+
+
+def _coverage(odef: str, mode: str) -> None:
+    """MONITORING_ONLY: every evaluation of `odef` is refused, 409 COVERAGE_NOT_ENCODED, before anything is written
+    (applicability.resolve_rule); ENCODED restores it."""
+    from app.db import AdminSession
+    from app.models import ObligationDefinition
+    with AdminSession() as db:
+        db.execute(update(ObligationDefinition).where(ObligationDefinition.obligation_definition_id == odef)
+                   .values(coverage_mode=mode))
+        db.commit()
+
+
+@contextmanager
+def _tampered_rule(odef: str):
+    """The published RuleVersion of `odef` altered below the application, then restored (the attack
+    tests/test_rule_integrity.py probes): evaluating it fails closed with RUL_SIGNATURE_INVALID."""
+    from app.db import IS_POSTGRES, Base, admin_engine
+    t = Base.metadata.tables["catalog_rule_version"]
+
+    def write(conn, ast):
+        if IS_POSTGRES:  # the owner bypasses the immutability trigger inside its own transaction
+            conn.execute(text("ALTER TABLE catalog_rule_version DISABLE TRIGGER USER"))
+        conn.execute(update(t).where(t.c.obligation_definition_id == odef).values(canonical_ast=ast))
+        if IS_POSTGRES:
+            conn.execute(text("ALTER TABLE catalog_rule_version ENABLE TRIGGER USER"))
+
+    with admin_engine.begin() as c:
+        original = c.execute(select(t.c.canonical_ast).where(t.c.obligation_definition_id == odef)).scalar_one()
+        write(c, {**original, "za_tampered": True})
+    try:
+        yield
+    finally:
+        with admin_engine.begin() as c:
+            write(c, original)
+
+
+def _scope(sid, odef: str) -> list[tuple[str, str]]:
+    """(trigger, outcome) of every evaluation of `sid` under `odef`, in record order, as stored."""
+    from app.db import AdminSession
+    from app.models import ApplicabilityEvaluation as E
+    with AdminSession() as db:
+        return [tuple(r) for r in db.execute(select(E.trigger, E.outcome).where(
+            E.subject_id == sid, E.obligation_definition_id == odef).order_by(E.record_seq))]
+
+
+def _facts(sid) -> int:
+    """How many current F assertion revisions `sid` holds, as stored."""
+    from app.db import AdminSession
+    from app.models import FactAssertion, FactDefinition
+    with AdminSession() as db:
+        fd = db.execute(select(FactDefinition).where(FactDefinition.key == F)).scalars().one()
+        return len(db.execute(select(FactAssertion.revision_id).where(
+            FactAssertion.subject_id == sid, FactAssertion.fact_definition_id == fd.fact_definition_id,
+            FactAssertion.record_to_seq.is_(None))).all())
+
+
+def _reruns(out: dict) -> dict:
+    """The write's re-runs by obligation key: the outcome, or the refusal code of a re-run that failed."""
+    return {x["obligation"]: x["outcome"] if "outcome" in x else x["error"]["error"]
+            for x in out["impact_reevaluations"]}
+
+
+def _uncertain_under(sid, *odefs: str, tenant: str = TA) -> dict:
+    """`sid` evaluated today under each definition, all UNCERTAIN: one OPEN request linking each evaluation."""
+    for o in odefs:
+        assert _evaluate(sid, NOW, tenant=tenant, odef=o)["outcome"] == "UNCERTAIN"
+    req = _only_request(sid)
+    assert req["status"] == "OPEN" and req["resolution"] is None and len(req["linked"]) == len(odefs), req
+    return req
+
+
+def test_one_linked_re_run_that_succeeds_resolves_the_request(world):
+    sid = _subject()
+    req = _uncertain_under(sid, W["odef"][F])
+    out = _write(sid, ago(400))
+    assert _reruns(out) == {BASE: "APPLIES"} and len(out["revisions"]) == 1
+    assert _only_request(sid) == {**req, "status": "RESOLVED", "resolution": RESOLVED_TEXT}
+    assert _scope(sid, W["odef"][F]) == [("EXPLICIT_REQUEST", "UNCERTAIN"), ("FACT_CHANGED", "APPLIES")]
+
+
+@pytest.mark.parametrize("status", ["OPEN", "IN_PROGRESS"])
+def test_one_linked_re_run_that_fails_leaves_the_request_as_it_was(world, status):
+    """The fact is known where the request needs it, but its linked evaluation could not be re-run: the request is not
+    resolved and gets no note; the fact write stands and the refused re-run wrote nothing."""
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, odef)
+    _set_request(req["request_id"], status=status)
+    _coverage(odef, "MONITORING_ONLY")
+    out = _write(sid, ago(400))
+    assert _reruns(out) == {key: "COVERAGE_NOT_ENCODED"} and len(out["revisions"]) == 1
+    assert _only_request(sid) == {**req, "status": status, "resolution": None}
+    assert _scope(sid, odef) == [("EXPLICIT_REQUEST", "UNCERTAIN")]
+    assert _facts(sid) == 1
+    assert _needed_known(req["request_id"]) == [True]  # known where needed: only the re-run is missing
+
+
+def test_several_linked_re_runs_that_all_succeed_resolve_the_request(world):
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, W["odef"][F], odef)
+    out = _write(sid, ago(400))
+    assert _reruns(out) == {BASE: "APPLIES", key: "APPLIES"}
+    assert _only_request(sid) == {**req, "status": "RESOLVED", "resolution": RESOLVED_TEXT}
+    assert [_scope(sid, o)[-1] for o in (W["odef"][F], odef)] == [("FACT_CHANGED", "APPLIES")] * 2
+
+
+def test_one_failed_re_run_among_several_leaves_the_request_open(world):
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, W["odef"][F], odef)
+    _coverage(odef, "MONITORING_ONLY")
+    out = _write(sid, ago(400))
+    assert _reruns(out) == {BASE: "APPLIES", key: "COVERAGE_NOT_ENCODED"}
+    assert _only_request(sid) == req
+    assert _scope(sid, W["odef"][F]) == [("EXPLICIT_REQUEST", "UNCERTAIN"), ("FACT_CHANGED", "APPLIES")]  # kept
+    assert _scope(sid, odef) == [("EXPLICIT_REQUEST", "UNCERTAIN")]
+    assert _facts(sid) == 1
+
+
+def test_a_failed_re_run_the_request_does_not_link_does_not_hold_it_open(world):
+    """The request links only evaluations under the module's definition; the subject's other definition, evaluated
+    while the fact was known, is re-run too and refused. Every linked evaluation was re-run: resolved, as always."""
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, W["odef"][F])
+    _write(sid, ago(400), ago(10))  # known 30 days ago only: today's re-run is UNCERTAIN and links to the request
+    assert _evaluate(sid, ago(30), odef=odef)["outcome"] == "APPLIES"  # needs nothing: no link
+    _coverage(odef, "MONITORING_ONLY")
+    out = _write(sid, ago(400), change_kind="RETROACTIVE_CORRECTION")
+    assert _reruns(out) == {BASE: "APPLIES", key: "COVERAGE_NOT_ENCODED"}
+    after = _only_request(sid)
+    assert (after["request_id"], after["status"], after["resolution"]) == (req["request_id"], "RESOLVED", RESOLVED_TEXT)
+    assert len(after["linked"]) == 2 and _scope(sid, odef) == [("EXPLICIT_REQUEST", "APPLIES")]
+
+
+def test_a_request_with_no_linked_evaluation_is_resolved_by_no_re_run_outcome(world):
+    for refused in (False, True):
+        sid = _subject()
+        odef, key = _definition()
+        req = _uncertain_under(sid, odef)
+        _set_request(req["request_id"], linked_evaluation_ids=[])
+        if refused:
+            _coverage(odef, "MONITORING_ONLY")
+        out = _write(sid, ago(400))
+        assert _reruns(out) == {key: "COVERAGE_NOT_ENCODED" if refused else "APPLIES"}, refused
+        assert _only_request(sid) == {**req, "linked": []}, refused
+
+
+def test_a_failed_re_run_is_retried_by_the_next_fact_write(world):
+    """The retry the workflow has: a later write of the fact re-runs every linked scope. Repeating the write while the
+    re-run is still refused changes nothing; an explicit re-evaluation resolves no request (only a fact write does)."""
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, W["odef"][F], odef)
+    _coverage(odef, "MONITORING_ONLY")
+    for _ in range(2):
+        out = _write(sid, ago(400))
+        assert _reruns(out) == {BASE: "APPLIES", key: "COVERAGE_NOT_ENCODED"}
+        assert _requests(sid) == [req]
+    _coverage(odef, "ENCODED")
+    assert _evaluate(sid, NOW, odef=odef)["outcome"] == "APPLIES"
+    assert _requests(sid) == [req]
+    out = _write(sid, ago(400), change_kind="RETROACTIVE_CORRECTION")
+    assert _reruns(out) == {BASE: "APPLIES", key: "APPLIES"}
+    assert _requests(sid) == [{**req, "status": "RESOLVED", "resolution": RESOLVED_TEXT}]
+    assert _scope(sid, odef)[-1] == ("FACT_CHANGED", "APPLIES")
+
+
+def test_an_idempotent_evaluation_replay_after_a_failed_re_run_resolves_nothing(world):
+    """The fact write takes no Idempotency-Key; the evaluation does (ZA-API-001 §08). A refused evaluation is not
+    remembered, so its key serves the retry; the replay returns the one evaluation and touches no request."""
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, odef)
+    _coverage(odef, "MONITORING_ONLY")
+    _write(sid, ago(400))
+    hk = {**H(CCO_A), "Idempotency-Key": f"fri-{secrets.token_hex(6)}"}
+    body = {"subject_id": sid, "obligation_definition_id": odef, "effective_at": _iso(NOW)}
+    refused = W["client"].post("/api/applicability/evaluations", headers=hk, json=body)
+    assert refused.status_code == 409 and refused.json()["detail"]["error"] == "COVERAGE_NOT_ENCODED", refused.text
+    _coverage(odef, "ENCODED")
+    first, again = (W["client"].post("/api/applicability/evaluations", headers=hk, json=body) for _ in range(2))
+    assert first.status_code == again.status_code == 200, (first.text, again.text)
+    assert first.json()["evaluation_id"] == again.json()["evaluation_id"] and first.json()["outcome"] == "APPLIES"
+    assert _scope(sid, odef) == [("EXPLICIT_REQUEST", "UNCERTAIN"), ("EXPLICIT_REQUEST", "APPLIES")]
+    assert _requests(sid) == [req]
+
+
+def test_a_write_that_fails_closed_rolls_back_whole_and_leaves_the_request_as_it_was(world):
+    """A linked re-run that hits altered rule content fails the whole write closed (SEC-REQ-048): the fact, the re-run
+    that succeeded before it and any resolution are rolled back. The same write, untampered, resolves the request."""
+    sid = _subject()
+    odef, key = _definition()
+    req = _uncertain_under(sid, W["odef"][F], odef)
+    with _tampered_rule(odef):
+        r = W["client"].post(f"/api/subjects/{sid}/facts", headers=H(CCO_A),
+                             json={"fact_key": F, "value": True, "valid_from": _iso(ago(400)), "change_kind": "CREATE"})
+    assert r.status_code == 500 and r.json()["detail"]["error"] == "RUL_SIGNATURE_INVALID", r.text
+    assert _facts(sid) == 0 and _requests(sid) == [req]
+    assert [_scope(sid, o) for o in (W["odef"][F], odef)] == [[("EXPLICIT_REQUEST", "UNCERTAIN")]] * 2
+    out = _write(sid, ago(400))
+    assert _reruns(out) == {BASE: "APPLIES", key: "APPLIES"}
+    assert _requests(sid) == [{**req, "status": "RESOLVED", "resolution": RESOLVED_TEXT}]
+
+
+def test_a_failed_re_run_in_one_organisation_leaves_the_other_untouched(world):
+    odef, key = _definition()
+    a, b = _subject(TA), _subject(TB)
+    ra = _uncertain_under(a, W["odef"][F], odef)
+    rb = _uncertain_under(b, W["odef"][F], odef, tenant=TB)
+    _coverage(odef, "MONITORING_ONLY")
+    out = _write(a, ago(400))
+    assert _reruns(out) == {BASE: "APPLIES", key: "COVERAGE_NOT_ENCODED"}
+    assert (_requests(a), _requests(b)) == ([ra], [rb])
+    assert [_scope(b, o) for o in (W["odef"][F], odef)] == [[("EXPLICIT_REQUEST", "UNCERTAIN")]] * 2
+    _coverage(odef, "ENCODED")
+    out = _write(b, ago(400), tenant=TB)
+    assert _reruns(out) == {BASE: "APPLIES", key: "APPLIES"}
+    assert (_requests(a), _requests(b)) == ([ra], [{**rb, "status": "RESOLVED", "resolution": RESOLVED_TEXT}])
+    for rid, other in ((ra["request_id"], TB), (rb["request_id"], TA)):
+        assert W["client"].get(f"/api/fact-requests/{rid}", headers=H(_actor(other))).status_code == 404

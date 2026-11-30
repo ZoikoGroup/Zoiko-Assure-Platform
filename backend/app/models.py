@@ -12,8 +12,9 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer,
                         LargeBinary, Numeric, String, Text, UniqueConstraint, Index)
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
+from . import codes
 from .db import Base
 
 
@@ -31,6 +32,32 @@ def _id():
 
 
 TS = DateTime(timezone=True)
+
+
+def _controlled(**dimension_of: str):
+    """GLS-REQ-001 ("Every controlled state stored or emitted by Assure MUST use a code defined in an approved dictionary
+    version") at the persistence boundary: a validator on the model's controlled-state attributes, field -> ZA-GLS-001
+    dimension (codes.DIMENSIONS, codes.DICTIONARY_VERSION). Every write of the attribute, by any writer (engine, router,
+    seed or a direct ORM construction), goes through codes.assert_code with the exact value that will be stored, before
+    it can be flushed: an undeclared code raises its ValueError and nothing is stored. Exact match, no normalisation
+    (case and spelling as written) and no substitution. A column default is a dictionary code and is not an attribute
+    write; None is left to the column's NOT NULL. Declare it in the model body: `_codes = _controlled(state="...")`."""
+    @validates(*dimension_of)
+    def check(self, key: str, value):
+        return value if value is None else codes.assert_code(dimension_of[key], value)
+    return check
+
+
+def _reason_coded(*fields: str):
+    """GLS-REQ-008 ("Unknown/missing material facts MUST use explicit reason codes; semantic nulls are prohibited") at
+    the persistence boundary, as _controlled is for the state dimensions: every write of these attributes goes through
+    codes.assert_reason_code (codes.REASON_CODES, ZA-GLS-001 §08) with the exact value stored, so an unregistered code
+    raises its ValueError and nothing is stored. No normalisation or substitution; None is left to the column's NOT
+    NULL. Declare it in the model body: `_reasons = _reason_coded("reason_code")`."""
+    @validates(*fields)
+    def check(self, key: str, value):
+        return value if value is None else codes.assert_reason_code(value)
+    return check
 
 
 # ---------------------------------------------------------------- platform
@@ -235,6 +262,7 @@ class ContentRelease(Base):
     content_release_id: Mapped[str] = _id()
     label: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), default="PUBLISHED")
+    _codes = _controlled(status="content_lifecycle")  # GLS-REQ-001
     manifest: Mapped[dict] = mapped_column(JSON)
     manifest_hash: Mapped[str] = mapped_column(String(64))
     signature: Mapped[str] = mapped_column(Text)
@@ -262,6 +290,7 @@ class RegulatorySource(Base):
     publication_date: Mapped[date | None] = mapped_column(Date)
     effective_date: Mapped[date | None] = mapped_column(Date)
     lifecycle: Mapped[str] = mapped_column(String(32), default="INGESTED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
     fetched_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
     record_seq: Mapped[int] = mapped_column(BigInteger)
 
@@ -274,6 +303,7 @@ class Instrument(Base):
     jurisdiction: Mapped[str] = mapped_column(String(32))
     authority: Mapped[str] = mapped_column(String(200))
     coverage_mode: Mapped[str] = mapped_column(String(32), default="ENCODED")
+    _codes = _controlled(coverage_mode="coverage_mode")  # GLS-REQ-001
     regime_owner: Mapped[str | None] = mapped_column(String(120))
 
 
@@ -289,6 +319,7 @@ class RequirementVersion(Base):
     valid_from: Mapped[date] = mapped_column(Date)  # LEGAL_DATE_RANGE
     valid_to: Mapped[date | None] = mapped_column(Date)
     lifecycle: Mapped[str] = mapped_column(String(32), default="REVIEW_REQUIRED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
     origin: Mapped[str] = mapped_column(String(32), default="ZOIKO_ENCODED")
     content_release_id: Mapped[str | None] = mapped_column(String(36))
     reviewed_by: Mapped[str | None] = mapped_column(String(36))
@@ -309,6 +340,7 @@ class Provision(Base):
     evidence_expectation: Mapped[str | None] = mapped_column(Text)
     semantic_origin: Mapped[str] = mapped_column(String(32), default="ZOIKO_ENCODED")
     lifecycle: Mapped[str] = mapped_column(String(32), default="REVIEW_REQUIRED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
 
 
 class ObligationDefinition(Base):
@@ -320,6 +352,7 @@ class ObligationDefinition(Base):
     provision_ids: Mapped[list] = mapped_column(JSON, default=list)
     subject_type: Mapped[str] = mapped_column(String(40))
     coverage_mode: Mapped[str] = mapped_column(String(32), default="ENCODED")
+    _codes = _controlled(coverage_mode="coverage_mode")  # GLS-REQ-001
     schedule_kind: Mapped[str] = mapped_column(String(32), default="CONTINUOUS")  # CONTINUOUS, RECURRING, EVENT_TRIGGERED
     recurrence_days: Mapped[int | None] = mapped_column(Integer)
     material: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -396,6 +429,7 @@ class RuleVersion(Base):
     source_mappings: Mapped[list] = mapped_column(JSON, default=list)
     golden_vectors: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(32), default="PUBLISHED")
+    _codes = _controlled(status="content_lifecycle", coverage_mode="coverage_mode")  # GLS-REQ-001
     content_release_id: Mapped[str] = mapped_column(String(36))
     draft_id: Mapped[str | None] = mapped_column(String(36))
     record_seq: Mapped[int] = mapped_column(BigInteger)
@@ -479,6 +513,7 @@ class ApplicabilityEvaluation(Base):
     input_bundle_hash: Mapped[str] = mapped_column(String(64))
     evaluation_key: Mapped[str] = mapped_column(String(64))
     outcome: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(outcome="applicability_outcome")  # GLS-REQ-001
     trace: Mapped[dict] = mapped_column(JSON)
     missing_facts: Mapped[list] = mapped_column(JSON, default=list)
     non_material_unknowns: Mapped[list] = mapped_column(JSON, default=list)
@@ -498,6 +533,7 @@ class ApplicabilityDetermination(Base):
     evaluation_id: Mapped[str] = mapped_column(String(36))
     outcome: Mapped[str] = mapped_column(String(32))
     state: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(outcome="applicability_outcome", state="determination_state")  # GLS-REQ-001
     basis: Mapped[str | None] = mapped_column(Text)
     needs_review: Mapped[bool] = mapped_column(Boolean, default=False)
     review_reason: Mapped[str | None] = mapped_column(Text)
@@ -545,6 +581,7 @@ class FactRequest(Base):
     subject_id: Mapped[str] = mapped_column(String(36))
     fact_definition_id: Mapped[str] = mapped_column(String(36))
     reason_code: Mapped[str] = mapped_column(String(48))
+    _reasons = _reason_coded("reason_code")  # GLS-REQ-008; ZA-APP-001 §06 "or other GLS-approved code"
     owner_role: Mapped[str] = mapped_column(String(64))
     due_at: Mapped[datetime] = mapped_column(TS)
     status: Mapped[str] = mapped_column(String(32), default="OPEN")
@@ -566,6 +603,7 @@ class ObligationInstance(Base):
     attestation_id: Mapped[str] = mapped_column(String(36))
     owner_actor_id: Mapped[str | None] = mapped_column(String(36))
     lifecycle: Mapped[str] = mapped_column(String(32), default="ADOPTED")
+    _codes = _controlled(lifecycle="obligation_lifecycle")  # GLS-REQ-001
     valid_from: Mapped[datetime] = mapped_column(TS)
     valid_to: Mapped[datetime | None] = mapped_column(TS)
     record_from_seq: Mapped[int] = mapped_column(BigInteger)
@@ -673,6 +711,7 @@ class TestRun(Base):
     window_from: Mapped[datetime] = mapped_column(TS)
     window_to: Mapped[datetime] = mapped_column(TS)
     result: Mapped[str] = mapped_column(String(16))
+    _codes = _controlled(result="test_result")  # GLS-REQ-001
     source_system: Mapped[str] = mapped_column(String(80))
     external_status: Mapped[str | None] = mapped_column(String(64))  # vendor "PASS" kept as input only
     source_run_id: Mapped[str | None] = mapped_column(String(36))
@@ -723,6 +762,7 @@ class ControlEvaluation(Base):
     window_to: Mapped[datetime] = mapped_column(TS)
     record_cutoff_seq: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(state="control_operating_state")  # GLS-REQ-001
     reason_codes: Mapped[list] = mapped_column(JSON)
     inputs: Mapped[dict] = mapped_column(JSON)
     precedence_rule: Mapped[str] = mapped_column(String(64))
@@ -764,6 +804,7 @@ class ExceptionRecord(Base):
     target_id: Mapped[str] = mapped_column(String(36))
     reason: Mapped[str] = mapped_column(Text)
     state: Mapped[str] = mapped_column(String(32), default="DRAFT")
+    _codes = _controlled(state="exception_workflow")  # GLS-REQ-001
     requested_by: Mapped[str] = mapped_column(String(36))
     approved_by: Mapped[str | None] = mapped_column(String(36))
     valid_from: Mapped[datetime] = mapped_column(TS)
@@ -809,6 +850,7 @@ class Issue(Base):
     severity: Mapped[str] = mapped_column(String(16), default="MEDIUM")
     priority: Mapped[str] = mapped_column(String(8), default="P2")
     state: Mapped[str] = mapped_column(String(32), default="OPEN")
+    _codes = _controlled(state="issue_workflow")  # GLS-REQ-001
     source_ref_type: Mapped[str] = mapped_column(String(48))
     source_ref_id: Mapped[str] = mapped_column(String(36))
     owner_actor_id: Mapped[str | None] = mapped_column(String(36))

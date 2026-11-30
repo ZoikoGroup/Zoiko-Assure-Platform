@@ -311,7 +311,8 @@ def world(client):
             _credential(db, aid)
         if db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == TA)).first() is None:
             odef = db.execute(select(ObligationDefinition).limit(1)).scalars().first()
-            for lineage, lifecycle in (("sb-lineage-adopted", "ADOPTED"), ("sb-lineage-other", "WITHDRAWN")):
+            # "not ADOPTED": CLOSED, a ZA-GLS-001 obligation_lifecycle code (GLS-REQ-001; WITHDRAWN is not one).
+            for lineage, lifecycle in (("sb-lineage-adopted", "ADOPTED"), ("sb-lineage-other", "CLOSED")):
                 db.add(ObligationInstance(lineage_id=lineage, tenant_id=TA, entity_id=f"entity-{TA}",
                                           subject_id=f"subj-{TA}", obligation_definition_id=odef.obligation_definition_id,
                                           determination_revision_id="sb-det", attestation_id="sb-att",
