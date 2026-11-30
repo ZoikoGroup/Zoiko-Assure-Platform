@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { ApiError, api, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { AI_ASSET_KINDS } from "@/lib/codes";
+import { singleFlight } from "@/lib/issues";
 import { useCan } from "@/lib/roles";
 import { A, Badge, Card, ConfirmDialog, EmptyState, ErrorBox, FieldError, Hash, Json, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, useAction } from "@/components/ui";
 
@@ -55,7 +56,7 @@ export default function AI() {
       </div>
       {reg && <Register onClose={() => setReg(false)} onDone={() => { setReg(false); reload(); }} />}
       {grant && <Grant asset={grant} onClose={() => setGrant(null)} onDone={() => { setGrant(null); reload(); }} />}
-      {ver && <NewVersion asset={ver} onClose={() => setVer(null)} onDone={() => { setVer(null); reload(); }} />}
+      {ver && <NewVersion asset={ver} onClose={() => setVer(null)} onRefresh={reload} />}
       {bundle && <PolicyBundle asset={bundle} onClose={() => setBundle(null)} />}
     </>
   );
@@ -340,17 +341,52 @@ function Register({ onClose, onDone }: { onClose: () => void; onDone: () => void
   );
 }
 
-function NewVersion({ asset, onClose, onDone }: { asset: any; onClose: () => void; onDone: () => void }) {
+function NewVersion({ asset, onClose, onRefresh }: { asset: any; onClose: () => void; onRefresh: () => void }) {
   const v = asset.versions[0] || {};
   const [f, setF] = useState({ version_label: "", purpose: v.purpose ?? "", provider: v.provider ?? "", model: v.model ?? "", environment: v.environment ?? "PRODUCTION" });
   const [bom, setBom] = useState(JSON.stringify(v.agbom ?? [], null, 2));
   const a = useAction();
   const fid = useId();
+  // One version at a time, also against two activations before the button re-renders as disabled. While one is being
+  // created the dialog does not close (Close, Escape, the backdrop, Done): opened again it would start afresh and could
+  // send a second version. A ref, because the Escape handler keeps the close it was given when the dialog opened.
+  // The outcome is said plainly: created (the version label cleared, so the same version is not sent again by accident,
+  // and the assets read again), refused (the values kept, the error shown), or unknown: no answer, 408, 429 or 5xx, when
+  // it may have been created. Then the assets are read again and the person warned; nothing is retried.
+  const once = useRef(singleFlight()).current;
+  const sending = useRef(false);
+  const close = () => { if (!sending.current) onClose(); };
+  const [outcome, setOutcome] = useState<{ tone: "good" | "warn"; text: string } | null>(null);
+  const mayHaveBeenSaved = (e: unknown) => (e instanceof ApiError ? e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500 : e instanceof TypeError);
+  const create = () => once(async () => {
+    sending.current = true;
+    try {
+      await a.run(async () => {
+        setOutcome(null);
+        const label = f.version_label;
+        let r: any;
+        try {
+          r = await api(`/ai/assets/${asset.subject_id}/versions`, { method: "POST", json: { ...f, agbom: JSON.parse(bom) } });
+        } catch (e) {
+          if (mayHaveBeenSaved(e)) { onRefresh(); setOutcome({ tone: "warn", text: "The version may have been created. Check the asset's current version before trying again." }); }
+          throw e;
+        }
+        setF((cur) => ({ ...cur, version_label: "" }));
+        setOutcome(r?.reclassification_required
+          ? { tone: "warn", text: `Version “${label}” created. Reclassification required. Event emitted.` }
+          : { tone: "good", text: `Version “${label}” created. No reclassification needed.` });
+        onRefresh();
+        return r;
+      });
+    } finally {
+      sending.current = false;
+    }
+  });
   return (
-    <Modal open onClose={onClose} title={`New version · ${asset.display_name}`}>
+    <Modal open onClose={close} title={`New version · ${asset.display_name}`}>
       <Notice>A change to the AgBOM or model emits a reclassification signal. It does not re-run applicability by itself; evaluate the asset again from its Facts page.</Notice>
       <ErrorBox error={a.error} />
-      <LiveRegion>{a.result && <div className="mt-2"><Notice tone={a.result.reclassification_required ? "warn" : "good"}>{a.result.reclassification_required ? "Reclassification required. Event emitted." : "No reclassification needed."}</Notice></div>}</LiveRegion>
+      <LiveRegion>{outcome && <div className="mt-2"><Notice tone={outcome.tone}>{outcome.text}</Notice></div>}</LiveRegion>
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         {(["version_label", "provider", "model", "environment"] as const).map((k) => (
           <div key={k}><label className="label" htmlFor={`${fid}-${k}`}>{k.replace("_", " ")}{k === "version_label" && " (required)"}</label><input id={`${fid}-${k}`} required={k === "version_label"} className="input" value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} /></div>
@@ -358,8 +394,8 @@ function NewVersion({ asset, onClose, onDone }: { asset: any; onClose: () => voi
         <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-purpose`}>Purpose</label><input id={`${fid}-purpose`} className="input" value={f.purpose} onChange={(e) => setF({ ...f, purpose: e.target.value })} /></div>
         <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-bom`}>AgBOM</label><textarea id={`${fid}-bom`} className="input mono h-32 text-[11px]" value={bom} onChange={(e) => setBom(e.target.value)} /></div>
       </div>
-      <div className="mt-4 flex justify-end gap-2">{a.result && <button className="btn-ghost" onClick={onDone}>Done</button>}
-        <button className="btn-primary" disabled={!f.version_label || a.busy} onClick={() => a.run(() => api(`/ai/assets/${asset.subject_id}/versions`, { method: "POST", json: { ...f, agbom: JSON.parse(bom) } }))}>Create version</button></div>
+      <div className="mt-4 flex justify-end gap-2">{a.result && <button className="btn-ghost" disabled={a.busy} onClick={close}>Done</button>}
+        <button className="btn-primary" disabled={!f.version_label || a.busy} aria-busy={a.busy || undefined} onClick={create}>{a.busy ? "Creating…" : "Create version"}</button></div>
     </Modal>
   );
 }

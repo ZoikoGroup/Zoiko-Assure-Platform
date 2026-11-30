@@ -2,7 +2,9 @@
 
 import { useParams } from "next/navigation";
 import { useEffect, useId, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { codeText, RULE_CHANGE_CLASSES } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
@@ -19,6 +21,10 @@ export default function DraftPage() {
   const canShadow = can("content_author") || can("content_release") || can("content_legal_review");
   const tabsId = useId();
 
+  // Only the draft's own read decides the whole page; an action's error stays in the alert below, with the page. The
+  // server refusing the draft shows Access denied, and no such draft Page not found; any other failure keeps the page.
+  if (isAccessDenied(error)) return <AccessDenied />;
+  if (isNotFound(error)) return <NotFound record />;
   return (
     <>
       <PageHeader spec="WF-RUL-01..06" title={d ? `Draft · ${d.obligation_definition} r${d.revision}` : "Draft"}

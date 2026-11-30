@@ -55,6 +55,11 @@ const PLATFORM_NAV: Group[] = [
   ] },
 ];
 
+/** The Super Admin's own screens: every linked sidebar entry but the Command Center ("/", every account's home). The
+ *  Shell's route check (components/nav.ts routeAccess) opens them to the Super Admin only; most are not in NAV. */
+export const PLATFORM_SCREENS: ReadonlySet<string> = new Set(
+  PLATFORM_NAV.flatMap((g) => g.items.flatMap((i) => (i.href && i.href !== "/" ? [i.href] : []))));
+
 /** The reference groups, then every other platform screen NAV offers this person, under Administration. */
 function platformNav(permissions?: readonly string[]): Group[] {
   const listed = new Set(PLATFORM_NAV.flatMap((g) => g.items.flatMap((i) => (i.href ? [i.href] : []))));

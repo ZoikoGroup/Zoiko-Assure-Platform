@@ -5,12 +5,13 @@ import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Bell, Building, ChevronDown, Loader2, LogOut, Menu, Palette, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, UserCog } from "lucide-react";
-import { api } from "@/lib/api";
-import { personaOf, useAuth } from "@/lib/actor";
+import { api, errText } from "@/lib/api";
+import { SESSION_CHECK_TIMEOUT_MS, personaOf, useAuth, type SessionProblem } from "@/lib/actor";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
-import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeMeta } from "./nav";
-import { PlatformFrame } from "./PlatformShell";
+import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
+import { AccessDenied } from "./AccessDenied";
+import { PLATFORM_SCREENS, PlatformFrame } from "./PlatformShell";
 import { ThemeToggle } from "./ThemeToggle";
 import {
   Breadcrumb, Drawer, Dropdown, DropdownItem, ErrorBox, Field, IconButton, Modal, PageTitleProvider, SearchInput, ToastProvider,
@@ -49,7 +50,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
 function Frame({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const { me, ready } = useAuth();
+  const { me, ready, sessionProblem } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
   const [synthetic, setSynthetic] = useState(false);
@@ -75,22 +76,31 @@ function Frame({ children }: { children: React.ReactNode }) {
     if (!me?.tenant_id || !mayRead(SHELL.attention, me.permissions)) return;
     // Only the two counts (/dashboard/attention), not the full /dashboard aggregation: this runs on every full page
     // load. The organisation sidebar's entity count comes from the organisation record, the same legal entities.
+    let current = true;  // counts that arrive after the account changed (a sign-out, another tab) belong to the earlier one
     const entities = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
     Promise.all([api("/dashboard/attention"), entities])
-      .then(([a, t]) => setWork({ issues: a.open_issues, facts: a.open_fact_requests, entities: t ? t.entities.length : null })).catch(() => {});
+      .then(([a, t]) => { if (current) setWork({ issues: a.open_issues, facts: a.open_fact_requests, entities: t ? t.entities.length : null }); })
+      .catch(() => {});
+    return () => { current = false; };
   }, [me]);
 
   // Sign-in is drawn for the light theme only (fixed artwork and colours), so it keeps the light palette in either theme.
   if (path === "/login") return <div data-theme="light" className="contents">{children}</div>;
+  // The session was neither confirmed nor refused: nothing protected is shown (or requested) until it is.
+  if (sessionProblem) return <SessionUnconfirmed />;
   if (!ready || !me) return <ShellSkeleton narrow={collapsed} />;
   if (me.must_change_password) return <ForcedPasswordChange />;
-  if (isStandalone(path)) return <>{children}</>;
+  // A screen this account cannot open (by the sidebar's own rules, components/nav.ts routeAccess) shows Access denied in
+  // the usual chrome, without rendering the page, so none of its reads is made. Record pages of organisation users and
+  // unknown addresses are left to the page and the server ("server").
+  const page = routeAccess(personaOf(me), path, me.permissions, PLATFORM_SCREENS) === "denied" ? <AccessDenied key={path} /> : children;
+  if (isStandalone(path)) return <>{page}</>;
   // The platform Super Admin works in its own chrome (components/PlatformShell.tsx), drawn as the Organization Workspace
   // is, with the same collapsible sidebar setting.
   if (personaOf(me) === "platform") {
     return (
       <SyntheticCtx.Provider value={setSynthetic}>
-        <PlatformFrame path={path} synthetic={synthetic} collapsed={collapsed} onToggle={toggle}>{children}</PlatformFrame>
+        <PlatformFrame path={path} synthetic={synthetic} collapsed={collapsed} onToggle={toggle}>{page}</PlatformFrame>
       </SyntheticCtx.Provider>
     );
   }
@@ -116,7 +126,7 @@ function Frame({ children }: { children: React.ReactNode }) {
         </Drawer>
         <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ease-standard ${collapsed ? "lg:pl-16" : org ? "lg:pl-[240px]" : "lg:pl-[232px]"}`}>
           <Header path={path} org={org} synthetic={synthetic} alerts={work} onMenu={() => setMobile(true)} />
-          <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{children}</main>
+          <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{page}</main>
         </div>
       </div>
     </SyntheticCtx.Provider>
@@ -631,6 +641,45 @@ function ForcedPasswordChange() {
           <p className="mb-4 mt-1 text-[13px] text-slate-600">{shortName(me?.display_name)}, you signed in with a temporary password. Choose a new one to continue.</p>
           <PasswordForm currentLabel="Temporary password" submitLabel="Set password and continue" onChanged={refresh} />
           <button type="button" className="btn-ghost mt-3 w-full justify-center" onClick={logout}>Sign out</button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+const problemText = (p: SessionProblem | null) => !p ? ""
+  : p.kind === "timeout" ? `The Zoiko Assure server didn't answer within ${SESSION_CHECK_TIMEOUT_MS / 1000} seconds.`
+  : p.kind === "unreachable" ? "Couldn't reach the Zoiko Assure server. Check your connection."
+  : p.kind === "unreadable" ? "The server's answer could not be read."
+  : errText(p.error);
+
+/** Shown instead of the app when the session check reached no verdict (lib/actor.tsx SessionProblem): the server did
+ *  not answer in time, could not be reached, or answered with an error other than 401. The session was neither
+ *  confirmed nor refused, so nothing protected is shown or requested, and the sign-in on this device is kept. Try again
+ *  repeats the check (as happens by itself when the browser comes back online); Sign in again ends the session. */
+function SessionUnconfirmed() {
+  const { sessionProblem, refresh, logout } = useAuth();
+  const [busy, setBusy] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  const retry = async () => {
+    if (busy) return;
+    setBusy(true);
+    try { await refresh(); } finally { setBusy(false); }
+  };
+  return (
+    <main className="flex min-h-screen items-center justify-center px-4">
+      <div className="w-full max-w-sm">
+        <div className="mb-5 flex justify-center"><Logo /></div>
+        <div className="card p-5">
+          <h1 ref={heading} tabIndex={-1} className="text-base font-semibold text-slate-900 focus:outline-none">We couldn&apos;t confirm your session</h1>
+          <p role="alert" className="mt-1 text-[13px] text-slate-600">{problemText(sessionProblem)}</p>
+          <p className="mt-2 text-[13px] text-slate-600">Your sign-in on this device has been kept, so you can carry on as soon as the server confirms it. Nothing is shown until then.</p>
+          <div className="mt-4 grid gap-2">
+            <button type="button" className="btn-primary w-full justify-center" disabled={busy} aria-busy={busy} onClick={retry}>{busy ? "Checking…" : "Try again"}</button>
+            <button type="button" className="btn-ghost w-full justify-center" onClick={() => void logout()}>Sign in again</button>
+          </div>
+          <p className="mt-3 text-[12px] text-slate-500">This page also checks again by itself when your connection comes back.</p>
         </div>
       </div>
     </main>

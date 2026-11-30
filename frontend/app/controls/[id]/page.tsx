@@ -2,7 +2,9 @@
 
 import { useParams } from "next/navigation";
 import { useId, useRef, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
@@ -20,6 +22,10 @@ export default function ControlPage() {
   const { can, why, canAny, whyAny } = useCan();
   const EVALUATE = ["manage_controls", "request_evaluation", "package"];  // POST /controls/{id}/evaluate accepts any of these
   const ce = d?.evaluation_preview;
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(error)) return <NotFound record />;
   return (
     <>
       <PageHeader kicker="Control implementation" spec="WF-STA-02 Control Evaluation" title={d?.definition.title ?? "Control"}

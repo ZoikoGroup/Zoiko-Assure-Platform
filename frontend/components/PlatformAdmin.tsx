@@ -1,10 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Copy, Landmark, Plus, Search } from "lucide-react";
-import { api, errText, useApi } from "@/lib/api";
+import { ApiError, api, errText, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import {
   Alert, Button, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody, THead,
@@ -136,7 +136,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   useEffect(() => { setTitle(title); return () => setTitle(""); }, [title, setTitle]);
   // The headline counts read the whole registry; the list applies the server-side filters (GET
   // /platform/organisations?status=&q=). The search text is sent only when submitted.
-  const orgs = useApi<RegistryOrg[]>("/platform/organisations");
+  const orgs = useApi<RegistryOrg[]>("/platform/organisations", [], { keepOnFailure: false });
   const [text, setText] = useState("");
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
@@ -144,7 +144,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   if (q) qs.set("q", q);
   if (status) qs.set("status", status);
   const query = qs.toString();
-  const filtered = useApi<RegistryOrg[]>(query ? `/platform/organisations?${query}` : null);
+  const filtered = useApi<RegistryOrg[]>(query ? `/platform/organisations?${query}` : null, [], { keepOnFailure: false });
   const [open, setOpen] = useState(false);
   const list = useMemo(() => orgs.data ?? [], [orgs.data]);
   const shown = useMemo(() => (query ? filtered.data ?? [] : list), [query, filtered.data, list]);
@@ -255,7 +255,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
         </div>
       </RegistrySection>
 
-      {open && <CreateOrganisation onClose={() => setOpen(false)} onCreated={() => { orgs.reload(); if (query) filtered.reload(); }} />}
+      {open && <CreateOrganisation onClose={() => setOpen(false)} onRefresh={() => { orgs.reload(); if (query) filtered.reload(); }} />}
     </div>
   );
 }
@@ -347,8 +347,25 @@ function DirectoryLoading() {
   );
 }
 
+/* ------------------------------------------------------------------------------- one-time credentials: safeguards */
+/** Whether a failed request that creates an account may still have been carried out: no answer arrived (the
+ *  connection failed) or the server failed (HTTP 5xx), possibly after it had saved. A refusal (4xx) means nothing was
+ *  created. Such a request is never repeated automatically; the person checks first. */
+export function outcomeUnknown(e: unknown): boolean {
+  if (e instanceof ApiError) return e.status === 0 || e.status >= 500;
+  return e instanceof TypeError;  // fetch rejected: the request may or may not have reached the server
+}
+
+/** For a create whose outcome is unknown (outcomeUnknown): what happened, and the server's reference if it sent one. */
+export function unconfirmedReason(e: unknown): string {
+  const ref = e instanceof ApiError && e.reference ? ` ${e.reference.label}: ${e.reference.value}.` : "";
+  return e instanceof ApiError && e.status >= 500
+    ? `The server reported an error (HTTP ${e.status}) without confirming the result.${ref}`
+    : "The connection to the server failed before it answered.";
+}
+
 /* ------------------------------------------------------------------------------------------- create organisation */
-function CreateOrganisation({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+function CreateOrganisation({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
   const [f, setF] = useState({ legal_name: "", entity_name: "", country: "", registration_ref: "", admin_name: "", admin_email: "" });
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
   const a = useAction();
@@ -356,30 +373,51 @@ function CreateOrganisation({ onClose, onCreated }: { onClose: () => void; onCre
   const created = a.result as (RegistryRecord & { initial_admin_password?: string }) | null;
   const ready = f.legal_name.trim().length >= 2 && f.entity_name.trim().length >= 2 && /^[A-Za-z]{2}$/.test(f.country.trim())
     && f.admin_name.trim().length >= 2 && /.+@.+\..+/.test(f.admin_email.trim());
+  // The answer to the create carries the admin's one-time password, shown only in this dialog, so while the request runs
+  // nothing closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. A ref, as in ConfirmDialog
+  // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened, and a second
+  // submit (Enter in a field) can arrive before `a.busy` re-renders.
+  const busy = useRef(false);
+  // An attempt in this dialog had an unknown outcome: the list is read again at once, and again on closing, in case the
+  // server finished it after the first read.
+  const unconfirmed = useRef(false);
+  const close = () => {
+    if (busy.current) return;
+    if (unconfirmed.current) onRefresh();
+    onClose();
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!ready || a.busy) return;
+    if (!ready || busy.current) return;
+    busy.current = true;
     void a.run(async () => {
-      const r = await api("/platform/organisations", { method: "POST", json: {
-        legal_name: f.legal_name.trim(),
-        entity: { legal_name: f.entity_name.trim(), country: f.country.trim().toUpperCase(), registration_ref: f.registration_ref.trim() || null },
-        admin: { display_name: f.admin_name.trim(), email: f.admin_email.trim() },
-      } });
-      onCreated();
-      return r;
+      try {
+        const r = await api("/platform/organisations", { method: "POST", json: {
+          legal_name: f.legal_name.trim(),
+          entity: { legal_name: f.entity_name.trim(), country: f.country.trim().toUpperCase(), registration_ref: f.registration_ref.trim() || null },
+          admin: { display_name: f.admin_name.trim(), email: f.admin_email.trim() },
+        } });
+        onRefresh();  // the registry is read again behind this dialog, which stays open with the password
+        return r;
+      } catch (err) {
+        if (outcomeUnknown(err)) { unconfirmed.current = true; onRefresh(); }  // it may exist now: the list shows whether it does
+        throw err;
+      } finally {
+        busy.current = false;
+      }
     });
   };
   return (
-    <Modal open onClose={onClose} title={created ? "Organisation created" : "Create organisation"}
+    <Modal open onClose={close} title={created ? "Organisation created" : "Create organisation"}
       description={created ? undefined : "The server assigns the cell and isolation tier. The Organisation Admin receives a one-time temporary password and must change it at first sign-in."}
       footer={created ? (
         <>
           <Link href={`/organisations/${created.tenant_id}`} className={buttonClasses({ variant: "secondary" })}>Open organisation</Link>
-          <Button variant="primary" onClick={onClose}>Done</Button>
+          <Button variant="primary" onClick={close}>Done</Button>
         </>
       ) : (
         <>
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
+          <Button variant="secondary" onClick={close} disabled={a.busy}>Cancel</Button>
           <Button type="submit" form={formId} variant="primary" disabled={!ready} loading={a.busy}>{a.busy ? "Creating…" : "Create organisation"}</Button>
         </>
       )}>
@@ -390,7 +428,13 @@ function CreateOrganisation({ onClose, onCreated }: { onClose: () => void; onCre
         </>
       ) : (
         <form id={formId} onSubmit={submit} className="space-y-4">
-          {!!a.error && <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>}
+          {!!a.error && (outcomeUnknown(a.error) ? (
+            <Alert tone="warning" live="assertive" title="The organisation may have been created">
+              {unconfirmedReason(a.error)} It may have been created before then. The organisation list has been read again:
+              check it before trying again, so the organisation is not created twice. If it was created, its admin&apos;s
+              one-time password could not be shown here.
+            </Alert>
+          ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Organisation legal name" required className="sm:col-span-2"><TextInput value={f.legal_name} maxLength={200} onChange={set("legal_name")} /></Field>
             <Field label="First legal entity" required><TextInput value={f.entity_name} maxLength={200} onChange={set("entity_name")} /></Field>

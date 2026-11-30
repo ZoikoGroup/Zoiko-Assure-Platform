@@ -2,7 +2,9 @@
 
 import { useParams } from "next/navigation";
 import { useId, useRef, useState } from "react";
-import { api, download, useApi } from "@/lib/api";
+import { api, download, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { codeText, DATA_CLASS_CODES } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
@@ -23,6 +25,10 @@ export default function EvidenceRecord() {
   const [act, setAct] = useState<string | null>(null);
   const { can, why } = useCan();
   const name = useActorNames();
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(error)) return <NotFound record />;
   return (
     <>
       <PageHeader kicker={<A href="/evidence">← Evidence Records</A>} spec="WF-EVD-01 Evidence Record & Chain Explorer" title={e?.title ?? "Evidence"} subtitle={e ? `${e.origin_class} · ${e.acquisition_method}` : undefined}

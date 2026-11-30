@@ -99,7 +99,7 @@ export function PlatformUsers() {
   const open = (v: string) => { const t = v as TabKey; setTab(t); setOpened((s) => (s.has(t) ? s : new Set(s).add(t))); };
 
   // Each tab's reads, made the first time it is opened and kept while the page is open.
-  const sessions = useApi<Session[]>("/sessions");
+  const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
   const [staffQ, setStaffQ] = useState("");
   const [staffType, setStaffType] = useState("");
   const [staffRole, setStaffRole] = useState("");
@@ -108,8 +108,8 @@ export function PlatformUsers() {
   if (staffType) qs.set("actor_type", staffType);
   if (staffRole) qs.set("role", staffRole);
   const staffQuery = qs.toString();
-  const staff = useApi<StaffRow[]>(opened.has("staff") ? `/actors${staffQuery ? `?${staffQuery}` : ""}` : null);
-  const registry = useApi<RegistryOrg[]>(opened.has("admins") ? "/platform/organisations" : null);
+  const staff = useApi<StaffRow[]>(opened.has("staff") ? `/actors${staffQuery ? `?${staffQuery}` : ""}` : null, [], { keepOnFailure: false });
+  const registry = useApi<RegistryOrg[]>(opened.has("admins") ? "/platform/organisations" : null, [], { keepOnFailure: false });
 
   if (!me) return null;
   return (

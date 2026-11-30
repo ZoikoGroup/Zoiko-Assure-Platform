@@ -56,7 +56,7 @@ export default function FactRequests() {
           })}
         </Table>
       </Card>
-      <AssertModal subjectId={target?.subject_id} fact={target} onClose={() => setTarget(null)}
+      {target && <AssertModal key={target.fact_key} subjectId={target?.subject_id} fact={target} onClose={() => setTarget(null)}
         onDone={(r) => {
           setTarget(null);
           const imp: any[] = Array.isArray(r?.impact_reevaluations) ? r.impact_reevaluations : [];
@@ -64,7 +64,7 @@ export default function FactRequests() {
           const skipped = imp.filter((x) => x.error).map((x) => `${x.obligation}: ${describeDetail(x.error) || "could not be evaluated"}`);
           setMsg(`Fact recorded. Re-evaluated: ${done.join(", ") || "none"}.${skipped.length ? ` Not re-evaluated: ${skipped.join("; ")}` : ""}`);
           reload();
-        }} />
+        }} />}
     </>
   );
 }
