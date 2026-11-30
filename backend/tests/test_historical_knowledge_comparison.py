@@ -18,6 +18,13 @@ Defects fixed (both reproduced on the unchanged code by the tests marked below):
      cutoff on the left, knowledge recorded later was called a correction, a withdrawal was called added knowledge and
      LEGAL_VERSION_CHANGED ran from the newer version to the older. Classes are now assigned from the earlier cutoff to
      the later one; the two sides are still returned exactly as requested.
+  3. TIM-REQ-027 (knowledge-added vs knowledge-corrected): what was known was compared by assertion revision ID. A
+     future-dated change (PROSPECTIVE_CHANGE, or a WITHDRAWAL from a later date) closes the open revision and re-creates
+     its unaffected slice as a new SPLIT revision with the same content (ZA-TIM-001 §04: revision_id is "New for every
+     record-time revision or valid-time split segment"; §05: a prospective change carries "no 'prior error' flag"), so
+     at a date the change does not reach, the comparison reported KNOWLEDGE_CORRECTED although nothing known about that
+     date changed. What was known is now compared by the resolved assertion's content (typed value, provenance class,
+     source reference; ZA-APP-001 §03 FactAssertion), and the differences still name the revisions.
 Read-only: nothing is evaluated into storage, no fact conflict is recorded, no sequence is taken. Runs on SQLite and on
 PostgreSQL 17.
 """
@@ -158,29 +165,47 @@ def _subject(name: str, tenant: str = TA) -> str:
     return sid
 
 
-def _fact(sid, key, value, *, change_kind="CREATE", actor=CCO) -> str:
-    """Record a fact over the last 40 days onwards; returns the new revision's ID (None for a withdrawal)."""
-    body = {"fact_key": key, "value": value, "valid_from": (NOW - timedelta(days=40)).isoformat(),
+def _record(sid, key, value, *, change_kind="CREATE", actor=CCO, valid_from=None, source_ref=None) -> list[dict]:
+    """Record a fact from `valid_from` (default: 40 days ago) onwards; returns the revisions the write created."""
+    body = {"fact_key": key, "value": value, "valid_from": (valid_from or NOW - timedelta(days=40)).isoformat(),
             "change_kind": change_kind}
     if change_kind != "CREATE":
         body["reason"] = f"{change_kind.lower()} in test"
+    if source_ref is not None:
+        body["source_ref"] = source_ref
     r = S["client"].post(f"/api/subjects/{sid}/facts", headers=H(actor), json=body)
     assert r.status_code == 200, r.text
-    new = [x["revision_id"] for x in r.json()["revisions"] if x["record_to_seq"] is None
+    return r.json()["revisions"]
+
+
+def _fact(sid, key, value, **kw) -> str:
+    """Record a fact over the last 40 days onwards; returns the new revision's ID (None for a withdrawal)."""
+    new = [x["revision_id"] for x in _record(sid, key, value, **kw) if x["record_to_seq"] is None
            and x.get("change_kind") != "SPLIT"]
     return new[-1] if new else None
 
 
-def _compare(sid, left, right, odef=None, actor=CCO):
+def _compare(sid, left, right, odef=None, actor=CCO, valid_at=None):
     return S["client"].get("/api/history/compare", headers=H(actor), params={
-        "subject_id": sid, "obligation_definition_id": odef or S["odef"], "valid_at": NOW.isoformat(),
+        "subject_id": sid, "obligation_definition_id": odef or S["odef"], "valid_at": (valid_at or NOW).isoformat(),
         "left_seq": left, "right_seq": right})
 
 
-def _ok(sid, left, right, odef=None) -> dict:
-    r = _compare(sid, left, right, odef)
+def _ok(sid, left, right, odef=None, valid_at=None) -> dict:
+    r = _compare(sid, left, right, odef, valid_at=valid_at)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _consumed(side: dict, key: str) -> set:
+    """The fact revision(s) an answer's trace consumed for `key` (what its evaluation froze)."""
+    out, stack = set(), [side["trace"]]
+    while stack:
+        node = stack.pop()
+        if node.get("node_type") == "FACT_REF" and node.get("fact") == key:
+            out.add(node.get("fact_revision_id"))
+        stack.extend(node.get("children") or [])
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ defect 1
@@ -253,6 +278,129 @@ def test_a_rule_release_is_reported_from_the_earlier_version_to_the_later(client
     assert backward["differences"] == expected
 
 
+# ------------------------------------------------------------------------------------------------ defect 3 (TIM-REQ-027)
+LATER = NOW + timedelta(days=60)  # a valid date the future-dated changes below do reach (they start 30 days ahead)
+
+
+def _future_dated(name: str, change_kind: str) -> dict:
+    """Both rule facts are recorded over the last 40 days onwards (s1, EU true). A `change_kind` write recorded at s2 then
+    changes EU from 30 days ahead: false for a PROSPECTIVE_CHANGE, nothing for a WITHDRAWAL. It closes the open EU revision
+    and re-creates its slice before that date as a new SPLIT revision with the same content: today's knowledge is
+    unchanged, only its revision ID is new."""
+    sid = _subject(name)
+    _fact(sid, KIND, "CREDIT_INSTITUTION")
+    first = _fact(sid, EU, True)
+    s1 = _seq()
+    revs = _record(sid, EU, None if change_kind == "WITHDRAWAL" else False, change_kind=change_kind,
+                   valid_from=NOW + timedelta(days=30))
+    s2 = _seq()
+    split = [x for x in revs if x["change_kind"] == "SPLIT"]
+    later = [x["revision_id"] for x in revs if x["change_kind"] == change_kind]
+    assert len(split) == 1 and split[0]["revision_id"] != first, revs
+    assert (split[0]["value"], split[0]["provenance_class"], split[0]["source_ref"]) == (True, "P3_CUSTOMER_ATTESTED",
+                                                                                         None)
+    assert len(later) == (0 if change_kind == "WITHDRAWAL" else 1), revs
+    return {"sid": sid, "first": first, "split": split[0]["revision_id"], "later": later[0] if later else None,
+            "s1": s1, "s2": s2}
+
+
+def test_a_future_dated_change_is_not_a_correction_where_it_does_not_apply(client, world):
+    """Today, before the prospective change starts, the earlier answer rests on the original EU revision and the later
+    answer on its SPLIT slice: different revisions, the same knowledge (true, P3, no source). NO_SEMANTIC_CHANGE; the
+    comparison of revision IDs reported KNOWLEDGE_CORRECTED."""
+    w = _future_dated("split", "PROSPECTIVE_CHANGE")
+    forward = _ok(w["sid"], w["s1"], w["s2"])
+    assert (_consumed(forward["left"], EU), _consumed(forward["right"], EU)) == ({w["first"]}, {w["split"]})
+    assert (forward["left"]["outcome"], forward["right"]["outcome"]) == ("APPLIES", "APPLIES")
+    assert forward["differences"] == [{"type": "NO_SEMANTIC_CHANGE"}]
+
+
+def test_a_future_dated_change_is_not_a_correction_in_either_order(client, world):
+    """The same unaffected date with the later cutoff on the left: still NO_SEMANTIC_CHANGE (and the same cutoff on both
+    sides, before and after the change, too)."""
+    w = _future_dated("split-rev", "PROSPECTIVE_CHANGE")
+    backward = _ok(w["sid"], w["s2"], w["s1"])
+    assert (_consumed(backward["left"], EU), _consumed(backward["right"], EU)) == ({w["split"]}, {w["first"]})
+    assert backward["differences"] == [{"type": "NO_SEMANTIC_CHANGE"}]
+    for seq in (w["s1"], w["s2"]):
+        assert _ok(w["sid"], seq, seq)["differences"] == [{"type": "NO_SEMANTIC_CHANGE"}], seq
+
+
+def test_a_future_dated_change_is_still_reported_where_it_applies(client, world):
+    """At a date the prospective change does reach, what was known did change (true, then false): the difference is still
+    reported, naming the original revision and the change's revision, with the class the comparison already gave it, in
+    both orders. Comparing by content therefore hides only what is unchanged, not the change itself."""
+    w = _future_dated("split-later", "PROSPECTIVE_CHANGE")
+    forward = _ok(w["sid"], w["s1"], w["s2"], valid_at=LATER)
+    assert (forward["left"]["outcome"], forward["right"]["outcome"]) == ("APPLIES", "DOES_NOT_APPLY")
+    assert forward["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": w["first"],
+                                       "right": w["later"]}]
+    assert _ok(w["sid"], w["s2"], w["s1"], valid_at=LATER)["differences"] == [
+        {"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": w["later"], "right": w["first"]}]
+
+
+def test_a_future_dated_withdrawal_is_a_correction_only_where_it_applies(client, world):
+    """A withdrawal from 30 days ahead also splits the open revision. Today nothing known changed (NO_SEMANTIC_CHANGE, in
+    both orders; the comparison of revision IDs reported KNOWLEDGE_CORRECTED); 60 days ahead the withdrawal keeps its
+    existing class, KNOWLEDGE_CORRECTED from the revision to UNKNOWN, whichever side the later cutoff is on."""
+    w = _future_dated("split-withdrawn", "WITHDRAWAL")
+    for left, right in ((w["s1"], w["s2"]), (w["s2"], w["s1"])):
+        assert _ok(w["sid"], left, right)["differences"] == [{"type": "NO_SEMANTIC_CHANGE"}], (left, right)
+    forward = _ok(w["sid"], w["s1"], w["s2"], valid_at=LATER)
+    assert (forward["left"]["outcome"], forward["right"]["outcome"]) == ("APPLIES", "UNCERTAIN")
+    assert forward["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": w["first"],
+                                       "right": "UNKNOWN"}]
+    assert _ok(w["sid"], w["s2"], w["s1"], valid_at=LATER)["differences"] == [
+        {"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": "UNKNOWN", "right": w["first"]}]
+
+
+def test_a_same_date_correction_is_still_knowledge_corrected(client, world):
+    """A CORRECTION over the original's own valid interval that changes the value is a genuine correction of what was
+    known on the compared date: KNOWLEDGE_CORRECTED from the original revision to the correction, in both orders."""
+    sid = _subject("corrected")
+    _fact(sid, KIND, "CREDIT_INSTITUTION")
+    first = _fact(sid, EU, True)
+    s1 = _seq()
+    corrected = _fact(sid, EU, False, change_kind="CORRECTION")
+    s2 = _seq()
+    forward = _ok(sid, s1, s2)
+    assert (forward["left"]["outcome"], forward["right"]["outcome"]) == ("APPLIES", "DOES_NOT_APPLY")
+    assert forward["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": first, "right": corrected}]
+    assert _ok(sid, s2, s1)["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": corrected,
+                                                "right": first}]
+
+
+def test_a_corrected_source_or_provenance_is_knowledge_corrected(client, world):
+    """The source reference and the provenance class are part of what was known (ZA-APP-001 §03 FactAssertion "typed
+    value/ref, source_ref, provenance"): a correction that keeps the value but changes either one is KNOWLEDGE_CORRECTED,
+    although the answer's outcome is unchanged. Provenance is server-derived on the API (a person's write is P3), so the
+    system-sourced correction is written through the fact engine, as a certified connector would."""
+    from app.db import AdminSession
+    from app.engines.facts import assert_fact
+    from app.models import FactDefinition, Subject
+    sid = _subject("basis")
+    _fact(sid, KIND, "CREDIT_INSTITUTION")
+    first = _fact(sid, EU, True)
+    s1 = _seq()
+    source = f"Company register extract {TAG}"
+    sourced = _fact(sid, EU, True, change_kind="CORRECTION", source_ref=source)  # same value and provenance (P3)
+    s2 = _seq()
+    with AdminSession() as db:  # same value and source, provenance P1
+        fd = db.execute(select(FactDefinition).where(FactDefinition.key == EU)).scalars().one()
+        system = assert_fact(db, tenant_id=TA, subject=db.get(Subject, sid), fd=fd, value=True,
+                             valid_from=NOW - timedelta(days=40), valid_to=None, provenance_class="P1_SYSTEM_DIRECT",
+                             source_ref=source, actor_id=CCO, change_kind="CORRECTION",
+                             reason="certified connector confirmation in test")[-1].revision_id
+        db.commit()
+    s3 = _seq()
+    for left, right, a, b in ((s1, s2, first, sourced), (s2, s3, sourced, system)):
+        forward = _ok(sid, left, right)
+        assert (forward["left"]["outcome"], forward["right"]["outcome"]) == ("APPLIES", "APPLIES")
+        assert forward["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": a, "right": b}]
+        assert _ok(sid, right, left)["differences"] == [{"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": b,
+                                                         "right": a}]
+
+
 # ------------------------------------------------------------------------------------------------ guards
 def test_unchanged_knowledge_is_no_semantic_change(client, world):
     """The same cutoff on both sides, and two cutoffs between which only a fact the rule does not use changed."""
@@ -297,6 +445,31 @@ def test_the_comparison_is_read_only_and_deterministic(client, world):
     assert answers[1].json()["differences"] == [
         {"type": "KNOWLEDGE_CORRECTED", "fact": EU, "left": eu2, "right": eu},
         {"type": "KNOWLEDGE_ADDED", "fact": KIND, "left": kind, "right": "UNKNOWN"}]
+
+
+def test_each_side_echoes_the_record_watermark_it_was_answered_at(client, world):
+    """TIM-REQ-017 ("Historical APIs MUST echo the exact resolved RecordWatermark used for the response"): each side
+    echoes known_at {cell_id, record_seq} (as the assurance historical comparison's sides do; TIM §12 known_at), the
+    cutoff it was answered at in this cell, the subject's one home cell, next to the unchanged known_seq. In both orders,
+    on a side that could not be answered too, and never the current watermark (which has moved on). Another organisation
+    gets 404 with no coordinates."""
+    from app.db import CELL_ID
+    sid = _subject("watermark")
+    _fact(sid, EU, True)
+    s1 = _seq()
+    _fact(sid, KIND, "CREDIT_INSTITUTION")
+    s2 = _seq()
+    _fact(sid, "entity.microenterprise", True)
+    assert _seq() > s2
+    for left, right in ((s1, s2), (s2, s1)):
+        body = _ok(sid, left, right)
+        for side, seq in (("left", left), ("right", right)):
+            assert (body[side]["known_at"], body[side]["known_seq"]) == ({"cell_id": CELL_ID, "record_seq": seq}, seq)
+    unanswered = _ok(sid, S["before_release"], s1)
+    assert "error" in unanswered["left"]
+    assert unanswered["left"]["known_at"] == {"cell_id": CELL_ID, "record_seq": S["before_release"]}
+    r = _compare(sid, s1, s2, actor=CCO_B)
+    assert r.status_code == 404 and "known_at" not in r.text and "record_seq" not in r.text, r.text
 
 
 def test_another_organisation_cannot_compare_this_subject(client, world):

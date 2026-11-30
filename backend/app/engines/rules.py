@@ -259,10 +259,23 @@ def timestamp_value(v: Any) -> datetime | None:
 
 
 # ------------------------------------------------------------------ decision tables
+# The keys a decision table may carry at each level (ZA-RUL-001 §07; §11 stage 1 "Schema parse: RuleDraft conforms to
+# RuleSchemaVersion; unknown node/operator/field rejected"): those compile_decision_table reads, plus the §07 fields that
+# execute nothing (mutual_exclusivity_assertion, row_note, and row_result, whose only value for an applicability table is
+# MATCH). The compiler ignored every other key, so a misspelled one changed the rule without an error: a column's
+# {"operater": "GTE"} compiled as the default EQ. Any other key is refused before compilation.
+DECISION_TABLE_KEYS = frozenset({"decision_table_id", "table_mode", "columns", "rows", "source_mappings",
+                                 "mutual_exclusivity_assertion"})
+DECISION_TABLE_COLUMN_KEYS = frozenset({"column_id", "fact", "operator", "value_type"})
+DECISION_TABLE_ROW_KEYS = frozenset({"row_id", "cells", "source_mappings", "row_note", "row_result"})
+DECISION_TABLE_SET_REF_KEYS = frozenset({"set_version_id"})  # a set-reference cell: {"set_version_id": ...}
+
+
 def decision_table_shape_problems(table: Any) -> list[dict]:
     """Structural problems that stop a decision table from being compiled at all: the table is an object, ``columns``
     a list of objects each with a string ``column_id`` and ``fact``, ``rows`` a list of objects whose ``cells`` (if
-    present) is an object and whose ``row_id`` is a string. Reported as RUL_SCHEMA_INVALID, never raised."""
+    present) is an object and whose ``row_id`` is a string, and no object carries a key its level does not define
+    (_unknown_key_problems). Reported as RUL_SCHEMA_INVALID, never raised."""
     if not isinstance(table, dict):
         return [_issue("RUL_SCHEMA_INVALID", "decision_table must be an object.")]
     issues = []
@@ -275,6 +288,46 @@ def decision_table_shape_problems(table: Any) -> list[dict]:
             for r in rows):
         issues.append(_issue("RUL_SCHEMA_INVALID", "rows must be a list of objects with a string row_id and an object "
                                                    "of cells."))
+    return issues + _unknown_key_problems(table)
+
+
+def _unknown_key_problems(table: dict) -> list[dict]:
+    """One RUL_SCHEMA_INVALID per key the RuleSchemaVersion does not define at its level, and per row_result other than
+    MATCH, in a fixed order whatever the order of the submitted keys: the table's keys (sorted), then each column and each
+    row in table order, a row's own keys (sorted) before its set-reference cells (by column id). Row problems carry the
+    row's node_id, as the compiler's other row issues do."""
+    def unknown(obj: dict, allowed: frozenset) -> list:
+        return sorted((k for k in obj if k not in allowed), key=str)
+
+    def only(allowed: frozenset) -> str:
+        return ", ".join(sorted(allowed))
+
+    issues = [_issue("RUL_SCHEMA_INVALID", f"Decision table has unknown key {k!r}; a decision table has only "
+                                           f"{only(DECISION_TABLE_KEYS)}.") for k in unknown(table, DECISION_TABLE_KEYS)]
+    cols, rows = table.get("columns"), table.get("rows")
+    for col in cols if isinstance(cols, list) else ():
+        if isinstance(col, dict):
+            issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table column {col.get('column_id')} has unknown key {k!r}; "
+                                                    f"a column has only {only(DECISION_TABLE_COLUMN_KEYS)}.")
+                       for k in unknown(col, DECISION_TABLE_COLUMN_KEYS)]
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("row_id")
+        node = f"row_{rid}"
+        issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} has unknown key {k!r}; a row has only "
+                                                f"{only(DECISION_TABLE_ROW_KEYS)}.", node)
+                   for k in unknown(row, DECISION_TABLE_ROW_KEYS)]
+        if "row_result" in row and row["row_result"] != "MATCH":
+            issues.append(_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} has row_result {row['row_result']!r}; "
+                                                       "an applicability table defines MATCH only (ZA-RUL-001 §07).", node))
+        cells = row.get("cells")
+        for cid in sorted(cells, key=str) if isinstance(cells, dict) else ():
+            v = cells[cid]
+            if isinstance(v, dict) and "set_version_id" in v:  # compiled as a SET_REF; any other key was dropped
+                issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} cell {cid} has unknown key {k!r}; a "
+                                                        "set-reference cell is {\"set_version_id\": ...} only.", node)
+                           for k in unknown(v, DECISION_TABLE_SET_REF_KEYS)]
     return issues
 
 
@@ -470,6 +523,54 @@ def _ast_table_issues(n: dict, nid, nt: str, table_rows: set) -> list[dict]:
     return out
 
 
+def _single_match_issues(n: dict, nt: str) -> list[dict]:
+    """RUL-REQ-013 ("SINGLE_MATCH_VALIDATED tables MUST prove/test mutual exclusivity"), §11 stage 6 and §18
+    RUL_DECISION_OVERLAP for a node with single-match semantics however it was authored: an ANY node with
+    `single_match: true` (the compiled form of a SINGLE_MATCH_VALIDATED table; Evaluator.truth applies the semantics to
+    every such node). The AST was validated without the proof, so an AST-authored single-match node whose rows can both
+    match passed every gate and could only fail at runtime (RUNTIME_RULE_INVARIANT_BREACH, "Publication should have
+    prevented it", §07).
+
+    The proof is the compiler's (compile_decision_table, and the one Evaluator.truth relies on for TRUE + UNKNOWN rows):
+    two rows are exclusive when both compare one input by EQ with a constant and the constants are distinct by value
+    (_distinct_values). In the AST a row is an ALL node of conditions (TL-1), a column condition is a PREDICATE EQ with
+    args [FactRef f, Constant of type T] (the compiler's own output), and the column is (f, T); a PREDICATE child is a row
+    of that one condition (ALL of one child evaluates as the child). Nothing else proves anything: another node, operator,
+    argument order or a nested condition leaves the pair unproven. Every unproven pair is RUL_DECISION_OVERLAP, worded and
+    located exactly as the compiler words it for a compiled table (row_id, else node_id; the row's node_id), so a compiled
+    table is not reported twice. Malformed metadata is reported by the walk and is not proven here."""
+    if nt != "ANY" or n.get("single_match") is not True or not isinstance(n.get("children"), list):
+        return []
+    rows = []
+    for i, row in enumerate(n["children"]):
+        if not isinstance(row, dict):
+            rows.append((f"child {i}", None, {}))
+            continue
+        rid, rnid = row.get("row_id"), row.get("node_id")
+        label = rid if isinstance(rid, str) and rid.strip() else rnid if isinstance(rnid, str) else f"child {i}"
+        parts = row.get("children") if row.get("node_type") == "ALL" else [row]
+        conditions: dict[tuple, list] = {}
+        for p in parts if isinstance(parts, list) else ():
+            if not isinstance(p, dict):
+                continue
+            args = p.get("args")
+            if not (p.get("node_type") == "PREDICATE" and p.get("operator") == "EQ" and isinstance(args, list)
+                    and len(args) == 2 and all(isinstance(a, dict) for a in args)):
+                continue
+            f, c = args
+            if f.get("node_type") == "FACT_REF" and c.get("node_type") == "CONST" and isinstance(f.get("fact"), str) \
+                    and isinstance(c.get("type"), str) and "value" in c:
+                conditions.setdefault((f["fact"], c["type"]), []).append(c["value"])
+        rows.append((label, rnid if isinstance(rnid, str) else None, conditions))
+    out = []
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            (li, ni, ci), (lj, _, cj) = rows[i], rows[j]
+            if not any(_distinct_values(col[1], a, b) for col in ci.keys() & cj.keys() for a in ci[col] for b in cj[col]):
+                out.append(_issue("RUL_DECISION_OVERLAP", f"Rows {li} and {lj} are not provably exclusive.", ni))
+    return out
+
+
 def _distinct_values(value_type: Any, a: Any, b: Any) -> bool:
     """Whether two EQ cell constants of one column can never both equal a fact value (RUL-REQ-013 exclusivity proof).
     They are compared as the evaluator compares them (_coerce): "1.0" and "1.00" are one DECIMAL, and two spellings of
@@ -539,6 +640,7 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
                                                        f"on {nt}.", nid))
         issues.extend(_table_limit_issues(n, nid))
         issues.extend(_ast_table_issues(n, nid, nt, table_rows))
+        issues.extend(_single_match_issues(n, nt))
         sm = _mapping_refs(n, nid, issues)
         if len(sm) > LIMITS["max_source_mappings_per_node"]:
             issues.append(_limit_issue("max_source_mappings_per_node", "Too many source mappings on node.", nid))
@@ -937,7 +1039,10 @@ class _Eval:
                 if op == "IS_UNKNOWN":
                     res = FALSE if known else TRUE
                 else:
-                    res = TRUE if known else (FALSE if reason == "KNOWN_ABSENT" else UNKNOWN)
+                    # ZA-RUL-001 §05: FALSE only "when FactDefinition policy establishes legitimate absence as known
+                    # absence"; no FactDefinition models known absence and no reason code declares it (GLS-REQ-008,
+                    # codes.REASON_CODES), so an unresolved fact is UNKNOWN, whatever its reason.
+                    res = TRUE if known else UNKNOWN
                 base.update(result=res, children=[at])
                 if res == UNKNOWN:
                     base["reason_code"] = reason

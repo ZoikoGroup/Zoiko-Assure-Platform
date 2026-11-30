@@ -113,7 +113,7 @@ def obligations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     # The related rows of exactly these obligations, selected by the same predicate as the register itself.
     definitions = {r.obligation_definition_id: r for r in db.execute(
         select(ObligationDefinition.obligation_definition_id, ObligationDefinition.key, ObligationDefinition.title,
-               ObligationDefinition.schedule_kind)
+               ObligationDefinition.schedule_kind, ObligationDefinition.coverage_mode)
         .where(ObligationDefinition.obligation_definition_id.in_(
             select(ObligationInstance.obligation_definition_id).where(*current))))}
     subjects = {s.subject_id: s for s in db.execute(select(Subject).where(
@@ -139,9 +139,13 @@ def obligations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         od, subject, snap = (definitions.get(o.obligation_definition_id), subjects.get(o.subject_id),
                              latest.get(o.lineage_id))
         # Referenced by ID only (no foreign key from tenant records to the catalogue): a definition or subject that
-        # cannot be found is reported as missing, never a failure of the whole register.
-        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind} if od else
-                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind"))
+        # cannot be found is reported as missing, never a failure of the whole register. The definition's stored
+        # coverage_mode, as the dossier's `definition` shows it (GLS-REQ-018: a MONITORING_ONLY / NOT_COVERED / RETIRED
+        # definition's obligation is never read as encoded support); null with the other fields when it is missing.
+        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind,
+                            "coverage_mode": od.coverage_mode} if od else
+                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind",
+                                    "coverage_mode"))
         d["subject"] = to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name")
         # Serialised by to_dict from an unattached snapshot holding the register's columns, as the full row was.
         d["latest_snapshot"] = ({k: v for k, v in to_dict(AssuranceSnapshot(**{
@@ -182,8 +186,11 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     controls = []
     now = datetime.now(timezone.utc)
     for k in sorted(keys) if subject else []:  # without its subject no implementation can be resolved
+        # Known by the record watermark this answer echoes (TIM-REQ-017): the requested cutoff, or for a current read
+        # the watermark read above (ZA-TIM-001 §03 CURRENT: known_at = latest committed watermark), never a record
+        # committed while the dossier is being read.
         ci = asr._resolve_impl(ctx.db, ctx.tenant, k, subject, now - timedelta(days=1), now,
-                               as_of_record_seq if as_of_record_seq is not None else 10**15)
+                               as_of_record_seq if as_of_record_seq is not None else now_seq)
         cd = ctx.db.execute(select(ControlDefinition).where(ControlDefinition.key == k)).scalars().first()
         controls.append({"control_key": k, "title": cd.title if cd else k,
                          "implementation": to_dict(ci) if ci else None})
@@ -452,6 +459,16 @@ def _require_known_cutoff(db, cutoff: int | None) -> None:
                                   "message": f"record_cutoff_seq is beyond the current record sequence {now_seq}"})
 
 
+def _snapshot_watermark(record_cutoff_seq: int) -> dict:
+    """TIM-REQ-017 ("Historical APIs MUST echo the exact resolved RecordWatermark used for the response") for a snapshot
+    response: the snapshot's own record cutoff (TIM §10 "record_cutoff: Exact RecordWatermark used for knowledge state"),
+    the one resolved for it when it was computed (the requested cutoff, or the watermark at that moment for a current
+    request), never today's watermark for a stored snapshot. One obligation is one entity and so one home cell (TIM §11
+    "Record watermark scope"), this cell, whose sequence record_cutoff_seq is, named as the dossier names it. recorded_at
+    is not echoed: no record keeps the time of a past sequence."""
+    return {"cell_id": CELL_ID, "record_seq": record_cutoff_seq}
+
+
 @router.post("/obligations/{lineage}/snapshots")
 def create_snapshot(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize("request_evaluation", "package"))):
     # A persisted snapshot is an assurance record and can open issues; read-only roles may only preview.
@@ -461,7 +478,7 @@ def create_snapshot(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize("
                              period_to=body.period_to, record_cutoff_seq=body.record_cutoff_seq, perspective=persp,
                              actor_id=ctx.actor.actor_id)
     ctx.db.commit()
-    return r
+    return {**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])}
 
 
 @router.post("/obligations/{lineage}/preview")
@@ -471,7 +488,7 @@ def preview(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize(*DOSSIER_
                              period_to=body.period_to, record_cutoff_seq=body.record_cutoff_seq,
                              perspective=body.perspective, actor_id=ctx.actor.actor_id, persist=False)
     ctx.db.rollback()
-    return r
+    return {**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])}
 
 
 class ComparisonSideIn(BaseModel):
@@ -532,7 +549,8 @@ def historical_comparison(lineage: str, body: ComparisonIn,
 
 @router.get("/snapshots/{snapshot_id}")
 def get_snapshot(snapshot_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, entity=SNAPSHOT))):
-    return to_dict(ctx.scoped(ctx.db.get(AssuranceSnapshot, snapshot_id), "snapshot"))
+    s = ctx.scoped(ctx.db.get(AssuranceSnapshot, snapshot_id), "snapshot")
+    return {**to_dict(s), "record_watermark": _snapshot_watermark(s.record_cutoff_seq)}
 
 
 @router.get("/snapshots/{snapshot_id}/reproduce")
@@ -558,8 +576,8 @@ def reproduce(snapshot_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, enti
             "dependency_digest_match": ok_digest, "reproducible": same and engine_matches,
             "status": "ENGINE_CHANGED" if not engine_matches else "REPRODUCED" if same else "NOT_REPRODUCED",
             "rollup_engine_version": {"recorded": s.rollup_engine_version, "running": codes.ROLLUP_ENGINE_VERSION},
-            "record_cutoff_seq": s.record_cutoff_seq, "evaluation_instant": r["evaluation_instant"],
-            "history_problems": r["history_problems"]}
+            "record_cutoff_seq": s.record_cutoff_seq, "record_watermark": _snapshot_watermark(s.record_cutoff_seq),
+            "evaluation_instant": r["evaluation_instant"], "history_problems": r["history_problems"]}
 
 
 # ------------------------------------------------------------------ occurrences
@@ -608,10 +626,23 @@ def occurrence_events(occurrence_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_
 
 
 # ------------------------------------------------------------------ controls
+def _current_watermark(record_seq: int) -> dict:
+    """The record watermark a current control state was derived at, as GET /controls/{id}/state echoes it for the
+    current perspective (TIM-REQ-017's shape): this cell and the record sequence used as the cutoff."""
+    return {"cell_id": CELL_ID, "record_seq": record_seq, "perspective": "CURRENT"}
+
+
 @router.get("/controls")
 def controls(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     out = []
     now = datetime.now(timezone.utc)
+    window_from = now - timedelta(days=1)
+    # STA-REQ-028 / DAT-REQ-019: a derived current state names the record watermark it was derived at (one for the
+    # whole list) and the stored immutable evaluation with exactly these inputs and this result, or null when none is
+    # stored (asr.control_state_at, the reference GET /controls/{id}/state gives). It used to be derived at an
+    # artificial cutoff (10**15) that no stored evaluation carries, so it could name neither; the state and reason
+    # codes are the same.
+    cutoff = current_watermark(ctx.db)["record_seq"]
     cis = ctx.db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == ctx.tenant)
                          .order_by(ControlImplementation.record_seq,
                                    ControlImplementation.control_implementation_id)).scalars().all()
@@ -626,9 +657,11 @@ def controls(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         d["definition"] = to_dict(cd)
         d["subject"] = ctx.db.get(Subject, ci.subject_id).display_name
         try:
-            ce = asr.evaluate_control(ctx.db, ci, now - timedelta(days=1), now, 10**15, persist=False)
+            ce = asr.control_state_at(ctx.db, ci, window_from, now, cutoff)
             d["current_state"] = {"state": ce["state"], "reason_codes": ce["reason_codes"], "window": "last 24h",
-                                  "note": "Convenience view; authoritative state is the immutable ControlEvaluation."}
+                                  "note": "Convenience view; authoritative state is the immutable ControlEvaluation.",
+                                  "evaluation_id": ce["evaluation_id"], "record_watermark": _current_watermark(cutoff),
+                                  "window_from": window_from, "window_to": now}
         except asr.AssuranceConfigurationError as e:  # shown as an error, never as a control state (STA §16)
             d["current_state"] = {"state": None, "configuration_error": e.detail, "window": "last 24h"}
         out.append(d)
@@ -646,7 +679,11 @@ def control_detail(ci_id: str, days: int = 30, ctx: Ctx = Depends(authorize(*DOS
     except OverflowError:
         raise HTTPException(422, "days is out of range for a control window") from None
     try:  # days <= 0 is an empty or inverted window: the engine refuses it (422) before any state is derived
-        ce = asr.evaluate_control(ctx.db, ci, window_from, now, 10**15, persist=False)
+        # Derived at the current record watermark and named with it, its exact window and the stored identical
+        # evaluation (or null), as the control list does (STA-REQ-028 / DAT-REQ-019).
+        cutoff = current_watermark(ctx.db)["record_seq"]
+        ce = {**asr.control_state_at(ctx.db, ci, window_from, now, cutoff),
+              "record_watermark": _current_watermark(cutoff), "window_from": window_from, "window_to": now}
     except asr.AssuranceConfigurationError as e:  # an error object, never a control state (STA §16)
         ce = {"state": None, "configuration_error": e.detail}
     # Every read is scoped to the caller's organisation in the query itself, not only by row-level security (which the

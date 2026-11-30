@@ -75,6 +75,23 @@ def shadow_report_for(db, draft) -> dict:
                       "superseded_rule_version_id": prev.rule_version_id if prev else None}}
 
 
+def shadow_impact_of(odef_id: str, ast: dict) -> dict:
+    """The shadow engine's report for `ast` as POST /rules/drafts/{id}/shadow computes it (applicability.shadow_impact in
+    system scope, with the required facts validation reports), for content static validation refuses before any shadow
+    run (a SINGLE_MATCH node without an exclusivity proof, RUL-REQ-013): the shadow's own accounting of what such content
+    does at runtime stays tested. Read-only; nothing is committed."""
+    from app.db import AdminSession
+    from app.engines import applicability as appl
+    from app.engines import rules
+    from app.models import ObligationDefinition
+    from app.security import system_scope
+    with AdminSession() as db:
+        required = rules.validate(ast, appl.load_fact_defs(db), appl.load_sets(db))["required_facts"]
+        with system_scope(db, "test: shadow impact of content refused before a shadow run"):
+            return appl.shadow_impact(db, odef=db.get(ObligationDefinition, odef_id), candidate_ast=ast,
+                                      candidate_required=required)
+
+
 def add_principal(db, **fields):
     """A test principal whose roles (fields["roles"]) are granted the way the application grants them since Stage 4b:
     recorded organisation-/platform-wide assignments in the role registry, not the org_actor.roles cache."""

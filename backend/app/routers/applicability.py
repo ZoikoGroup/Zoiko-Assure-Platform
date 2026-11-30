@@ -16,7 +16,7 @@ from ..engines.facts import (assert_fact, assertion_view, display_value, input_b
                              overlapping_current_revisions, resolve_fact)
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, DeterminationChallenge,
                       FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject)
-from ..platform import audit, current_watermark, emit, ensure_utc, next_record_seq, to_dict
+from ..platform import audit, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict
 from ..security import DOSSIER_READ, READ, Ctx, authorize, entity_of
 
 router = APIRouter()
@@ -326,6 +326,11 @@ def assert_fact_ep(subject_id: str, body: FactIn, ctx: Ctx = Depends(authorize("
     return {"revisions": [_fact_row(ctx.db, a, fd) for a in created], "impact_reevaluations": reeval}
 
 
+# ZA-API-001 §08: an optional Idempotency-Key on evaluation requests and the two determination actions
+# (engines/idempotency.py).
+IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
+
+
 class EvalIn(BaseModel):
     model_config = ConfigDict(extra="forbid")  # API-REQ-014: unknown fields are refused
     subject_id: str
@@ -401,8 +406,21 @@ def evaluation_provenance(e: ApplicabilityEvaluation, rule: RuleVersion, trace: 
     return catalog.with_problems(trace, catalog.evaluation_rule_problems(e, rule))
 
 
+EVALUATE_OPERATION = "POST /applicability/evaluations"
+
+
 @router.post("/applicability/evaluations")
-def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evaluation"))):
+def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evaluation")),
+                       idempotency_key: IdempotencyKey = None):
+    """Request (and record) an evaluation (APP-REQ-016: "Evaluation requests ... MUST be idempotent under retries and
+    concurrency"). Without an Idempotency-Key nothing changes. With one (engines/idempotency.py, ZA-API-001 §08, as the
+    determination actions use it), the request as the evaluation reads it is bound to the key: a retry returns the
+    evaluation the first request committed ("exact replay returns the previously committed evaluation response or
+    equivalent reference", APP §06), never a second one, even when the record watermark or the facts moved in between
+    (the defaults are resolved when evaluating: now and the current watermark); the key with another request is 409
+    idempotency_conflict; a concurrent duplicate waits for the first. The key is recorded in the evaluation's own
+    transaction, so a request that fails records nothing and its retry evaluates. The subject is checked first, so a key
+    never answers for a subject the caller cannot see."""
     s = ctx.scoped(ctx.db.get(Subject, body.subject_id), "subject")
     od = ctx.db.get(ObligationDefinition, body.obligation_definition_id)
     if not od:
@@ -411,10 +429,22 @@ def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evalu
     if body.record_cutoff_seq is not None and body.record_cutoff_seq > now_seq:
         raise HTTPException(422, {"error": "RECORD_SEQ_IN_FUTURE",
                                   "message": f"record_cutoff_seq is beyond the current record sequence {now_seq}"})
+    # As the evaluation reads it: the effective instant in UTC (the evaluation's own reading), an omitted one as omitted.
+    request = {"subject_id": body.subject_id, "obligation_definition_id": body.obligation_definition_id,
+               "effective_at": ensure_utc(body.effective_at).isoformat() if body.effective_at else None,
+               "record_cutoff_seq": body.record_cutoff_seq, "trigger": body.trigger}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=EVALUATE_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        prior = ctx.db.get(ApplicabilityEvaluation, done)
+        if prior is not None and prior.tenant_id == ctx.tenant:
+            return _eval_view(ctx.db, prior)
     with appl.integrity_fail_closed(ctx.db, actor=ctx.actor, tenant_id=ctx.tenant):
         ev = appl.evaluate(ctx.db, tenant_id=ctx.tenant, subject=s, odef=od,
                            effective_at=body.effective_at or datetime.now(timezone.utc),
                            record_cutoff_seq=body.record_cutoff_seq, trigger=body.trigger, actor_id=ctx.actor.actor_id)
+        idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=EVALUATE_OPERATION, key=idempotency_key,
+                             request=request, result_ref=ev.evaluation_id)
     ctx.db.commit()
     return _eval_view(ctx.db, ev)
 
@@ -613,6 +643,10 @@ def determinations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         d["subject"] = s.display_name if s else None
         d["obligation_definition"] = od.key if od else None
         d["obligation_title"] = od.title if od else None
+        # The definition's stored coverage_mode (GLS-REQ-018; ZA-API-001 §17 field name), as the dossier and the
+        # evaluation's regulatory_provenance show it: a candidate of a definition that is not ENCODED is never read as
+        # encoded support. None, like the key, when the definition cannot be found.
+        d["coverage_mode"] = od.coverage_mode if od else None
         # A reference that cannot be found is named, never a failure of the whole register (no foreign key covers it).
         d["missing_references"] = [k for k, v in (("subject_id", s), ("obligation_definition_id", od)) if v is None]
         out.append(d)
@@ -629,10 +663,6 @@ class AttestIn(BaseModel):
     # when sent, a decision on any other revision or evaluation is refused with 409.
     revision_id: str | None = Field(default=None, max_length=36)
     evaluation_id: str | None = Field(default=None, max_length=36)
-
-
-# ZA-API-001 §08: an optional Idempotency-Key on the two determination actions (engines/idempotency.py).
-IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
 @router.post("/applicability/determinations/{lineage_id}/attest")
@@ -885,9 +915,11 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
     Differences use the TIM §12 classes, each of which says what a later record did, so they are assigned from the
     earlier cutoff to the later one whichever side the caller put it on (the sides are returned as requested;
     LEGAL_VERSION_CHANGED runs from the earlier answer's rule version to the later one's). A fact is compared by what was
-    known about it at each cutoff (its resolution there, as the evaluation freezes it: the assertion revision, or
-    UNKNOWN), for every fact either answer's trace consulted: a fact that one answer's rule path skipped is not a change
-    of knowledge. Read-only: no evaluation or fact conflict is recorded."""
+    known about it at each cutoff (its resolution there: the resolved assertion's content, or UNKNOWN; see _known_facts),
+    for every fact either answer's trace consulted: a fact that one answer's rule path skipped is not a change of
+    knowledge, and neither is a new revision ID with the same content (TIM-REQ-027: a valid-time split re-creates an
+    unaffected slice as a new revision). A difference still names the revision (or UNKNOWN) on each side. Read-only: no
+    evaluation or fact conflict is recorded."""
     s = ctx.scoped(ctx.db.get(Subject, subject_id), "subject")
     od = ctx.db.get(ObligationDefinition, obligation_definition_id)
     if od is None:
@@ -899,12 +931,16 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
     sides = {}
     with appl.integrity_fail_closed(ctx.db, actor=ctx.actor, tenant_id=ctx.tenant):
         for name, seq in (("left", left_seq), ("right", right_seq)):
+            # TIM-REQ-017: each side echoes the exact RecordWatermark it was answered at, as the assurance historical
+            # comparison's sides do and TIM §12's compare wireframe shows (known_at: cell + seq): this cell's sequence,
+            # the subject's single home cell. recorded_at is not echoed: no record keeps it for a past sequence.
+            known_at = {"cell_id": CELL_ID, "record_seq": seq}
             try:
                 r = appl.evaluate(ctx.db, tenant_id=ctx.tenant, subject=s, odef=od, effective_at=valid_at,
                                   record_cutoff_seq=seq, trigger="RECONSTRUCTION", actor_id=ctx.actor.actor_id, persist=False)
-                sides[name] = {"known_seq": seq, **r}
+                sides[name] = {"known_seq": seq, "known_at": known_at, **r}
             except HTTPException as e:
-                sides[name] = {"known_seq": seq, "error": e.detail}
+                sides[name] = {"known_seq": seq, "known_at": known_at, "error": e.detail}
     diffs = []
     if "rule_version_id" in sides["left"] and "rule_version_id" in sides["right"]:
         # TIM §12: "A later record introduced ..." / "Later record corrected ..." / "Later ... rule release changed ...".
@@ -916,24 +952,45 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
         known = {name: _known_facts(ctx.db, ctx.tenant, s, consulted, valid_at, seq)
                  for name, seq in (("left", left_seq), ("right", right_seq))}
         for k in consulted:
-            if known["left"][k] != known["right"][k]:
-                diffs.append({"type": "KNOWLEDGE_ADDED" if known[earlier][k] == "UNKNOWN" else "KNOWLEDGE_CORRECTED",
-                              "fact": k, "left": known["left"][k], "right": known["right"][k]})
+            (left_rev, left_content), (right_rev, right_content) = known["left"][k], known["right"][k]
+            if left_content != right_content:
+                diffs.append({"type": "KNOWLEDGE_ADDED" if known[earlier][k][0] == "UNKNOWN" else "KNOWLEDGE_CORRECTED",
+                              "fact": k, "left": left_rev, "right": right_rev})
         if not diffs:
             diffs.append({"type": "NO_SEMANTIC_CHANGE"})
     return {"valid_at": valid_at, "left": sides["left"], "right": sides["right"], "differences": diffs}
 
 
 def _known_facts(db, tenant_id: str, subject: Subject, keys: list[str], valid_at: datetime,
-                 known_seq: int) -> dict[str, str]:
-    """Fact key -> the assertion revision known for it at ``known_seq`` for ``valid_at``, or "UNKNOWN": the resolution
-    an evaluation at that cutoff freezes (appl.evaluate fact_inputs / unknown_facts), never recording a conflict."""
+                 known_seq: int) -> dict[str, tuple[str, tuple | None]]:
+    """Fact key -> (revision, content) known for it at ``known_seq`` for ``valid_at``: the assertion revision the
+    resolution an evaluation at that cutoff freezes (appl.evaluate fact_inputs / unknown_facts) chose, or "UNKNOWN" (any
+    reason, None content). Never records a conflict.
+
+    The content is what that revision asserts, and is what /history/compare compares: ZA-APP-001 §03 FactAssertion
+    "typed value/ref, source_ref, provenance" for the subject holding the fact (the typed value as the evaluation freezes
+    it, typed_value_hash). The revision ID is not part of it: ZA-TIM-001 §04 makes revision_id "New for every record-time
+    revision or valid-time split segment", so a future-dated change re-creates the unaffected slice before it as a new
+    revision with the same content, which is no change of knowledge at a date it does not reach (TIM-REQ-027). Valid and
+    record range, change kind, reason and actor are record metadata (TIM §12 NO_SEMANTIC_CHANGE)."""
     fds = {f.key: f for f in db.execute(select(FactDefinition).where(FactDefinition.key.in_(keys or ["-"]))).scalars()}
+    resolved = {k: resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fds[k], effective_at=valid_at,
+                                known_seq=known_seq, create_conflicts=False) if k in fds else {"known": False}
+                for k in keys}
+    # resolve_fact's result carries no source reference (and is GET /subjects/{id}/facts' resolution as is), so it is read
+    # here, for the resolved revisions only: one primary-key lookup, no other fact history.
+    ids = sorted({r["revision_id"] for r in resolved.values() if r["known"]})
+    stored = {rid: (value_type, source_ref) for rid, value_type, source_ref in db.execute(
+        select(FactAssertion.revision_id, FactAssertion.value_type, FactAssertion.source_ref).where(
+            FactAssertion.tenant_id == tenant_id, FactAssertion.revision_id.in_(ids)))} if ids else {}
     out = {}
-    for k in keys:
-        r = resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fds[k], effective_at=valid_at,
-                         known_seq=known_seq, create_conflicts=False) if k in fds else {"known": False}
-        out[k] = r["revision_id"] if r["known"] else "UNKNOWN"
+    for k, r in resolved.items():
+        if not r["known"]:
+            out[k] = ("UNKNOWN", None)
+            continue
+        value_type, source_ref = stored[r["revision_id"]]
+        out[k] = (r["revision_id"], (r["holder_subject_id"], value_type, digest({"v": r["value"]}),
+                                     r["provenance_class"], source_ref))
     return out
 
 

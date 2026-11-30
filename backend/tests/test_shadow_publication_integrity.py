@@ -267,16 +267,25 @@ def test_a_shadow_impact_with_a_runtime_invariant_breach_blocks_publication(clie
     in force, which would make later evaluations of this definition fail.
 
     RUL §15: "Any SINGLE_MATCH runtime overlap in shadow testing blocks publication"; "no unexplained runtime invariant
-    breach". The candidate passes static validation and every golden vector, but one subject meets both branches of
-    its SINGLE_MATCH node: the shadow run records an execution error, and the release is refused with nothing written."""
+    breach". The candidate passes every golden vector, but its SINGLE_MATCH branches test different facts, so nothing
+    proves them exclusive (RUL-REQ-013, now proven on AST content too): review refuses it with RUL_DECISION_OVERLAP
+    before any vector runs, so it is never shadowed or published, and nothing is written by the refused release. The
+    overlap the shadow would record (a subject meeting both branches) is checked on the shadow engine."""
+    from conftest import shadow_impact_of
     _subject(client, "breach")  # established in the EU and a credit institution: both branches TRUE
-    did = _reviewed(client, _body(single=True))
-    rep = _draft_row(did).shadow_report
+    body = _body(single=True)
+    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
+    assert d.status_code == 200, d.text
+    did = d.json()["draft_id"]
+    r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_OVERLAP", r.text
+    assert (_draft_row(did).status, _draft_row(did).vector_report, _draft_row(did).shadow_report) == (
+        "VALIDATION_FAILED", None, None)
+    rep = shadow_impact_of(S["odef"], body["ast"])
     assert rep["execution_errors"] >= 1, rep
     before = db_fingerprint()
     r = _publish(client, did)
     assert r.status_code == 409, r.text
-    assert r.json()["detail"]["error"] == "SHADOW_IMPACT_INCOMPLETE" and r.json()["detail"]["execution_errors"] == rep["execution_errors"]
     assert db_fingerprint() == before
 
 

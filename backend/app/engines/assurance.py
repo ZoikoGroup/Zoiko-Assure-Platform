@@ -674,10 +674,9 @@ def eval_expression(node: dict, leaf_fn, comp_fn, occ_fn) -> dict:
 
 
 # ------------------------------------------------------------------ period roll-up
-def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
-    cd = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
-    if not cd:
-        return None
+def _leaf_subject_ids(db, tenant_id, subject: Subject) -> list[str]:
+    """The subjects whose control implementations a selector CONTROL leaf of ``subject``'s obligation may evaluate, in
+    preference order: the subject itself, then its legal entity's LEGAL_ENTITY subject."""
     subj_ids = [subject.subject_id]
     if subject.entity_id:
         ent = db.execute(select(Subject).where(Subject.tenant_id == tenant_id, Subject.entity_id == subject.entity_id,
@@ -685,6 +684,14 @@ def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
                          .order_by(Subject.subject_id)).scalars().first()
         if ent:
             subj_ids.append(ent.subject_id)
+    return subj_ids
+
+
+def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
+    cd = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
+    if not cd:
+        return None
+    subj_ids = _leaf_subject_ids(db, tenant_id, subject)
     impls = db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == tenant_id,
                                                            ControlImplementation.control_definition_id == cd.control_definition_id,
                                                            ControlImplementation.subject_id.in_(subj_ids),
@@ -719,6 +726,37 @@ def _comp_ids(node) -> set[str]:
     for k in ("primary", "compensating"):
         if node.get(k):
             out |= _comp_ids(node[k])
+    return out
+
+
+def _exact_impl_ids(node) -> set[str]:
+    """The control implementations CONTROL leaves bind exactly (control_implementation_id; engines/satisfaction.py)."""
+    out = set()
+    if not isinstance(node, dict):
+        return out
+    if node.get("node_type") == "CONTROL" and isinstance(node.get("control_implementation_id"), str):
+        out.add(node["control_implementation_id"])
+    for c in node.get("children", []) or []:
+        out |= _exact_impl_ids(c)
+    for k in ("primary", "compensating"):
+        out |= _exact_impl_ids(node.get(k))
+    return out
+
+
+def _leaf_implementation_candidates(db, tenant_id, subject: Subject, exprs, cutoff) -> set[str]:
+    """Every control implementation a CONTROL leaf of this obligation can evaluate at ``cutoff``: for a selector leaf,
+    an implementation of its control key held by the subject or its legal entity (_resolve_impl's candidates); for an
+    exact leaf, the implementation it names. An exception targeting any other implementation of the same control
+    (another subject's) is outside this obligation's scope (GLS §07 APPROVED "active for its exact scope"; STA §19
+    ExceptionTreatmentRef "Exact exception revision(s) applicable to period/segment")."""
+    keys = set().union(*(_control_keys(e.ast) for e in exprs)) if exprs else set()
+    out = set().union(*(_exact_impl_ids(e.ast) for e in exprs)) if exprs else set()
+    if keys:
+        out |= set(db.execute(select(ControlImplementation.control_implementation_id).join(
+            ControlDefinition, ControlDefinition.control_definition_id == ControlImplementation.control_definition_id)
+            .where(ControlImplementation.tenant_id == tenant_id, ControlDefinition.key.in_(sorted(keys)),
+                   ControlImplementation.subject_id.in_(_leaf_subject_ids(db, tenant_id, subject)),
+                   ControlImplementation.record_seq <= cutoff)).scalars())
     return out
 
 
@@ -805,7 +843,7 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
         add(r.valid_from, r.valid_to)
     for e in exprs:
         add(e.valid_from, e.valid_to)
-    impl_ids, keys_all = set(), set()
+    keys_all = set()
     for e in exprs:
         keys_all |= _control_keys(e.ast)
     # Boundary candidates are the dependencies known at the cutoff only (TIM §11 "Correction join: Historical
@@ -818,7 +856,6 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
         for ci in db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == tenant_id,
                                                                  ControlImplementation.control_definition_id == cd.control_definition_id,
                                                                  ControlImplementation.record_seq <= cutoff)).scalars():
-            impl_ids.add(ci.control_implementation_id)
             add(ci.valid_from, ci.valid_to)
             for pol in db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == tenant_id,
                                                                   ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
@@ -840,10 +877,15 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     for c in comps:
         add(c.valid_from, c.valid_to)
     comp_status = _compensation_status_at(db, tenant_id, comps, cutoff)
+    # Exceptions within this obligation's scope (GLS §07 APPROVED "active for its exact scope and time interval"): those
+    # targeting the obligation itself or a control implementation one of its CONTROL leaves can evaluate. Another
+    # subject's implementation of the same control is not this obligation's: its exception is never a candidate here,
+    # neither as a treatment, a dependency, a segment boundary nor a history problem (STA-REQ-021, STA §19).
+    leaf_impls = sorted(_leaf_implementation_candidates(db, tenant_id, subject, exprs, cutoff)) or ["-"]
     exceptions = db.execute(select(ExceptionRecord).where(ExceptionRecord.tenant_id == tenant_id,
                                                           ExceptionRecord.record_seq <= cutoff,
                                                           or_(ExceptionRecord.target_id == obligation_lineage_id,
-                                                              ExceptionRecord.target_id.in_(list(impl_ids) or ["-"])))
+                                                              ExceptionRecord.target_id.in_(leaf_impls)))
                             .order_by(ExceptionRecord.record_seq, ExceptionRecord.exception_id)).scalars().all()
     for x in exceptions:
         add(x.valid_from, x.valid_to)
@@ -941,9 +983,13 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
 
         trace = eval_expression(expr.ast, leaf_fn, comp_fn, occ_fn)
         state = SEGMENT_STATE[trace["result"]]
+        # A segment's treatments (STA §11 "Exact exception version, reported separately"): approved exceptions on the
+        # obligation, or on a control implementation this segment evaluated (its leaves), overlapping the segment.
+        seg_impls = {l["control_implementation_id"] for l in leaves if l.get("control_implementation_id")}
         treat = [{"exception_id": x.exception_id, "state": "APPROVED", "target_type": x.target_type, "valid": [x.valid_from, x.valid_to]}
                  for x in exceptions
-                 if exc_hist[x.exception_id]["state"] == "APPROVED" and _overlap(x.valid_from, x.valid_to, a, b)]
+                 if (x.target_id == obligation_lineage_id or x.target_id in seg_impls)
+                 and exc_hist[x.exception_id]["state"] == "APPROVED" and _overlap(x.valid_from, x.valid_to, a, b)]
         reasons = sorted({r for l in leaves for r in l.get("reason_codes", [])})
         segments.append({"segment_range": [a, b], "expression_version_id": expr.expression_version_id,
                          "expression_result": trace["result"], "assurance_state": state, "leaf_evaluations": leaves,
@@ -955,6 +1001,14 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     states = {s["assurance_state"] for s in segments}
     period_state = next(s for s in PERIOD_ORDER if s in states)
     coalesced = _coalesce(segments)
+    # The exceptions this snapshot depends on and reports (STA-REQ-021 exact dependencies; STA §19
+    # ExceptionTreatmentRef "Exact exception revision(s) applicable to period/segment"): those on the obligation, or on
+    # a control implementation one of its segments evaluated. An exception on an implementation the obligation could
+    # evaluate but did not (e.g. its legal entity's, where the subject's own implementation was used) is not one.
+    evaluated_impls = deps["control_implementations"]
+    exceptions = [x for x in exceptions if x.target_id == obligation_lineage_id or x.target_id in evaluated_impls]
+    exc_hist = {x.exception_id: exc_hist[x.exception_id] for x in exceptions}
+    deps["exceptions"] = sorted(x.exception_id for x in exceptions)
     deps_json = _jsonable({k: sorted(v) if isinstance(v, set) else v for k, v in deps.items()})
     dep_digest = digest(deps_json)
     period_reasons = sorted({r for s in segments for r in s["reason_codes"]})

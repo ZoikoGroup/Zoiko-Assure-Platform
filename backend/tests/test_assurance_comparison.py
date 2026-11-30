@@ -487,3 +487,113 @@ def test_comparing_writes_nothing_and_leaves_every_historical_record_as_it_was(c
         assert not db.execute(select(Issue).where(Issue.tenant_id == TA, Issue.dedupe_key.like(f"%{w['ci']}%"))).first()
         assert not db.execute(select(ControlEvaluation).where(
             ControlEvaluation.control_implementation_id == w["ci"], ControlEvaluation.state == "FAILING")).first()
+
+
+# ------------------------------------------------------------------------------------------------ TIM-REQ-017 echo
+# "Historical APIs MUST echo the exact resolved RecordWatermark used for the response" (ZA-TIM-001 TIM-REQ-017; §10
+# "record_cutoff: Exact RecordWatermark used for knowledge state"; §11 one entity, one home cell). Snapshot responses
+# carried record_cutoff_seq but not the cell it is a sequence of; they now echo record_watermark {cell_id, record_seq}, as
+# the dossier does: the snapshot's own cutoff, never today's watermark. The comparison sides already echoed known_at.
+def _cell() -> str:
+    from app.db import CELL_ID
+    return CELL_ID
+
+
+def _period(client, lineage, path="snapshots", actor=CCO, **extra):
+    return client.post(f"/api/obligations/{lineage}/{path}", headers=H(actor),
+                       json={"period_from": SEP.isoformat(), "period_to": OCT.isoformat(), **extra})
+
+
+def test_a_current_snapshot_echoes_the_watermark_it_was_computed_at_not_a_later_one(client, org):
+    """A current request: the snapshot's cutoff is the watermark at that moment; the response's record_watermark is that
+    cutoff in this cell, although the snapshot's own write has moved the watermark on since. GET and reproduce echo the
+    same, also after later records."""
+    w = _world(client)
+    _run(client, w["td"], "PASS")
+    before = _watermark()
+    snap = _snapshot(client, w["lineage"])
+    assert snap["record_cutoff_seq"] == before < _watermark()
+    assert snap["record_watermark"] == {"cell_id": _cell(), "record_seq": before}
+    _run(client, w["td"], "FAIL")  # newer knowledge: a stored snapshot still echoes its own cutoff
+    got = client.get(f"/api/snapshots/{snap['snapshot_id']}", headers=H(CCO))
+    assert got.status_code == 200 and got.json()["record_watermark"] == {"cell_id": _cell(), "record_seq": before}
+    rep = client.get(f"/api/snapshots/{snap['snapshot_id']}/reproduce", headers=H(CCO))
+    assert rep.status_code == 200 and rep.json()["record_watermark"] == {"cell_id": _cell(), "record_seq": before}
+    assert rep.json()["record_cutoff_seq"] == before
+
+
+def test_a_historical_snapshot_and_preview_echo_the_requested_cutoff(client, org):
+    """An explicit record cutoff (AS_KNOWN_THEN): the snapshot and a preview echo exactly that sequence, not the current
+    watermark; a current preview echoes the watermark it resolved; the dossier names the same cell."""
+    w = _world(client)
+    early = _watermark()
+    _run(client, w["td"], "PASS")
+    assert early < _watermark()
+    r = _period(client, w["lineage"], record_cutoff_seq=early)
+    assert r.status_code == 200, r.text
+    assert (r.json()["perspective"], r.json()["record_cutoff_seq"], r.json()["record_watermark"]) == (
+        "AS_KNOWN_THEN", early, {"cell_id": _cell(), "record_seq": early})
+    p = _period(client, w["lineage"], "preview", record_cutoff_seq=early)
+    assert p.status_code == 200 and p.json()["record_watermark"] == {"cell_id": _cell(), "record_seq": early}
+    current = _watermark()
+    p = _period(client, w["lineage"], "preview")
+    assert p.status_code == 200 and p.json()["record_watermark"] == {"cell_id": _cell(), "record_seq": current}
+    dossier = client.get(f"/api/obligations/{w['lineage']}", headers=H(CCO))
+    assert dossier.status_code == 200 and dossier.json()["record_watermark"]["cell_id"] == _cell()
+
+
+def test_the_historical_comparison_sides_echo_their_watermarks_through_the_api(client, org):
+    """Already in place, now covered through the API: a snapshot side echoes the snapshot's cutoff and a reconstruction
+    side the requested sequence, each with this cell."""
+    w = _world(client)
+    _run(client, w["td"], "PASS")
+    snap = _snapshot(client, w["lineage"])
+    now = _watermark()
+    r = client.post(f"/api/obligations/{w['lineage']}/historical-comparisons", headers=H(CCO), json={
+        "period_from": SEP.isoformat(), "period_to": OCT.isoformat(), "left": {"snapshot_id": snap["snapshot_id"]},
+        "right": {"record_cutoff_seq": now}})
+    assert r.status_code == 200, r.text
+    assert r.json()["left"]["known_at"] == {"cell_id": _cell(), "record_seq": snap["record_cutoff_seq"]}
+    assert r.json()["right"]["known_at"] == {"cell_id": _cell(), "record_seq": now}
+
+
+def test_the_snapshot_fields_are_unchanged_and_the_watermark_is_only_added(client, org):
+    """Compatibility: GET /snapshots/{id} returns every column as before plus record_watermark, with the stored values; a
+    preview returns exactly the engine's answer plus record_watermark (the echo changes nothing else)."""
+    from app.db import AdminSession
+    from app.engines import assurance as asr
+    from app.models import AssuranceSnapshot
+    w = _world(client)
+    _run(client, w["td"], "PASS")
+    snap = _snapshot(client, w["lineage"])
+    body = client.get(f"/api/snapshots/{snap['snapshot_id']}", headers=H(CCO)).json()
+    assert set(body) == {c.key for c in AssuranceSnapshot.__table__.columns} | {"record_watermark"}
+    assert (body["snapshot_id"], body["record_cutoff_seq"], body["state"]) == (
+        snap["snapshot_id"], snap["record_cutoff_seq"], snap["state"])
+    preview = _period(client, w["lineage"], "preview", record_cutoff_seq=snap["record_cutoff_seq"]).json()
+    with AdminSession() as db:
+        engine = asr.compute_snapshot(db, tenant_id=TA, obligation_lineage_id=w["lineage"], period_from=SEP,
+                                      period_to=OCT, record_cutoff_seq=snap["record_cutoff_seq"],
+                                      perspective="RECONSTRUCTED_NOW", actor_id=CCO, persist=False)
+        db.rollback()
+    assert set(preview) == set(engine) | {"record_watermark"}
+    assert (preview["state"], preview["record_cutoff_seq"]) == (engine["state"], engine["record_cutoff_seq"])
+
+
+def test_another_organisation_learns_no_snapshot_or_watermark(client, org):
+    """Another organisation's principal reading, reproducing, previewing or snapshotting this organisation's records gets
+    the answer an identifier that does not exist gets, with no watermark in it; nothing is written."""
+    w = _world(client)
+    _run(client, w["td"], "PASS")
+    snap = _snapshot(client, w["lineage"])
+    before = db_fingerprint()
+    for path in (f"/api/snapshots/{snap['snapshot_id']}", f"/api/snapshots/{snap['snapshot_id']}/reproduce"):
+        r = client.get(path, headers=H(B_CCO))
+        assert r.status_code == 404 and "record_watermark" not in r.text and "record_seq" not in r.text, (path, r.text)
+        assert client.get(path.replace(snap["snapshot_id"], "no-such-snapshot"), headers=H(B_CCO)).json() == r.json()
+    for path in ("preview", "snapshots"):
+        r = _period(client, w["lineage"], path, actor=B_CCO)
+        unknown = _period(client, "no-such-obligation", path, actor=B_CCO)
+        assert r.status_code == unknown.status_code == 404 and r.json() == unknown.json(), (path, r.text)
+        assert "record_watermark" not in r.text
+    assert db_fingerprint() == before

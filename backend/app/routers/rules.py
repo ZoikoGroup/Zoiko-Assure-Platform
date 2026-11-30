@@ -427,6 +427,16 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     vr = rules.run_golden_vectors(canon, d.golden_vectors, appl.load_fact_defs(ctx.db), appl.load_sets(ctx.db))
     if not vr["all_passed"]:
         raise HTTPException(409, "Mandatory golden-vector failure blocks publication")
+    # RUL-REQ-017 / §13 "Minimum vector classes per RuleVersion" / §23 G1 "Minimum vector classes enforced": the set
+    # the release carries must still hold every mandatory class, checked as submit-review checks it. Review alone did
+    # not guarantee it: a VERIFIED draft whose vectors were stored without a class (below the API, or before review
+    # checked classes) passed every vector and was released without it. Fail closed before anything is written
+    # (RUL-REQ-020).
+    if vr["missing_mandatory_classes"]:
+        raise HTTPException(409, {"error": "RUL_GOLDEN_FAILURE",
+                                  "missing_mandatory_classes": vr["missing_mandatory_classes"],
+                                  "message": "Mandatory golden-vector failure blocks publication: the vector set lacks "
+                                             f"the mandatory classes {vr['missing_mandatory_classes']} (ZA-RUL-001 §13)."})
     # Unchanged for the §14 classes (EXECUTABLE_OUTCOME, TEMPORAL, CORRECTION and DEPENDENCY need a shadow impact); a
     # stored class that is not a §14 class (null, or written before the request schema refused it) needs one too, so an
     # unclassified change can never skip the gate (RUL §15, RUL-REQ-020: publication fails closed).
