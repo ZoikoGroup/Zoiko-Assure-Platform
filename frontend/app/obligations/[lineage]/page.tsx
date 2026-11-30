@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useId, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { useEffect, useId, useRef, useState } from "react";
+import { ApiError, api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
+import { singleFlight } from "@/lib/issues";
 import { A, Badge, Card, CoverageBadge, ErrorBox, ExceptionBadge, Hash, Json, KV, LiveRegion, Modal, Notice, PageHeader, PeriodSelector, PermissionNote, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 import { ExprTrace, SegmentRibbon, TreatmentList } from "@/components/Trace";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
@@ -18,6 +21,10 @@ export default function Dossier() {
   const name = useActorNames();
   const [tab, setTab] = useState("Overview");
   const tabsId = useId();
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(error)) return <NotFound record />;
   return (
     <>
       <PageHeader kicker="Obligation dossier" spec="WF-STA-01 Obligation Assurance Dossier" title={d?.definition.title ?? "Obligation"}
@@ -144,8 +151,35 @@ function Period({ d, lineage, reload }: { d: any; lineage: string; reload: () =>
   const FREEZE = ["request_evaluation", "package"];  // POST /obligations/{lineage}/snapshots accepts any of these
   const [preview, setPreview] = useState<any>(null);
   const fid = useId();
+  // A reproduction's verdict is kept with the snapshot it was run for, and shown only while that snapshot is the one
+  // selected: never under another snapshot or a preview, nor beside a later failure. An answer or error that arrives
+  // after the selection changed is ignored. One reproduction runs at a time, as before.
+  const [verdict, setVerdict] = useState<{ snapshotId: string; result: any } | null>(null);
+  const selectedSnap = useRef(snapId);  // the snapshot selected now, read when a reproduction answers
+  const reproducing = useRef(false);    // blocks a second request before `rep.busy` disables the button
+  const clearVerdict = () => { setVerdict(null); rep.setError(null); };
+  const selectSnapshot = (id: string | null) => { selectedSnap.current = id; setSnapId(id); clearVerdict(); };
+  const reproduce = () => {
+    const id = snapId;
+    if (!id || reproducing.current) return;
+    reproducing.current = true;
+    setVerdict(null);
+    void rep.run(async () => {
+      try {
+        const result = await api(`/snapshots/${id}/reproduce`);
+        if (selectedSnap.current === id) setVerdict({ snapshotId: id, result });
+        return result;
+      } catch (e) {
+        if (selectedSnap.current === id) throw e;  // a failure for a snapshot no longer selected is not shown either
+        return undefined;
+      } finally {
+        reproducing.current = false;
+      }
+    });
+  };
   useEffect(() => setSeg(0), [snapId]);
   const view = preview ?? snap.data;
+  const shownVerdict = verdict && verdict.snapshotId === snapId && !preview ? verdict.result : null;
   const s = view?.segments?.[seg];
   const period = view ? view.period ?? [view.period_from, view.period_to] : null;
   const body = () => ({ period_from: new Date(from).toISOString(), period_to: new Date(to).toISOString(), record_cutoff_seq: cutoff ? Number(cutoff) : null });
@@ -156,27 +190,29 @@ function Period({ d, lineage, reload }: { d: any; lineage: string; reload: () =>
         <div className="flex flex-wrap items-end gap-3">
           <PeriodSelector required from={from} to={to} onChange={(f, t) => { setFrom(f); setTo(t); }} />
           <div><label className="label" htmlFor={`${fid}-cutoff`}>Record cutoff seq (blank = current watermark)</label><input id={`${fid}-cutoff`} type="number" className="input w-36" value={cutoff} onChange={(e) => setCutoff(e.target.value)} /></div>
-          <button className="btn-ghost" disabled={a.busy || !from || !to} onClick={() => a.run(async () => { setPreview(await api(`/obligations/${lineage}/preview`, { method: "POST", json: body() })); setSeg(0); })}>Preview</button>
+          <button className="btn-ghost" disabled={a.busy || !from || !to} onClick={() => a.run(async () => { const p = await api(`/obligations/${lineage}/preview`, { method: "POST", json: body() }); clearVerdict(); setPreview(p); setSeg(0); })}>Preview</button>
           <button className="btn-primary" disabled={a.busy || !from || !to || !canAny(FREEZE)} title={whyAny(FREEZE)} onClick={() => a.run(async () => {
             const r = await api(`/obligations/${lineage}/snapshots`, { method: "POST", json: body() });
-            setPreview(null); await reload(); setSnapId(r.snapshot_id);
+            setPreview(null); await reload(); selectSnapshot(r.snapshot_id);
           })}>Freeze snapshot</button>
         </div>
       </Card>
 
       <Card title={preview ? "Preview (not persisted)" : "Snapshot"} actions={<>
         {!preview && (
-          <select aria-label="Snapshot" className="input py-1 text-xs" value={snapId ?? ""} onChange={(e) => { setSnapId(e.target.value); setPreview(null); }}>
+          <select aria-label="Snapshot" className="input py-1 text-xs" value={snapId ?? ""} onChange={(e) => { selectSnapshot(e.target.value); setPreview(null); }}>
             {d.snapshots.map((x: any) => <option key={x.snapshot_id} value={x.snapshot_id}>{fmtDate(x.period_from)} → {fmtDate(x.period_to)} · {x.state} · cutoff #{x.record_cutoff_seq} · frozen {fmtDate(x.created_at, true)}</option>)}
           </select>)}
         {preview && <button className="btn-ghost" onClick={() => setPreview(null)}>Back to snapshots</button>}
-        {!preview && snapId && <button className="btn-ghost" disabled={rep.busy} onClick={() => rep.run(() => api(`/snapshots/${snapId}/reproduce`))}>Reproduce</button>}
+        {!preview && snapId && <button className="btn-ghost" disabled={rep.busy} aria-busy={rep.busy || undefined} onClick={reproduce}>{rep.busy ? "Reproducing…" : "Reproduce"}</button>}
       </>}>
         <ErrorBox error={snap.error || rep.error} />
-        <LiveRegion>{rep.result && <div className="mb-3"><Notice tone={rep.result.reproducible ? "good" : "warn"}>
-          Rebuilt from record cutoff #{rep.result.record_cutoff_seq}: {rep.result.reproduced_state} (original {rep.result.original_state}) · dependency digest {rep.result.dependency_digest_match ? "matches" : "DIFFERS"} → {rep.result.reproducible ? "reproducible" : "not reproducible"}.
+        <LiveRegion>{shownVerdict && <div className="mb-3"><Notice tone={shownVerdict.reproducible ? "good" : "warn"}>
+          Rebuilt from record cutoff #{shownVerdict.record_cutoff_seq}: {shownVerdict.reproduced_state} (original {shownVerdict.original_state}) · dependency digest {shownVerdict.dependency_digest_match ? "matches" : "DIFFERS"} → {shownVerdict.reproducible ? "reproducible" : "not reproducible"}.
         </Notice></div>}</LiveRegion>
-        {!view && <p className="text-sm text-slate-500">No snapshot yet. Preview or freeze one above.</p>}
+        {!view && (snap.loading
+          ? <p role="status" className="text-sm text-slate-500">Loading snapshot…</p>
+          : <p className="text-sm text-slate-500">No snapshot yet. Preview or freeze one above.</p>)}
         {view && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-3">
@@ -305,9 +341,30 @@ function Occurrences({ d, lineage, reload }: { d: any; lineage: string; reload: 
   const { can, why } = useCan();
   const canAdd = can("manage_controls") || can("manage_facts");
   const fid = useId();
+  // One add at a time, also against two activations before the button re-renders as disabled. Its outcome is said
+  // plainly: added (the dates cleared, so the same occurrence is not sent again by accident), refused (the dates kept,
+  // the error shown), or unknown: no answer, 408, 429 or 5xx, when it may have been saved. Then the record is read again
+  // and the person warned; nothing is retried.
+  const once = useRef(singleFlight()).current;
+  const [outcome, setOutcome] = useState<{ tone: "good" | "warn"; text: string } | null>(null);
+  const mayHaveBeenSaved = (e: unknown) => (e instanceof ApiError ? e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500 : e instanceof TypeError);
+  const add = () => once(() => a.run(async () => {
+    setOutcome(null);
+    const windowFrom = new Date(wf).toISOString(), dueAt = new Date(due).toISOString();
+    try {
+      await api(`/obligations/${lineage}/occurrences`, { method: "POST", json: { window_from: windowFrom, due_at: dueAt } });
+    } catch (e) {
+      if (mayHaveBeenSaved(e)) { reload(); setOutcome({ tone: "warn", text: "The occurrence may have been added. Check the list before trying again." }); }
+      throw e;
+    }
+    setWf(""); setDue("");
+    setOutcome({ tone: "good", text: `Occurrence added (due ${fmtDate(dueAt)}).` });
+    reload();
+  }));
   return (
     <Card title="Occurrences" subtitle="Each due occurrence must be fulfilled with evidence. Met, late or missed is decided in Period assurance; a missed occurrence is never overwritten.">
       <ErrorBox error={a.error} />
+      <LiveRegion>{outcome && <div className="mb-3"><Notice tone={outcome.tone}>{outcome.text}</Notice></div>}</LiveRegion>
       <Table head={["Window", "Due", "Fulfilled", "Evidence", "Status", ""]} empty={!d.occurrences.length}>
         {d.occurrences.map((o: any) => (
           <tr key={o.occurrence_id}>
@@ -322,9 +379,7 @@ function Occurrences({ d, lineage, reload }: { d: any; lineage: string; reload: 
       <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-navy-100 pt-4">
         <div><label className="label" htmlFor={`${fid}-wf`}>Window from (required)</label><input id={`${fid}-wf`} type="date" required className="input" value={wf} onChange={(e) => setWf(e.target.value)} /></div>
         <div><label className="label" htmlFor={`${fid}-due`}>Due at (required)</label><input id={`${fid}-due`} type="date" required className="input" value={due} onChange={(e) => setDue(e.target.value)} /></div>
-        <button className="btn-primary" disabled={a.busy || !canAdd || !wf || !due} title={canAdd ? undefined : why("manage_controls")} onClick={() => a.run(async () => {
-          await api(`/obligations/${lineage}/occurrences`, { method: "POST", json: { window_from: new Date(wf).toISOString(), due_at: new Date(due).toISOString() } }); reload();
-        })}>Add occurrence</button>
+        <button className="btn-primary" disabled={a.busy || !canAdd || !wf || !due} aria-busy={a.busy || undefined} title={canAdd ? undefined : why("manage_controls")} onClick={add}>{a.busy ? "Adding…" : "Add occurrence"}</button>
       </div>
       {ful && <Fulfil occ={ful} onClose={() => setFul(null)} onDone={() => { setFul(null); reload(); }} />}
     </Card>

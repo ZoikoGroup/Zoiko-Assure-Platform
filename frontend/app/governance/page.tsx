@@ -1,12 +1,12 @@
 "use client";
 
 import { type ReactNode, useId, useRef, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { ApiError, api, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { closureKind, type Issue, type IssueAction } from "@/lib/issues";
-import { A, Badge, Card, ConfirmDialog, ErrorBox, ExceptionBadge, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { closureKind, singleFlight, type Issue, type IssueAction } from "@/lib/issues";
+import { A, Badge, Card, ConfirmDialog, ErrorBox, ExceptionBadge, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
 import { AssignOwnerDialog, IssueActionButtons, IssueDrawer, TransitionDialog, VerifiedCloseDialog, severityCode } from "@/components/issues/IssueLifecycle";
 
@@ -224,10 +224,32 @@ function ReasonDialog({ title, children, label, required, confirm, dismiss = "Ca
 
 function Risks() {
   const { data, error, reload } = useApi<any[]>("/risk-acceptances");
-  const [f, setF] = useState({ scope_ref: "", residual_risk_statement: "", valid_from: new Date().toISOString().slice(0, 10), valid_to: "" });
+  // Today on this computer's calendar, as the date input holds it (YYYY-MM-DD): never empty, and never the previous day
+  // as the UTC date would be shortly after midnight east of Greenwich.
+  const today = () => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`; };
+  const [f, setF] = useState({ scope_ref: "", residual_risk_statement: "", valid_from: today(), valid_to: "" });
   const a = useAction();
   const { can, why } = useCan();
   const fid = useId();
+  // One acceptance at a time, also against two activations before the button re-renders as disabled. Its outcome is
+  // said plainly: recorded (the form cleared, so the same acceptance is not sent again by accident), refused (the values
+  // kept, the error shown), or unknown: no answer, 408, 429 or 5xx, when it may have been saved. Then the list is read
+  // again and the person warned; nothing is retried.
+  const once = useRef(singleFlight()).current;
+  const [outcome, setOutcome] = useState<{ tone: "good" | "warn"; text: string } | null>(null);
+  const mayHaveBeenSaved = (e: unknown) => (e instanceof ApiError ? e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500 : e instanceof TypeError);
+  const accept = () => once(() => a.run(async () => {
+    setOutcome(null);
+    try {
+      await api("/risk-acceptances", { method: "POST", json: { ...f, valid_from: new Date(f.valid_from).toISOString(), valid_to: f.valid_to ? new Date(f.valid_to).toISOString() : null } });
+    } catch (e) {
+      if (mayHaveBeenSaved(e)) { reload(); setOutcome({ tone: "warn", text: "The risk acceptance may have been recorded. Check the list before trying again." }); }
+      throw e;
+    }
+    setF({ scope_ref: "", residual_risk_statement: "", valid_from: today(), valid_to: "" });
+    setOutcome({ tone: "good", text: "Risk acceptance recorded." });
+    reload();
+  }));
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <Card title="Risk acceptances">
@@ -241,6 +263,7 @@ function Risks() {
       </Card>
       <Card title="Record risk acceptance" subtitle="A human, authorised act. It does not change any assurance state.">
         <ErrorBox error={a.error} />
+        <LiveRegion>{outcome && <div className="mb-3"><Notice tone={outcome.tone}>{outcome.text}</Notice></div>}</LiveRegion>
         <div className="grid gap-3">
           <div><label className="label" htmlFor={`${fid}-scope`}>Scope reference (required)</label><input id={`${fid}-scope`} required className="input" value={f.scope_ref} onChange={(e) => setF({ ...f, scope_ref: e.target.value })} /></div>
           <div><label className="label" htmlFor={`${fid}-risk`}>Residual risk statement (required)</label><textarea id={`${fid}-risk`} required className="input" rows={3} value={f.residual_risk_statement} onChange={(e) => setF({ ...f, residual_risk_statement: e.target.value })} /></div>
@@ -248,10 +271,7 @@ function Risks() {
             <div><label className="label" htmlFor={`${fid}-from`}>Valid from</label><input id={`${fid}-from`} type="date" className="input" value={f.valid_from} onChange={(e) => setF({ ...f, valid_from: e.target.value })} /></div>
             <div><label className="label" htmlFor={`${fid}-to`}>Valid to</label><input id={`${fid}-to`} type="date" className="input" value={f.valid_to} onChange={(e) => setF({ ...f, valid_to: e.target.value })} /></div>
           </div>
-          <button className="btn-primary" disabled={a.busy || !can("approve_exception") || !f.scope_ref || !f.residual_risk_statement} title={why("approve_exception")} onClick={() => a.run(async () => {
-            await api("/risk-acceptances", { method: "POST", json: { ...f, valid_from: new Date(f.valid_from).toISOString(), valid_to: f.valid_to ? new Date(f.valid_to).toISOString() : null } });
-            reload();
-          })}>Accept risk</button>
+          <button className="btn-primary" disabled={a.busy || !can("approve_exception") || !f.scope_ref || !f.residual_risk_statement} aria-busy={a.busy || undefined} title={why("approve_exception")} onClick={accept}>{a.busy ? "Recording…" : "Accept risk"}</button>
         </div>
       </Card>
     </div>

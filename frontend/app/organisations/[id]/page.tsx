@@ -2,17 +2,19 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { CirclePause, CirclePlay, Pencil, UserPlus, UserRound } from "lucide-react";
-import { api, errText, useApi } from "@/lib/api";
+import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import { Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Skeleton, StateBadge, TextInput, Textarea, Timeline } from "@/components/ds";
 import { ClassificationBadge } from "@/components/platformQueue";
 import {
   OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
-  type AdminEvent, type RegistryRecord,
+  outcomeUnknown, unconfirmedReason, type AdminEvent, type RegistryRecord,
 } from "@/components/PlatformAdmin";
 import { Notice, PageHeader, useAction, usePageTitle } from "@/components/ui";
 
@@ -39,7 +41,7 @@ type Dialog = "edit" | "status" | "admin" | null;
 
 function OrganisationRecord() {
   const { id } = useParams<{ id: string }>();
-  const org = useApi<RegistryRecord>(`/platform/organisations/${id}`);
+  const org = useApi<RegistryRecord>(`/platform/organisations/${id}`, [], { keepOnFailure: false });
   const [dialog, setDialog] = useState<Dialog>(null);
   const o = org.data;
   const { setTitle } = usePageTitle();
@@ -50,6 +52,10 @@ function OrganisationRecord() {
   const close = () => setDialog(null);
   const saved = (data: RegistryRecord) => { org.setData(data); };
 
+  // Only the record's own read decides the whole page (the dialogs show their own errors). The server refusing it shows
+  // Access denied, and no such organisation Page not found; any other failure keeps the page, with Try again.
+  if (isAccessDenied(org.error)) return <AccessDenied />;
+  if (isNotFound(org.error)) return <NotFound record />;
   return (
     <div className="space-y-6">
       <Breadcrumbs items={[{ label: "Tenants & Entities", href: "/organisations" }, { label: o?.legal_name ?? "Organisation record" }]} />
@@ -161,7 +167,7 @@ function OrganisationRecord() {
 
       {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} />}
       {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} />}
-      {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} />}
+      {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => org.reload()} />}
     </div>
   );
 }
@@ -311,33 +317,60 @@ function ChangeStatus({ org, onClose, onSaved }: DialogProps) {
   );
 }
 
-function AppointAdmin({ org, onClose, onSaved }: DialogProps) {
+function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRefresh: () => void }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const a = useAction();
   const formId = useId();
   const result = a.result as { initial_admin_password?: string } | null;
   const valid = name.trim().length >= 2 && /.+@.+\..+/.test(email.trim());
+  // The answer carries the new admin's one-time password, shown only in this dialog, so while the request runs nothing
+  // closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. Refs, as in ConfirmDialog
+  // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened.
+  const busy = useRef(false);
+  // An attempt in this dialog had an unknown outcome (outcomeUnknown; kept for the dialog's life, as a later refusal such
+  // as "already exists" may be that attempt's doing): the record is read again when the dialog closes, not at once,
+  // because this dialog is shown only while the record is, and a read that failed would take it (and its warning) away.
+  const unconfirmed = useRef(false);
+  const close = () => {
+    if (busy.current) return;
+    if (unconfirmed.current) onRefresh();
+    onClose();
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!valid || a.busy) return;
+    if (!valid || busy.current) return;
+    busy.current = true;
     void a.run(async () => {
-      const r = await api<RegistryRecord & { initial_admin_password: string }>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json: { display_name: name.trim(), email: email.trim() } });
-      const { initial_admin_password: _shownOnce, ...record } = r;  // the page keeps the record, not the password
-      onSaved(record);
-      return r;
+      try {
+        const r = await api<RegistryRecord & { initial_admin_password: string }>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json: { display_name: name.trim(), email: email.trim() } });
+        const { initial_admin_password: _shownOnce, ...record } = r;  // the page keeps the record, not the password
+        onSaved(record);  // the server's own updated record, so the page is current without a second read
+        return r;
+      } catch (err) {
+        if (outcomeUnknown(err)) unconfirmed.current = true;
+        throw err;
+      } finally {
+        busy.current = false;
+      }
     });
   };
   return (
-    <Modal open onClose={onClose} title="Appoint Organisation Admin" footer={result ? <Button variant="primary" onClick={onClose}>Done</Button> : <>
-      <Button variant="secondary" onClick={onClose}>Cancel</Button>
+    <Modal open onClose={close} title="Appoint Organisation Admin" footer={result ? <Button variant="primary" onClick={close}>Done</Button> : <>
+      <Button variant="secondary" onClick={close} disabled={a.busy}>Cancel</Button>
       <Button type="submit" form={formId} variant="primary" disabled={!valid} loading={a.busy}>Appoint</Button>
     </>}>
       {result ? (
         <OneTimePassword email={email.trim().toLowerCase()} password={result.initial_admin_password} />
       ) : (
         <form id={formId} onSubmit={submit} className="space-y-4">
-          {!!a.error && <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>}
+          {!!a.error && (outcomeUnknown(a.error) ? (
+            <Alert tone="warning" live="assertive" title="The admin may have been appointed">
+              {unconfirmedReason(a.error)} The server may have appointed {email.trim() || "this person"} before then. When you
+              close this dialog the organisation&apos;s record is read again: check its Organisation Admins before trying again,
+              so the admin is not appointed twice. If they were appointed, their one-time password could not be shown here.
+            </Alert>
+          ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
           <p>The new admin gets role TENANT_OWNER in {org.legal_name} only, with a one-time temporary password to replace at first sign-in.</p>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name" required><TextInput value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></Field>

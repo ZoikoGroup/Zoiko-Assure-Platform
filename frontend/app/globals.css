@@ -34,9 +34,11 @@
   /* Page background. Light enough that slate-500 secondary text on it meets WCAG AA (4.55:1; #f6f7f9 gave 4.45:1). */
   --color-canvas: #f8fafc;
 
-  /* IBM Plex: one superfamily for interface text and for identifiers, codes and digests. */
-  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* IBM Plex: one superfamily for interface text and for identifiers, codes and digests. The fonts are self-hosted by
+     next/font (app/layout.tsx sets --font-plex-sans and --font-plex-mono on <html>); the system fonts after them are
+     the fallback if the font files cannot load. */
+  --font-sans: var(--font-plex-sans, "IBM Plex Sans"), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: var(--font-plex-mono, "IBM Plex Mono"), ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Motion: one easing for every transition and entrance (decelerating, no overshoot). */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);

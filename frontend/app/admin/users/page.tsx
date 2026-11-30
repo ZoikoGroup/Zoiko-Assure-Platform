@@ -37,7 +37,7 @@ export default function UsersAndRoles() {
 function TeamAndAccess() {
   const { me } = useAuth();
   const tenant = personaOf(me) === "tenant";
-  const sessions = useApi<Session[]>("/sessions");
+  const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
   return (
     <>
       {/* Organisation users' sidebar calls this screen Team & Access; content staff's calls it Users & Roles. */}
@@ -115,7 +115,7 @@ function Principal({ actor, onClose, onChanged }: { actor: any; onClose: () => v
   const assignments = useApi<any[]>(`/role-assignments?principal_id=${id}&include_closed=true`);
   const access = useApi<any>(`/principals/${id}/effective-access`);
   const sessionsAllowed = holds(PANELS.principal_sessions.perms, me?.permissions);
-  const sessions = useApi<Session[]>(sessionsAllowed ? `/principals/${id}/sessions` : null);
+  const sessions = useApi<Session[]>(sessionsAllowed ? `/principals/${id}/sessions` : null, [], { keepOnFailure: false });
   const [assign, setAssign] = useState(false);
   const [revoke, setRevoke] = useState<any | null>(null);
   const self = actor.actor_id === me?.actor_id;

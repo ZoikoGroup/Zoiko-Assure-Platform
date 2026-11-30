@@ -26,7 +26,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 export function ObligationsRegister() {
   const { me } = useAuth();
-  const { data, error, loading, reload } = useApi<ObligationRecord[]>("/obligations");
+  const { data, error, loading, reload } = useApi<ObligationRecord[]>("/obligations", [], { keepOnFailure: false });
   const params = useSearchParams();
   // The search and filters start from the address, so Back from a dossier, a refresh or a shared link reopens this view.
   const [filters, setFilters] = useState<Filters>(() => filtersFromQuery(params));

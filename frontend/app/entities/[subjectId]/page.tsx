@@ -2,7 +2,9 @@
 
 import { useParams } from "next/navigation";
 import { useId, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
@@ -29,6 +31,10 @@ export default function SubjectPage() {
   const tabsId = useId();
   const name = useActorNames();
 
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(prof.error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(prof.error)) return <NotFound record />;
   return (
     <>
       <PageHeader kicker="Subject · facts and applicability" spec="WF-APP-01 · ZA-TIM-001" title={p?.subject.display_name ?? "Subject"}
@@ -109,7 +115,7 @@ export default function SubjectPage() {
         </Card>
       )}
       </TabPanel>
-      <AssertModal subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)} onDone={() => { setAssertFor(null); reloadAll(); }} />
+      {assertFor && <AssertModal key={assertFor.fact_key} subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)} onDone={() => { setAssertFor(null); reloadAll(); }} />}
     </>
   );
 }

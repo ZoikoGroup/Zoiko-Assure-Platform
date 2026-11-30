@@ -2,7 +2,9 @@
 
 import { useParams } from "next/navigation";
 import { useId, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
 import { A, Badge, Card, ErrorBox, Hash, Json, KV, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
@@ -25,6 +27,10 @@ export default function EvaluationPage() {
      reconstruction: it is not called historical, and nothing is inferred from the review_reason text. */
   const formerBasis = !!e && (e.determination_history ?? []).some((h: any) => h.evaluation_id === e.evaluation_id);
   const outsideFlagged = !isLatest && !formerBasis && det?.state === "ADOPTED" && !!det?.needs_review;
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(error)) return <NotFound record />;
   return (
     <>
       <PageHeader spec="WF-APP-02 · ZA-APP-001 §7" title={e ? `${e.obligation_definition.key} · ${e.subject.display_name}` : "Evaluation"}

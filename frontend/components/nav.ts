@@ -297,3 +297,39 @@ export function canOpen(persona: Persona, path: string, permissions?: readonly s
 export function jumpTargets(persona: Persona, permissions?: readonly string[]) {
   return [...navFor(persona, permissions).flatMap((g) => g.items.map(({ href, label }) => ({ href, label, group: g.group }))), ...EXTRA];
 }
+
+/** The app's record pages: one record of a screen, by its ID (app/<screen>/[id]). Any other address below a screen
+ *  (/governance/x, /controls/a/b) is not a page, and keeps ending in the 404 page. */
+const RECORD_PAGES = /^\/(entities|applicability|obligations|controls|evidence|ipe|rules|organisations)\/[^/]+$/;
+
+export type RouteAccess = "allowed" | "denied" | "server";
+
+/** What the Shell does with an address before it renders the page there (components/Shell.tsx), by the rules of the
+ *  sidebar, the consolidated pages' tabs and the post-sign-in check (canOpen, whose screen permissions are generated
+ *  from the backend's own guards, lib/screen-access.json):
+ *  - "allowed": a screen this person can open: the page is rendered.
+ *  - "denied": a screen this person cannot open: Access denied is shown in its place. The page is not rendered, so none
+ *    of its reads is made (each would be refused, and every refusal is an audit record).
+ *  - "server": not decided here. An organisation user's record page, because an entity-scoped role can open a record of
+ *    its legal entity without the organisation-wide permission the list needs, which only the server can tell (the page
+ *    shows Access denied when its read is refused). And any address that is not a known screen, so it still ends in the
+ *    404 page.
+ *  `platformScreens`: the Super Admin's own screens, most of which NAV does not list (components/PlatformShell.tsx), so
+ *  canOpen alone would refuse the Super Admin there. */
+export function routeAccess(persona: Persona, path: string, permissions: readonly string[] | undefined,
+  platformScreens: ReadonlySet<string>): RouteAccess {
+  if (path === "/" || path === "/login") return "allowed";  // every account's own home, and sign-in
+  if (platformScreens.has(path) || PLATFORM_DETAIL.test(path)) return persona === "platform" ? "allowed" : "denied";
+  if (EXTRA.some((e) => e.href === path)) return "allowed";
+  const org = persona === "tenant" ? orgMatch(path) : null;  // organisation users: their own sidebar
+  const meta = org ?? routeMeta(path);
+  if (!meta) {
+    // Zoiko staff at a consolidated organisation page that NAV does not list (Regulatory Library, Audit & Reporting):
+    // open when it would offer them a tab, as the page itself decides (components/WorkspaceHub.tsx).
+    const hub = orgEntry(path);
+    if (hub?.tabs) return offeredTabs(hub, openableScreens(persona, permissions)).length ? "allowed" : "denied";
+    return "server";
+  }
+  if (meta.isDetail && (org || !RECORD_PAGES.test(path))) return "server";
+  return canOpen(persona, path, permissions) ? "allowed" : "denied";
+}

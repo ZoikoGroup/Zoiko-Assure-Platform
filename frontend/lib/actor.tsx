@@ -1,8 +1,8 @@
 "use client";
 
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { API, ApiError, clearToken, getToken, responseError, setToken } from "./api";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { API, ApiError, TOKEN_KEY, clearToken, getToken, responseError, setToken } from "./api";
 
 /** A role assignment in force for the signed-in principal, as the role registry reports it (backend app/iam.py
  *  `assignment_view`): the role at an explicit scope for a validity period, how it was granted, and the permissions it
@@ -32,26 +32,41 @@ export function personaOf(me: Me | null): Persona {
   return me?.permissions?.includes("manage_organisations") ? "platform" : "content";
 }
 
+/** Why a session check reached no verdict: no answer within SESSION_CHECK_TIMEOUT_MS (`timeout`), no answer the browser
+ *  could read (`unreachable`: a refused connection, a network failure, or a server error sent without CORS headers), an
+ *  error status other than 401 (`error`), or a success that is not a session (`unreadable`). Only a 401 shows that a
+ *  session is over; none of these does, so the session is neither confirmed nor refused. */
+export type SessionProblem = { kind: "timeout" | "unreachable" | "error" | "unreadable"; error: ApiError };
+
 type AuthCtx = {
   me: Me | null;
+  /** Whether the session has a verdict: signed in (`me`), signed out, or unconfirmed (`sessionProblem`). */
   ready: boolean;
   actorId: string; // kept for data hooks: reload when the signed-in identity changes
   /** When the server ends this session (its absolute expiry, from sign-in or the session check); null when unknown. */
   sessionExpiresAt: string | null;
+  /** Set when the session could be neither confirmed nor refused. `me` is null meanwhile, so nothing protected is shown
+   *  or requested; the sign-in on this device is kept, and `refresh` checks again. */
+  sessionProblem: SessionProblem | null;
   /** Signs in and returns the server-verified account; throws ApiError (status 0 = the server was unreachable). */
   login: (email: string, password: string) => Promise<Me>;
+  /** Ends the session on the server (waiting at most LOGOUT_TIMEOUT_MS) and on this device, then opens sign-in. */
   logout: () => Promise<void>;
+  /** Checks the session again, as a full page load does. Only a 401 signs out. */
   refresh: () => Promise<void>;
   /** Re-reads the account, roles and permissions from the session check. Only a 401 signs out; any other failure keeps
    *  the current identity and throws ApiError (status 0 = unreachable or timed out). */
   reloadAccess: () => Promise<void>;
 };
 
-/** How long a full page load waits for the server to confirm the session before treating the check as failed. */
-const SESSION_CHECK_TIMEOUT_MS = 10_000;
+/** How long a session check waits for the server to answer before reporting that it could not confirm the session. */
+export const SESSION_CHECK_TIMEOUT_MS = 10_000;
+/** How long signing out waits for the server to end the session before ending it on this device anyway. */
+const LOGOUT_TIMEOUT_MS = 5_000;
 
 const Ctx = createContext<AuthCtx>({
-  me: null, ready: false, actorId: "", sessionExpiresAt: null, login: async () => { throw new ApiError(0, "No auth provider"); },
+  me: null, ready: false, actorId: "", sessionExpiresAt: null, sessionProblem: null,
+  login: async () => { throw new ApiError(0, "No auth provider"); },
   logout: async () => {}, refresh: async () => {}, reloadAccess: async () => {},
 });
 
@@ -63,12 +78,28 @@ function utcInstant(v: unknown): string | null {
   return /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(v) ? v : `${v}Z`;
 }
 
-/** GET /auth/session with `token`, given up after SESSION_CHECK_TIMEOUT_MS. Rejects when there is no response. */
-async function sessionCheck(token: string): Promise<Response> {
+/** What the server says about the session `token` names (GET /auth/session).
+ *  `valid`: the session and its account. `invalid`: a 401, which the backend answers for a missing, unknown, expired or
+ *  revoked session and a suspended organisation (app/auth.py resolve_token) and for nothing else, so it is the only
+ *  proof that a session is over. `unknown`: anything else (see SessionProblem), which proves nothing either way. */
+type Verdict = { kind: "valid"; actor: Me; expiresAt: string | null } | { kind: "invalid" } | { kind: "unknown"; problem: SessionProblem };
+
+/** Checks `token`, giving up after SESSION_CHECK_TIMEOUT_MS (reading the answer included): a server that accepts the
+ *  connection but never answers would otherwise leave the check, and the page, pending for good. Never throws. */
+async function checkSession(token: string): Promise<Verdict> {
   const timeout = new AbortController();
   const timer = window.setTimeout(() => timeout.abort(), SESSION_CHECK_TIMEOUT_MS);
+  const unknown = (kind: SessionProblem["kind"], error: ApiError): Verdict => ({ kind: "unknown", problem: { kind, error } });
   try {
-    return await fetch(`${API}/auth/session`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: timeout.signal });
+    const r = await fetch(`${API}/auth/session`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store", signal: timeout.signal });
+    if (r.status === 401) return { kind: "invalid" };
+    if (!r.ok) return unknown("error", await responseError(r));
+    const body = await r.json().catch(() => null);
+    if (timeout.signal.aborted) return unknown("timeout", new ApiError(0, null));
+    if (typeof body?.actor?.actor_id !== "string") return unknown("unreadable", new ApiError(r.status, null));
+    return { kind: "valid", actor: body.actor as Me, expiresAt: utcInstant(body.expires_at) };
+  } catch {
+    return unknown(timeout.signal.aborted ? "timeout" : "unreachable", new ApiError(0, null));
   } finally {
     window.clearTimeout(timer);
   }
@@ -77,61 +108,103 @@ async function sessionCheck(token: string): Promise<Response> {
 export function ActorProvider({ children }: { children: React.ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [sessionProblem, setSessionProblem] = useState<SessionProblem | null>(null);
   const [ready, setReady] = useState(false);
   const router = useRouter();
   const path = usePathname();
+  /* Stale answers never win. Every session check, sign-in and sign-out takes a new epoch, and a check's answer is applied
+     only while its epoch is still the latest and the stored token is still the one it asked about. A slow check that
+     ends after a newer sign-in, sign-out or check (here or in another tab) is ignored, so it can neither sign the newer
+     session out nor bring back an earlier account. Late 401s from other requests are filtered in lib/api.ts. */
+  const epoch = useRef(0);
+  /** The token this tab's current state was established with (null: none), to notice another tab changing it. */
+  const held = useRef<string | null>(null);
+  const leaving = useRef<Promise<void> | null>(null);
 
-  const signedOut = useCallback(() => { clearToken(); setMe(null); setSessionExpiresAt(null); }, []);
-
-  const loadSession = useCallback(async () => {
-    const t = getToken();
-    if (!t) { setMe(null); setSessionExpiresAt(null); setReady(true); return; }
-    // A server that accepts the connection but never answers would otherwise leave the session check, and the page,
-    // pending forever. After the timeout it is treated like any other failed check: no identity, back to sign-in.
-    try {
-      const r = await sessionCheck(t);
-      if (!r.ok) throw new Error();
-      const body = await r.json();
-      setMe(body.actor);
-      setSessionExpiresAt(utcInstant(body.expires_at));
-    } catch {
-      signedOut();
-    } finally {
-      setReady(true);
-    }
-  }, [signedOut]);
-
-  useEffect(() => { loadSession(); }, [loadSession]);
-
-  /* The Your Access Refresh: a temporary network or server failure must not sign anyone out, so unlike the start-up
-     check only a 401 (session revoked or expired) takes the normal sign-out path, the same one every API call uses. */
-  const reloadAccess = useCallback(async () => {
-    const t = getToken();
-    if (!t) { window.dispatchEvent(new Event("za-unauthorized")); return; }
-    let r: Response;
-    try {
-      r = await sessionCheck(t);
-    } catch {
-      throw new ApiError(0, null);
-    }
-    if (r.status === 401) { window.dispatchEvent(new Event("za-unauthorized")); return; }
-    if (!r.ok) throw await responseError(r);
-    const body = await r.json();
-    setMe(body.actor);
-    setSessionExpiresAt(utcInstant(body.expires_at));
+  /** Signed in as `actor`, signed out (null without a problem) or unconfirmed (null with a problem): settled either way. */
+  const settle = useCallback((actor: Me | null, expiresAt: string | null, problem: SessionProblem | null) => {
+    setMe(actor);
+    setSessionExpiresAt(expiresAt);
+    setSessionProblem(problem);
+    setReady(true);
   }, []);
 
-  // any 401 from the API (expired / revoked session) sends the user back to sign-in
+  /** The session is over (a 401 for the stored token) or being left: forget it on this device. */
+  const signedOut = useCallback(() => {
+    epoch.current++;
+    held.current = null;
+    clearToken();
+    settle(null, null, null);
+  }, [settle]);
+
+  const loadSession = useCallback(async () => {
+    const seq = ++epoch.current;
+    const t = getToken();
+    held.current = t;
+    if (!t) { settle(null, null, null); return; }
+    const verdict = await checkSession(t);
+    if (seq !== epoch.current || getToken() !== t) return;  // superseded: a newer check, sign-in or sign-out answers instead
+    if (verdict.kind === "valid") settle(verdict.actor, verdict.expiresAt, null);
+    else if (verdict.kind === "invalid") signedOut();
+    // No verdict: keep the token, since nothing shows the session ended, but show no account, so nothing protected is
+    // rendered or requested until a later check confirms it.
+    else settle(null, null, verdict.problem);
+  }, [settle, signedOut]);
+
+  useEffect(() => { void loadSession(); }, [loadSession]);
+
+  /* The Your Access Refresh: a temporary network or server failure must not sign anyone out, so only a 401 for the stored
+     session does; any other failure keeps the current identity and is thrown for the caller to report. */
+  const reloadAccess = useCallback(async () => {
+    const seq = epoch.current;
+    const t = getToken();
+    if (!t) { signedOut(); return; }
+    const verdict = await checkSession(t);
+    if (seq !== epoch.current || getToken() !== t) return;  // superseded by a sign-in, sign-out or check
+    if (verdict.kind === "invalid") { signedOut(); return; }
+    if (verdict.kind === "unknown") throw verdict.problem.error;
+    setMe(verdict.actor);
+    setSessionExpiresAt(verdict.expiresAt);
+  }, [signedOut]);
+
+  // A 401 for the stored session from any API call (lib/api.ts drops late ones for an earlier session): sign in again.
   useEffect(() => {
     const onUnauth = () => signedOut();
     window.addEventListener("za-unauthorized", onUnauth);
     return () => window.removeEventListener("za-unauthorized", onUnauth);
   }, [signedOut]);
 
+  /* Another tab signed in, signed out or switched account. This tab must neither keep showing the earlier account nor act
+     as it (its requests already carry the new token), so it drops it at once and checks the session the stored token now
+     names, as a page load does. Only the change is noticed: the event's values are not read, and no token is sent
+     between tabs. */
   useEffect(() => {
-    if (!ready) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== TOKEN_KEY) return;  // another setting (theme, sidebar); null: storage cleared
+      if (getToken() === held.current) return;            // this tab's session is unchanged
+      setMe(null);
+      setSessionExpiresAt(null);
+      setSessionProblem(null);
+      setReady(false);
+      void loadSession();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [loadSession]);
+
+  // While the session is unconfirmed, check again as soon as the browser reports that it is back online.
+  useEffect(() => {
+    if (!sessionProblem) return;
+    const onOnline = () => { void loadSession(); };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [sessionProblem, loadSession]);
+
+  // Signed out: to sign-in. Not while the session is unconfirmed, which shows nothing about it.
+  useEffect(() => {
+    if (!ready || sessionProblem) return;
     if (!me && path !== "/login") router.replace(`/login?next=${encodeURIComponent(path)}`);
-  }, [ready, me, path, router]);
+  }, [ready, me, sessionProblem, path, router]);
 
   const login = async (email: string, password: string): Promise<Me> => {
     let r: Response;
@@ -142,21 +215,39 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     }
     const body = await r.json().catch(() => null);
     if (!r.ok) throw new ApiError(r.status, body?.detail ?? null);
+    epoch.current++;  // newer than any check still in flight, whose answer is about an earlier (or no) token
     setToken(body.token);
-    setMe(body.actor);
-    setSessionExpiresAt(utcInstant(body.expires_at));
+    held.current = body.token;
+    settle(body.actor, utcInstant(body.expires_at), null);
     return body.actor as Me;
   };
 
-  const logout = async () => {
-    const t = getToken();
-    try { if (t) await fetch(`${API}/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${t}` } }); } catch {}
-    signedOut();
-    router.replace("/login");
-  };
+  /* Signing out ends the session on the server, waiting at most LOGOUT_TIMEOUT_MS so that a server that does not answer
+     cannot keep anyone signed in on this device, then ends it here and opens sign-in. If another tab has meanwhile signed
+     in, that newer session is left alone (this tab follows it). A second click joins the sign-out already under way. */
+  const logout = useCallback(() => {
+    if (leaving.current) return leaving.current;
+    const run = (async () => {
+      const t = getToken();
+      epoch.current++;  // checks still in flight belong to the session being ended
+      if (t) {
+        const timeout = new AbortController();
+        const timer = window.setTimeout(() => timeout.abort(), LOGOUT_TIMEOUT_MS);
+        try {
+          await fetch(`${API}/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${t}` }, signal: timeout.signal });
+        } catch {} finally {
+          window.clearTimeout(timer);
+        }
+      }
+      if (getToken() === t) signedOut();
+      router.replace("/login");
+    })().finally(() => { leaving.current = null; });
+    leaving.current = run;
+    return run;
+  }, [router, signedOut]);
 
   return (
-    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, login, logout, refresh: loadSession, reloadAccess }}>
+    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, logout, refresh: loadSession, reloadAccess }}>
       {children}
     </Ctx.Provider>
   );
