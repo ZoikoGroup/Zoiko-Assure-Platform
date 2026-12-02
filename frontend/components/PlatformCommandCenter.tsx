@@ -67,6 +67,11 @@ function useHealthCheck(): HealthView {
         // The API client raises on any non-2xx answer. A 503 carrying a health report is the API saying "unavailable".
         const r = e instanceof ApiError && e.status === 503 ? healthReport(e.detail) : null;
         if (r) return { kind: "report", ...r, http503: true };
+        // Status 0 is no usable answer (lib/errors.ts): an answer that is not JSON is an answer without a report; a
+        // failed connection is no answer, and the API client's own time limit is a timeout.
+        if (e instanceof ApiError && e.status === 0) {
+          return e.noAnswer === "malformed" ? { kind: "bad-response", httpStatus: null } : { kind: "no-answer", timedOut: e.noAnswer === "timeout" };
+        }
         return e instanceof ApiError ? { kind: "bad-response", httpStatus: e.status } : { kind: "no-answer", timedOut: false };
       });
     void Promise.race([answer, timeout]).then((v) => { if (current) setView(v); }).finally(() => clearTimeout(timer));

@@ -1,26 +1,44 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
+import { dossierTabHref, historyHref, tabFromParam, versionHref } from "@/lib/expressionVersions";
+import { Flag } from "lucide-react";
 import { ApiError, api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { singleFlight } from "@/lib/issues";
+import { singleFlight, type Issue } from "@/lib/issues";
+import { RAISE_ISSUE_PERMISSION, obligationIssueRule } from "@/lib/obligationIssues";
+import { IMPLEMENT_PERMISSION, controlAction } from "@/lib/controlShortcut";
 import { A, Badge, Card, CoverageBadge, ErrorBox, ExceptionBadge, Hash, Json, KV, LiveRegion, Modal, Notice, PageHeader, PeriodSelector, PermissionNote, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 import { ExprTrace, SegmentRibbon, TreatmentList } from "@/components/Trace";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
+import { severityCode } from "@/components/issues/IssueLifecycle";
+import { RaiseObligationIssueDialog, type RaiseIssueResult } from "@/components/issues/RaiseObligationIssue";
+import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 
 export default function Dossier() {
   const { lineage } = useParams<{ lineage: string }>();
   const { data: d, error, reload } = useApi<any>(`/obligations/${lineage}`);
   const name = useActorNames();
-  const [tab, setTab] = useState("Overview");
+  // The open tab is kept in the address (?tab=), so pages linked from a tab, and the browser's Back, return to it.
+  const router = useRouter();
+  const tabParam = useSearchParams().get("tab");
+  const [tab, setOpenTab] = useState(() => tabFromParam(tabParam));
+  const setTab = (t: string) => { setOpenTab(t); router.replace(dossierTabHref(lineage, t), { scroll: false }); };
   const tabsId = useId();
+  const toast = useToast();
+  // Raise issue (POST /obligations/{lineage}/issues): offered only to people whose organisation-wide roles grant
+  // manage_issues, as the route requires; the server still decides. `raise.n` gives every opening a fresh form.
+  const canRaise = useCan().can(RAISE_ISSUE_PERMISSION);
+  const [raise, setRaise] = useState<{ preselect: string | null; n: number } | null>(null);
+  const [raised, setRaised] = useState<RaiseIssueResult | null>(null);
+  const openRaise = (preselect: string | null = null) => { setRaised(null); setRaise({ preselect, n: Date.now() }); };
   // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
   if (isAccessDenied(error)) return <AccessDenied />;
   // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
@@ -28,9 +46,11 @@ export default function Dossier() {
   return (
     <>
       <PageHeader kicker="Obligation dossier" spec="WF-STA-01 Obligation Assurance Dossier" title={d?.definition.title ?? "Obligation"}
-        subtitle={d ? `For ${d.subject.display_name} · ${d.definition.key}` : undefined} />
-      <PermissionNote perms={[["manage_controls", "manage_facts"], ["request_evaluation", "package"], "request_exception"]}
-        actions={{ "manage_controls|manage_facts": "Add and fulfil occurrences", "request_evaluation|package": "Freeze period snapshots", request_exception: "Request exceptions and compensating controls" }} />
+        subtitle={d ? `For ${d.subject.display_name} · ${d.definition.key}` : undefined}
+        actions={d && canRaise ? <button type="button" className="btn-ghost" aria-haspopup="dialog" onClick={() => openRaise()}><Flag size={14} aria-hidden />Raise issue</button> : undefined} />
+      <PermissionNote perms={[["manage_controls", "manage_facts"], ["request_evaluation", "package"], "request_exception", RAISE_ISSUE_PERMISSION]}
+        actions={{ "manage_controls|manage_facts": "Add and fulfil occurrences", "request_evaluation|package": "Freeze period snapshots", request_exception: "Request exceptions and compensating controls", [RAISE_ISSUE_PERMISSION]: "Raise issues" }} />
+      {raised && <RaisedNotice result={raised} />}
       <ErrorBox error={error} />
       {d && (
         <>
@@ -40,15 +60,15 @@ export default function Dossier() {
               ["Owner", name(d.obligation.owner_actor_id)], ["Schedule", <span key="s" className="mono">{d.definition.schedule_kind}</span>],
               ["Determination", d.determination ? <span key="d"><Badge code={d.determination.outcome} /> <Badge code={d.determination.state} /> <A href={`/applicability/${d.determination.evaluation_id}`}>trace</A></span> : "—"],
               ["Adopted by", d.attestation ? `${name(d.attestation.actor_id)} · ${fmtDate(d.attestation.signed_at)}` : "—"],
-              ["Authority basis", d.attestation?.authority_basis], ["Expression versions", d.expression_versions.length],
+              ["Authority basis", d.attestation?.authority_basis], ["Expression versions", <A key="ev" href={historyHref(lineage)}>{d.expression_versions.length} · version history</A>],
               ["Coverage mode (definition)", <CoverageBadge key="cov" mode={d.definition.coverage_mode} showMeaning />],
             ]} />
           </Card>
           <Tabs tabs={["Overview", "Period assurance", "Expression & controls", "Occurrences", "Exceptions & compensation", "Legal basis", "Revisions"]} value={tab} onChange={setTab} id={tabsId} />
           <TabPanel id={tabsId} value={tab}>
-          {tab === "Overview" && <Overview d={d} name={name} go={setTab} />}
-          {tab === "Period assurance" && <Period d={d} lineage={lineage} reload={reload} />}
-          {tab === "Expression & controls" && <Controls d={d} />}
+          {tab === "Overview" && <Overview d={d} name={name} go={setTab} freshIssueId={raised?.issue.issue_id ?? null} />}
+          {tab === "Period assurance" && <Period d={d} lineage={lineage} reload={reload} onRaise={canRaise ? openRaise : undefined} />}
+          {tab === "Expression & controls" && <Controls d={d} lineage={lineage} />}
           {tab === "Occurrences" && <Occurrences d={d} lineage={lineage} reload={reload} />}
           {tab === "Exceptions & compensation" && <ExcComp d={d} lineage={lineage} reload={reload} name={name} />}
           {tab === "Legal basis" && (
@@ -74,13 +94,64 @@ export default function Dossier() {
           </TabPanel>
         </>
       )}
+      {raise && d && (
+        <RaiseObligationIssueDialog key={raise.n} lineage={lineage} dossier={d} preselect={raise.preselect}
+          onClose={() => setRaise(null)} onReread={reload}
+          onDone={(r) => {
+            setRaise(null);
+            setRaised(r);
+            toast(r.created ? "Issue raised." : "Linked to the open issue that covers this condition.", "good");
+            void reload();
+          }} />
+      )}
     </>
+  );
+}
+
+/** What a raise returned: a new issue (201) or the open issue the request was linked to (200). */
+function RaisedNotice({ result: { issue, created } }: { result: RaiseIssueResult }) {
+  const work = <A href="/governance?tab=issues">Findings &amp; Actions › Issues</A>;
+  return (
+    <div className="mb-4"><Notice tone={created ? "good" : "info"}>
+      {created ? (
+        <>Issue raised: <span className="font-medium">{issue.title}</span> · <span className="mono text-xs">{issue.issue_type}</span> · {issue.severity} · {issue.priority} · <Badge code={issue.state} />.
+          {" "}It has no owner yet: assign and work it in {work}. Raising it changed no assurance, control or obligation state.</>
+      ) : (
+        <>Already covered: your request was linked to the open issue <span className="font-medium">{issue.title}</span> <Badge code={issue.state} />, which covers this condition.
+          {" "}No new issue was created; your reason is recorded in its audit trail. Work it in {work}.</>
+      )}
+    </Notice></div>
+  );
+}
+
+/** This obligation's issues as the dossier lists them (raised from its snapshots or by a person), newest first. Read-only
+ *  here: the lifecycle (assign, move, close) runs in Findings & Actions › Issues. */
+function ObligationIssues({ issues, name, freshIssueId }: { issues: Issue[]; name: (id?: string | null) => string; freshIssueId: string | null }) {
+  const rows = [...issues].reverse();  // the server lists them oldest first (created_at, then issue_id)
+  return (
+    <Card title="Issues" subtitle="Raised for this obligation's assurance results. Assign, move and close them in Findings & Actions › Issues."
+      actions={<A href="/governance?tab=issues">Findings &amp; Actions →</A>} bodyClassName="p-0">
+      <Table head={["Issue", "Type", "Severity", "Priority", "State", "Owner", "Created"]} empty={rows.length === 0}
+        emptyTitle="No issues raised for this obligation" emptyDescription="An issue is raised from a FAILING, NOT_PROVEN or REQUIRES_REVIEW assurance result.">
+        {rows.map((i) => (
+          <tr key={i.issue_id} className={i.issue_id === freshIssueId ? "bg-emerald-50/70" : undefined}>
+            <td className="td min-w-48 text-sm font-medium text-slate-900">{i.title}</td>
+            <td className="td mono text-xs">{i.issue_type}</td>
+            <td className="td"><Badge code={severityCode(i.severity)} label={i.severity} /></td>
+            <td className="td text-xs">{i.priority}</td>
+            <td className="td"><Badge code={i.state} /></td>
+            <td className="td text-xs">{i.owner_actor_id ? name(i.owner_actor_id) : <span className="text-slate-500">Not assigned</span>}</td>
+            <td className="td whitespace-nowrap text-xs">{fmtDate(i.created_at, true)}</td>
+          </tr>
+        ))}
+      </Table>
+    </Card>
   );
 }
 
 /** The dossier in one view: from the legal requirement, through why it applies and who adopted it, to the controls,
  *  evidence and the latest assurance state. Read-only; every value is this obligation's own backend record. */
-function Overview({ d, name, go }: { d: any; name: (id?: string | null) => string; go: (tab: string) => void }) {
+function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | null) => string; go: (tab: string) => void; freshIssueId: string | null }) {
   const latest = d.snapshots[0];
   const implemented = d.controls.filter((c: any) => c.implementation).length;
   const missing = d.controls.length - implemented;
@@ -131,14 +202,15 @@ function Overview({ d, name, go }: { d: any; name: (id?: string | null) => strin
       {(approved > 0 || openIssues > 0) && (
         <Notice tone="warn">
           {approved > 0 && <>{approved} approved exception(s) apply to this obligation. They are shown beside the assurance state and never change it. </>}
-          {openIssues > 0 && <>{openIssues} open issue(s) relate to it: see <A href="/governance">Findings &amp; Actions</A>.</>}
+          {openIssues > 0 && <>{openIssues} open issue(s) relate to it: see <A href="/governance?tab=issues">Findings &amp; Actions</A>.</>}
         </Notice>
       )}
+      <ObligationIssues issues={d.issues} name={name} freshIssueId={freshIssueId} />
     </div>
   );
 }
 
-function Period({ d, lineage, reload }: { d: any; lineage: string; reload: () => void }) {
+function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; reload: () => void; onRaise?: (snapshotId: string) => void }) {
   const [snapId, setSnapId] = useState<string | null>(d.snapshots[0]?.snapshot_id ?? null);
   const snap = useApi<any>(snapId ? `/snapshots/${snapId}` : null);
   const [seg, setSeg] = useState(0);
@@ -205,6 +277,10 @@ function Period({ d, lineage, reload }: { d: any; lineage: string; reload: () =>
           </select>)}
         {preview && <button className="btn-ghost" onClick={() => setPreview(null)}>Back to snapshots</button>}
         {!preview && snapId && <button className="btn-ghost" disabled={rep.busy} aria-busy={rep.busy || undefined} onClick={reproduce}>{rep.busy ? "Reproducing…" : "Reproduce"}</button>}
+        {/* Raise issue for the snapshot shown, when its result raises one (lib/obligationIssues.ts) and the person may. */}
+        {!preview && snapId && onRaise && obligationIssueRule(d.snapshots.find((x: any) => x.snapshot_id === snapId)?.state) && (
+          <button type="button" className="btn-ghost" aria-haspopup="dialog" onClick={() => onRaise(snapId)}><Flag size={14} aria-hidden />Raise issue</button>
+        )}
       </>}>
         <ErrorBox error={snap.error || rep.error} />
         <LiveRegion>{shownVerdict && <div className="mb-3"><Notice tone={shownVerdict.reproducible ? "good" : "warn"}>
@@ -306,28 +382,45 @@ function ProofGaps({ segments, excluded, onInspect }: { segments: any[]; exclude
   );
 }
 
-function Controls({ d }: { d: any }) {
+/* Controls the expression references, each with the implementation the backend resolves for this obligation's subject
+   (lib/controlShortcut.ts). A missing one can be implemented from here: Controls & Testing opens its existing Implement
+   control form with the control and this subject filled in, and a way back to this dossier. */
+function Controls({ d, lineage }: { d: any; lineage: string }) {
+  const { can, why } = useCan();
+  const canImplement = can(IMPLEMENT_PERMISSION);
+  const missing = d.controls.filter((c: any) => !c.implementation).length;
   return (
     <div className="grid gap-4 xl:grid-cols-2">
-      <Card title="Satisfaction expression versions">
+      <Card title="Satisfaction expression versions" actions={<A href={historyHref(lineage)}>Version history →</A>}>
         {d.expression_versions.map((e: any) => (
           <div key={e.expression_version_id} className="mb-3 rounded-lg border border-navy-100 p-3">
-            <div className="mb-1 flex items-center gap-2 text-sm"><b>v{e.version}</b><span className="text-xs text-slate-500">from {fmtDate(e.valid_from)}</span><Hash value={e.ast_hash} n={8} /></div>
+            <div className="mb-1 flex items-center gap-2 text-sm"><b>v{e.version}</b><span className="text-xs text-slate-500">from {fmtDate(e.valid_from)}</span><Hash value={e.ast_hash} n={8} />
+              <span className="ml-auto text-xs"><A href={versionHref(lineage, e.expression_version_id)}>Details<span className="sr-only"> of version {e.version}</span></A></span></div>
             {e.rationale && <p className="mb-2 text-xs text-slate-600">{e.rationale}</p>}
             <Json value={e.ast} max={220} />
           </div>
         ))}
       </Card>
       <Card title="Referenced controls (shared implementations)">
-        <Table head={["Control", "Implementation", "Method"]}>
-          {d.controls.map((c: any) => (
-            <tr key={c.control_key}>
-              <td className="td"><div className="mono text-xs">{c.control_key}</div><div className="text-[11px] text-slate-500">{c.title}</div></td>
-              <td className="td">{c.implementation ? <A href={`/controls/${c.implementation.control_implementation_id}`}>open</A> : <Badge code="MISSING" />}</td>
-              <td className="td text-xs">{c.implementation?.method ?? "—"}</td>
-            </tr>
-          ))}
+        <Table head={["Control", "Implementation", "Method"]} empty={d.controls.length === 0}
+          emptyTitle="No controls referenced" emptyDescription="This obligation's satisfaction expression references no controls.">
+          {d.controls.map((c: any) => {
+            const act = controlAction(c, d.subject?.subject_id, lineage, canImplement);
+            return (
+              <tr key={c.control_key}>
+                <td className="td"><div className="mono text-xs">{c.control_key}</div><div className="text-[11px] text-slate-500">{c.title}</div></td>
+                <td className="td">{act.kind === "open" ? <A href={act.href}>open<span className="sr-only"> {c.control_key}</span></A> : (
+                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><Badge code="MISSING" />
+                    {act.kind === "implement" && <A href={act.href}>Implement control<span className="sr-only"> {c.control_key}</span></A>}</span>
+                )}</td>
+                <td className="td text-xs">{c.implementation?.method ?? "—"}</td>
+              </tr>
+            );
+          })}
         </Table>
+        {missing > 0 && (canImplement
+          ? <p className="mt-2 text-xs text-slate-500">Implement control opens Controls &amp; Testing with the control and this obligation&apos;s subject ({d.subject?.display_name}) filled in. This dossier uses an implementation for that subject, or else for its legal entity.</p>
+          : <p className="mt-2 text-xs text-slate-600">Implementing a missing control: {why(IMPLEMENT_PERMISSION)}</p>)}
       </Card>
     </div>
   );
@@ -427,14 +520,18 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
   const fid = useId();
   // Owner of the primary control's implementation as the dossier resolves it now; shown for reference, never compared.
   const primaryImpl = d.controls.find((c: any) => c.control_key === comp.primary_control_key)?.implementation;
+  const [historyOf, setHistoryOf] = useState<{ kind: "exception" | "compensation"; id: string } | null>(null);
   return (
-    <div className="grid gap-4 xl:grid-cols-2">
+    // grid-cols-1 (minmax(0, 1fr)) keeps the single column below 1280px at the page's width, so a wide table scrolls inside its
+    // card instead of widening the page (H16: 1101px at a 768px window).
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <Card title="Exceptions" subtitle="Time-bounded governance treatment, separate from assurance state.">
         <ErrorBox error={a.error} />
-        <Table head={["Reason", "Validity", "State", "Requested / approved"]} empty={!d.exceptions.length}>
+        <Table head={["Reason", "Validity", "State", "Requested / approved", ""]} empty={!d.exceptions.length}>
           {d.exceptions.map((x: any) => (
             <tr key={x.exception_id}><td className="td text-sm">{x.reason}</td><td className="td text-xs">{fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}</td>
-              <td className="td"><ExceptionBadge state={x.state} /></td><td className="td text-xs">{name(x.requested_by)} / {x.approved_by ? name(x.approved_by) : "—"}</td></tr>
+              <td className="td"><ExceptionBadge state={x.state} /></td><td className="td text-xs">{name(x.requested_by)} / {x.approved_by ? name(x.approved_by) : "—"}</td>
+              <td className="td"><HistoryButton label={`History of exception ${x.exception_id.slice(0, 8)}`} onClick={() => setHistoryOf({ kind: "exception", id: x.exception_id })} /></td></tr>
           ))}
         </Table>
         <div className="mt-4 grid gap-2 border-t border-navy-100 pt-4 sm:grid-cols-2">
@@ -450,12 +547,13 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
       </Card>
       <Card title="Compensating controls" subtitle="Approval creates a new satisfaction-expression version with an explicit COMPENSATION branch — never a manual green flag.">
         <ErrorBox error={c.error} />
-        <Table head={["Primary", "Compensating", "Status", "Rationale", "Proposed / approved by"]} empty={!d.compensations.length}>
+        <Table head={["Primary", "Compensating", "Status", "Rationale", "Proposed / approved by", ""]} empty={!d.compensations.length}>
           {d.compensations.map((c: any) => (
             <tr key={c.compensation_id}><td className="td mono text-xs">{c.primary_control_key}</td>
               <td className="td mono text-xs">{JSON.stringify(c.compensating_expression.control_key ?? c.compensating_expression.children?.map((x: any) => x.control_key))}</td>
               <td className="td"><Badge code={c.status} /></td><td className="td text-xs">{c.equivalence_rationale}</td>
-              <td className="td text-xs"><span className="text-slate-500">not recorded</span> / {c.approved_by ? name(c.approved_by) : "—"}</td></tr>
+              <td className="td text-xs"><span className="text-slate-500">not recorded</span> / {c.approved_by ? name(c.approved_by) : "—"}</td>
+              <td className="td"><HistoryButton label={`History of compensation ${c.compensation_id.slice(0, 8)}`} onClick={() => setHistoryOf({ kind: "compensation", id: c.compensation_id })} /></td></tr>
           ))}
         </Table>
         <div className="mt-4 grid gap-2 border-t border-navy-100 pt-4 sm:grid-cols-2">
@@ -476,6 +574,31 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
           })}>{c.busy ? "Proposing…" : "Propose compensation"}</button></div>
         </div>
       </Card>
+      {historyOf && (
+        <GovernanceHistoryDrawer kind={historyOf.kind} id={historyOf.id} name={name} onClose={() => setHistoryOf(null)}
+          summary={<DossierRecordSummary d={d} of={historyOf} />} />
+      )}
     </div>
+  );
+}
+
+/** The exception or compensation as this dossier last read it, above its recorded history. */
+function DossierRecordSummary({ d, of }: { d: any; of: { kind: "exception" | "compensation"; id: string } }) {
+  const x = of.kind === "exception" ? d.exceptions.find((r: any) => r.exception_id === of.id) : d.compensations.find((r: any) => r.compensation_id === of.id);
+  if (!x) return <Notice tone="warn">This {of.kind === "exception" ? "exception" : "compensating control"} is no longer in this dossier. Its recorded events are shown as the server holds them.</Notice>;
+  return of.kind === "exception" ? (
+    <KV cols={2} items={[
+      ["Reason", x.reason],
+      ["Current state", <ExceptionBadge key="s" state={x.state} />],
+      ["Validity", `${fmtDate(x.valid_from)} → ${fmtDate(x.valid_to)}`],
+      ["Exception ID", <span key="i" className="mono text-xs">{of.id}</span>],
+    ]} />
+  ) : (
+    <KV cols={2} items={[
+      ["Primary control", <span key="p" className="mono text-xs">{x.primary_control_key}</span>],
+      ["Current status", <Badge key="s" code={x.status} />],
+      ["Validity", `${fmtDate(x.valid_from)} → ${x.valid_to ? fmtDate(x.valid_to) : "open"}`],
+      ["Compensation ID", <span key="i" className="mono text-xs">{of.id}</span>],
+    ]} />
   );
 }

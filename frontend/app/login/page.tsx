@@ -5,7 +5,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { AlertCircle, ArrowLeft, ArrowRight, Building2, ChevronRight, Eye, EyeOff, Info, Loader2, Lock, Mail, User } from "lucide-react";
 import { API, ApiError } from "@/lib/api";
-import { personaOf, useAuth, type Me } from "@/lib/actor";
+import { SESSION_ENDED_KEY, personaOf, useAuth, type Me } from "@/lib/actor";
 import { safeNextPath } from "@/lib/redirect";
 import { canOpen } from "@/components/nav";
 
@@ -136,6 +136,11 @@ export default function Login() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempted, setAttempted] = useState(false);
+  // The server ended the session that brought this tab here (lib/actor.tsx): said once, then forgotten (H15).
+  const [ended, setEnded] = useState(false);
+  useEffect(() => {
+    try { if (sessionStorage.getItem(SESSION_ENDED_KEY)) { setEnded(true); sessionStorage.removeItem(SESSION_ENDED_KEY); } } catch {}
+  }, []);
   const [demo, setDemo] = useState<Demo | null>(null);
   // The page is prerendered, so the form is on screen before React attaches its submit handler. Until then "Log in"
   // stays disabled (a disabled default button also blocks Enter), so the browser can never submit the form natively.
@@ -269,6 +274,12 @@ export default function Login() {
                     <span aria-hidden className="h-px flex-1 bg-[#dde3ea]" />or sign in with email<span aria-hidden className="h-px flex-1 bg-[#dde3ea]" />
                   </div>
 
+                  {ended && !error && (
+                    <div role="status" className="mb-(--lg-gap-sm) flex gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] leading-4 text-slate-700">
+                      <Info size={15} aria-hidden className="mt-px shrink-0 text-navy-600" />
+                      <span>Your session has ended, so you were signed out. Sign in again to continue where you left off.</span>
+                    </div>
+                  )}
                   {error && (
                     <div id="signin-error" role="alert" className="mb-(--lg-gap-sm) flex gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-[12px] leading-4 text-red-800">
                       <AlertCircle size={15} aria-hidden className="mt-px shrink-0 text-red-600" />

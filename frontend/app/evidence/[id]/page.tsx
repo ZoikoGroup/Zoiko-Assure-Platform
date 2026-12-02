@@ -10,19 +10,25 @@ import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
 import { A, Badge, Card, ErrorBox, Hash, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, useAction } from "@/components/ui";
-import { ConflictTable, type EvidenceConflict } from "@/components/EvidenceConflicts";
+import { ConflictTable, useConflictWorkflow, type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
+import { filterConflicts } from "@/lib/evidenceConflicts";
+import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 
 export default function EvidenceRecord() {
   const { id } = useParams<{ id: string }>();
   const { data: e, error, reload } = useApi<any>(`/evidence/${id}`);
   const conflicts = useApi<EvidenceConflict[]>("/evidence-conflicts");
-  const mine = (conflicts.data ?? []).filter((c) => c.member_evidence_ids.includes(id));
-  const openMine = mine.filter((c) => c.status === "OPEN").length;
+  const mine = filterConflicts(conflicts.data ?? [], "ALL", id);
+  const openMine = filterConflicts(mine, "OPEN").length;
+  // Review, resolve and raise for this record's conflicts. The evidence list (other members' details, the picker) is
+  // read only while the drawer or the raise form is open.
+  const conflictFlow = useConflictWorkflow({ conflicts, currentId: id });
   // The latest integrity check recorded on the ledger. Its event type is always VERIFIED; the body carries the actual result.
   const lastCheck = [...(e?.history ?? [])].reverse().find((h: any) => h.event_type === "VERIFIED" && h.canonical_event_body?.result);
   const a = useAction();
   const [act, setAct] = useState<string | null>(null);
+  const [holdHistory, setHoldHistory] = useState(false);
   const { can, why } = useCan();
   const name = useActorNames();
   // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
@@ -39,16 +45,18 @@ export default function EvidenceRecord() {
           <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("bind")}>Bind</button>
           <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("supersede")}>Supersede</button>
           <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("invalidate")}>Invalidate</button>
+          <button className="btn-ghost" aria-haspopup="dialog" disabled={!conflictFlow.canRaise} title={conflictFlow.raiseWhy} onClick={() => conflictFlow.openRaise([id])}>Raise conflict</button>
           {e.legal_hold ? <button className="btn-ghost" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("release-hold")}>Release hold</button>
             : <button className="btn-ghost" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("hold")}>Legal hold</button>}
           {e.payload_available && <button className="btn-danger" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("erase")}>Erase payload</button>}
         </>} />
-      <PermissionNote perms={["submit_evidence", "attest"]} actions={{ submit_evidence: "Bind, supersede or invalidate", attest: "Legal hold and payload erasure" }} />
+      <PermissionNote perms={["submit_evidence", "attest", "assurance_review"]}
+        actions={{ submit_evidence: "Bind, supersede, invalidate or raise a conflict", attest: "Legal hold and payload erasure", assurance_review: "Resolve evidence conflicts" }} />
       <ErrorBox error={error || a.error} />
       <LiveRegion>{a.result?.checks && (
         <div className="mb-4"><Notice tone={a.result.result === "VERIFIED" ? "good" : "warn"}>
           Integrity verification: <b>{a.result.result}</b> — {a.result.checks.map((c: any) => `${c.check}: ${c.result}`).join(" · ")}.{" "}
-          {a.result.result === "FAILED" && <>A CRITICAL integrity incident was opened in <A href="/governance">Findings &amp; Actions</A>. </>}
+          {a.result.result === "FAILED" && <>A CRITICAL integrity incident was opened in <A href="/governance?tab=issues">Findings &amp; Actions</A>. </>}
           This only checks that the stored payload still matches its recorded digests. It does not show that the evidence is CURRENT, sufficient or correct for any control.
         </Notice></div>
       )}</LiveRegion>
@@ -101,12 +109,15 @@ export default function EvidenceRecord() {
               {e.bindings.length ? e.bindings.map((b: any) => <div key={b.binding_id} className="text-xs"><span className="mono">{b.target_type}</span> {b.target_id.slice(0, 12)}… {b.rationale && <span className="text-slate-500">— {b.rationale}</span>}</div>) : <p className="text-xs text-slate-500">None</p>}
               <div className="mt-4 text-sm font-semibold text-navy-800">Legal holds</div>
               {e.holds.length ? e.holds.map((h: any) => <div key={h.hold_id} className="text-xs"><Badge code={h.status === "ACTIVE" ? "WARN" : "CLOSED"} label={h.status} /> {h.authority} — {h.reason}</div>) : <p className="text-xs text-slate-500">None</p>}
+              <div className="mt-2"><HistoryButton text="Hold history" onClick={() => setHoldHistory(true)} /></div>
             </Card>
           </div>
 
-          <Card title="Evidence conflicts" subtitle="Conflicts that include this evidence (ZA-EVD-001 §13). The evidence itself is never altered.">
+          <Card title="Evidence conflicts" subtitle="Conflicts that include this evidence (ZA-EVD-001 §13). The evidence itself is never altered."
+            actions={<A href={`/evidence?tab=conflicts&evidence=${id}`}>Open in Conflicts tab →</A>}>
+            {conflictFlow.outcome}
             <ErrorBox error={conflicts.error} />
-            {conflicts.data ? <ConflictTable conflicts={mine} currentId={id} emptyText="No evidence conflict record names this artifact." />
+            {conflicts.data ? <ConflictTable conflicts={mine} currentId={id} emptyText="No evidence conflict record names this artifact." actions={conflictFlow.rowActions} />
               : !conflicts.error && <p className="text-xs text-slate-500">Loading conflict records…</p>}
           </Card>
 
@@ -119,6 +130,11 @@ export default function EvidenceRecord() {
         </div>
       )}
       {act && <ActionModal kind={act} id={id} evidenceTitle={e?.title} onClose={() => setAct(null)} onDone={() => { setAct(null); reload(); }} />}
+      {holdHistory && (
+        <GovernanceHistoryDrawer kind="hold" id={id} name={name} onClose={() => setHoldHistory(false)}
+          summary={e && <KV cols={2} items={[["Evidence", e.title], ["Legal hold now", e.legal_hold ? <Badge key="h" code="WARN" label="ACTIVE" /> : <span key="h" className="text-xs text-slate-500">None active</span>]]} />} />
+      )}
+      {conflictFlow.elements}
     </>
   );
 }
@@ -145,7 +161,9 @@ function ActionModal({ kind, id, evidenceTitle, onClose, onDone }: { kind: strin
     });
   };
   return (
-    <Modal open onClose={onClose} title={titles[kind]}>
+    // Supersede, invalidate, hold, erase and bind each record something new on every send, so the dialog stays open
+    // while it is sent (H15).
+    <Modal open onClose={onClose} title={titles[kind]} busy={a.busy}>
       {kind === "erase" && <p className="mb-3 text-[13px] text-slate-700">You are about to erase the payload of the evidence record{evidenceTitle ? <> <span className="font-medium">&ldquo;{evidenceTitle}&rdquo;</span></> : null}. This cannot be undone: Assure does not restore an erased payload.</p>}
       {kind === "erase" && <Notice tone="warn">Erasure deletes the active payload and destroys its data key, so the payload can no longer be read through Assure. Backup copies are not erased instantly: they expire under the backup retention schedule, and any restore replays this erasure before payload access. Metadata, digests and the ledger stay intact. Not allowed while a legal hold is active.</Notice>}
       {kind === "supersede" && <Notice>Supersession appends an event that points to a new evidence ID. The original bytes are never replaced.</Notice>}

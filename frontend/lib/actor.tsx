@@ -61,6 +61,8 @@ type AuthCtx = {
 
 /** How long a session check waits for the server to answer before reporting that it could not confirm the session. */
 export const SESSION_CHECK_TIMEOUT_MS = 10_000;
+/** sessionStorage key (this tab only): the server ended the session, so the sign-in page explains why it is shown. */
+export const SESSION_ENDED_KEY = "za-session-ended";
 /** How long signing out waits for the server to end the session before ending it on this device anyway. */
 const LOGOUT_TIMEOUT_MS = 5_000;
 
@@ -129,6 +131,10 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     setReady(true);
   }, []);
 
+  /** The server ended this tab's session (a 401 for the stored token, or a stored token it refuses on loading): the
+   *  sign-in page says so once (app/login/page.tsx, SESSION_ENDED_KEY). A deliberate sign-out leaves no such note. */
+  const markEnded = () => { try { sessionStorage.setItem(SESSION_ENDED_KEY, "1"); } catch {} };
+
   /** The session is over (a 401 for the stored token) or being left: forget it on this device. */
   const signedOut = useCallback(() => {
     epoch.current++;
@@ -145,7 +151,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     const verdict = await checkSession(t);
     if (seq !== epoch.current || getToken() !== t) return;  // superseded: a newer check, sign-in or sign-out answers instead
     if (verdict.kind === "valid") settle(verdict.actor, verdict.expiresAt, null);
-    else if (verdict.kind === "invalid") signedOut();
+    else if (verdict.kind === "invalid") { markEnded(); signedOut(); }
     // No verdict: keep the token, since nothing shows the session ended, but show no account, so nothing protected is
     // rendered or requested until a later check confirms it.
     else settle(null, null, verdict.problem);
@@ -161,7 +167,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     if (!t) { signedOut(); return; }
     const verdict = await checkSession(t);
     if (seq !== epoch.current || getToken() !== t) return;  // superseded by a sign-in, sign-out or check
-    if (verdict.kind === "invalid") { signedOut(); return; }
+    if (verdict.kind === "invalid") { markEnded(); signedOut(); return; }
     if (verdict.kind === "unknown") throw verdict.problem.error;
     setMe(verdict.actor);
     setSessionExpiresAt(verdict.expiresAt);
@@ -169,7 +175,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
 
   // A 401 for the stored session from any API call (lib/api.ts drops late ones for an earlier session): sign in again.
   useEffect(() => {
-    const onUnauth = () => signedOut();
+    const onUnauth = () => { markEnded(); signedOut(); };
     window.addEventListener("za-unauthorized", onUnauth);
     return () => window.removeEventListener("za-unauthorized", onUnauth);
   }, [signedOut]);

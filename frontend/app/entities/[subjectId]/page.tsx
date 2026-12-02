@@ -2,7 +2,8 @@
 
 import { useParams } from "next/navigation";
 import { useId, useState } from "react";
-import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { api, describeDetail, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { reevaluationMessage } from "@/lib/factImpact";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
@@ -23,6 +24,7 @@ export default function SubjectPage() {
   const evals = useApi<any[]>(`/applicability/evaluations?subject_id=${subjectId}`);
   const [tab, setTab] = useState("Fact profile");
   const [assertFor, setAssertFor] = useState<any>(null);
+  const [recorded, setRecorded] = useState<string | null>(null);  // what the last recorded assertion re-evaluated
   const a = useAction();
   const p = prof.data;
   const reloadAll = () => { prof.reload(); hist.reload(); evals.reload(); };
@@ -47,6 +49,7 @@ export default function SubjectPage() {
         {Array.isArray(a.result) && (
           <div className="mb-4"><Notice tone="good">Evaluated: {a.result.map((r: any) => `${r.obligation} → ${r.outcome ?? "error"}`).join(" · ")}</Notice></div>
         )}
+        {recorded && <div className="mb-4"><Notice tone="good">{recorded}</Notice></div>}
       </LiveRegion>
       {p && (
         <Card className="mb-4">
@@ -75,7 +78,7 @@ export default function SubjectPage() {
                 <td className="td mono text-[11px]">{f.resolution.provenance_class ?? "—"}</td>
                 <td className="td text-xs">{f.resolution.valid_from ? `${fmtDate(f.resolution.valid_from)} → ${f.resolution.valid_to ? fmtDate(f.resolution.valid_to) : "open"}` : "—"}</td>
                 <td className="td"><Hash value={f.resolution.revision_id} n={8} /></td>
-                <td className="td"><button className="btn-ghost" disabled={!can("manage_facts")} title={why("manage_facts")} onClick={() => setAssertFor(f)}>Assert / correct</button></td>
+                <td className="td"><button className="btn-ghost" disabled={!can("manage_facts")} title={why("manage_facts")} onClick={() => { setRecorded(null); setAssertFor(f); }}>Assert / correct</button></td>
               </tr>
             ))}
           </Table>
@@ -115,7 +118,8 @@ export default function SubjectPage() {
         </Card>
       )}
       </TabPanel>
-      {assertFor && <AssertModal key={assertFor.fact_key} subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)} onDone={() => { setAssertFor(null); reloadAll(); }} />}
+      {assertFor && <AssertModal key={assertFor.fact_key} subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)}
+        onDone={(r) => { setAssertFor(null); setRecorded(reevaluationMessage(r, describeDetail)); reloadAll(); }} />}
     </>
   );
 }

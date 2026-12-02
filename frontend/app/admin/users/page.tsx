@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
@@ -27,8 +27,9 @@ const PRINCIPAL_TYPES = [{ value: "", label: "All principal types" }, ...["HUMAN
 
 export default function UsersAndRoles() {
   const { me } = useAuth();
-  // The Zoiko Super Admin has its own Users & Roles (components/PlatformUsers.tsx); everyone else keeps this view.
-  if (me && personaOf(me) === "platform") return <PlatformUsers />;
+  // The Zoiko Super Admin has its own Users & Roles (components/PlatformUsers.tsx); everyone else keeps this view. Its
+  // open tab is read from the address, hence the Suspense boundary.
+  if (me && personaOf(me) === "platform") return <Suspense fallback={null}><PlatformUsers /></Suspense>;
   return <TeamAndAccess />;
 }
 
