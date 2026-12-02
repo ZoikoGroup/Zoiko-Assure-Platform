@@ -1,17 +1,39 @@
 "use client";
 
-import { type ReactNode, useId, useRef, useState } from "react";
+import { type ReactNode, Suspense, useId, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ApiError, api, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
+import { useAuth } from "@/lib/actor";
 import { closureKind, singleFlight, type Issue, type IssueAction } from "@/lib/issues";
-import { A, Badge, Card, ConfirmDialog, ErrorBox, ExceptionBadge, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { A, Badge, Card, ConfirmDialog, ErrorBox, ExceptionBadge, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
 import { AssignOwnerDialog, IssueActionButtons, IssueDrawer, TransitionDialog, VerifiedCloseDialog, severityCode } from "@/components/issues/IssueLifecycle";
+import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
+
+/* The open tab is part of the address (?tab=compensations|issues|risks; none for Exceptions), so the links that lead to
+   the Issues tab (an obligation's dossier, a control evaluation, an evidence integrity failure, the Overview) open it,
+   and Back returns to it (H16). Other parameters in the address are kept. */
+const GOV_TABS = [["exceptions", "Exceptions"], ["compensations", "Compensations"], ["issues", "Issues"], ["risks", "Risk acceptances"]] as const;
 
 export default function Governance() {
-  const [tab, setTab] = useState("Exceptions");
+  return <Suspense fallback={null}><GovernanceView /></Suspense>;
+}
+
+function GovernanceView() {
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const tab: string = GOV_TABS.find(([slug]) => slug === params.get("tab"))?.[1] ?? "Exceptions";
+  const setTab = (label: string) => {
+    const slug = GOV_TABS.find(([, l]) => l === label)?.[0] ?? "exceptions";
+    const q = new URLSearchParams(window.location.search);
+    if (slug === "exceptions") q.delete("tab"); else q.set("tab", slug);
+    const s = q.toString();
+    router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
+  };
   const tabsId = useId();
   return (
     <>
@@ -34,11 +56,18 @@ export default function Governance() {
 function Exceptions() {
   const { data, error, reload } = useApi<any[]>("/exceptions");
   const { can, why } = useCan();
+  // The server refuses an approval by the person who requested the exception (engines/governance.py decide_exception:
+  // "Requester cannot approve own exception"); rejecting or revoking it is allowed. So their Approve is disabled, with the
+  // reason beside it, rather than offered and then refused (H16).
+  const { me } = useAuth();
+  const ownRequest = (x: any) => !!me?.actor_id && x.requested_by === me.actor_id;
   const [approveFor, setApproveFor] = useState<any>(null);
   const [pending, setPending] = useState<{ x: any; decision: "REJECT" | "REVOKE" } | null>(null);
+  const [historyId, setHistoryId] = useState<string | null>(null);
   const send = async (id: string, decision: string, reason: string | null) => {
     await api(`/exceptions/${id}/decide`, { method: "POST", json: { decision, reason } }); reload();
   };
+  const shown = historyId ? data?.find((x) => x.exception_id === historyId) ?? null : null;
   const about = (x: any) => (
     <p>Exception on {x.target_type.toLowerCase()} <span className="mono text-xs">{x.target_id.slice(0, 8)}…</span>, valid {fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}. Requested because: &ldquo;{x.reason}&rdquo;</p>
   );
@@ -54,12 +83,20 @@ function Exceptions() {
             <td className="td"><ExceptionBadge state={x.state} /></td>
             <td className="td text-xs">{x.requested_by}</td><td className="td text-xs">{x.approved_by ?? "—"}</td>
             <td className="td whitespace-nowrap">
-              {x.state === "PENDING_APPROVAL" && <><button className="btn-primary" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setApproveFor(x)}>Approve</button> <button className="btn-ghost" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setPending({ x, decision: "REJECT" })}>Reject</button></>}
+              <HistoryButton label={`History of exception ${x.exception_id.slice(0, 8)}`} onClick={() => setHistoryId(x.exception_id)} />{" "}
+              {x.state === "PENDING_APPROVAL" && <><button className="btn-primary" disabled={!can("approve_exception") || ownRequest(x)}
+                title={ownRequest(x) ? "You requested this exception, so another approver must approve it." : why("approve_exception")}
+                aria-describedby={ownRequest(x) && can("approve_exception") ? `own-${x.exception_id}` : undefined} onClick={() => setApproveFor(x)}>Approve</button> <button className="btn-ghost" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setPending({ x, decision: "REJECT" })}>Reject</button>
+                {ownRequest(x) && can("approve_exception") && <span id={`own-${x.exception_id}`} className="mt-1 block whitespace-normal text-[11px] leading-4 text-slate-500">You requested this exception, so another approver must approve it.</span>}</>}
               {x.state === "APPROVED" && <button className="btn-danger" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setPending({ x, decision: "REVOKE" })}>Revoke</button>}
             </td>
           </tr>
         ))}
       </Table>
+      {historyId && (
+        <GovernanceHistoryDrawer kind="exception" id={historyId} onClose={() => setHistoryId(null)}
+          summary={<ExceptionSummary x={shown} id={historyId} />} />
+      )}
       {approveFor && (
         <ConfirmDialog title="Approve exception request" confirm="Approve exception" busyLabel="Approving…"
           onConfirm={() => send(approveFor.exception_id, "APPROVE", null)} onClose={() => setApproveFor(null)}>
@@ -84,6 +121,7 @@ function Compensations() {
   const a = useAction();
   const { can, why } = useCan();
   const [pending, setPending] = useState<{ c: any; decision: "REJECT" | "REVOKE" } | null>(null);
+  const [historyId, setHistoryId] = useState<string | null>(null);
   const name = useActorNames();
   const sodId = useId();
   const send = async (id: string, decision: string) => { await api(`/compensations/${id}/decide`, { method: "POST", json: { decision } }); reload(); };
@@ -106,6 +144,7 @@ function Compensations() {
               <td className="td"><Badge code={c.status} /></td>
               <td className="td text-xs"><span className="text-slate-500">not recorded</span> / {c.approved_by ? name(c.approved_by) : "—"}</td>
               <td className="td whitespace-nowrap">
+                <HistoryButton label={`History of compensation ${c.compensation_id.slice(0, 8)}`} onClick={() => setHistoryId(c.compensation_id)} />{" "}
                 {c.status === "PENDING_APPROVAL" && <><button className="btn-primary" disabled={!can("approve_compensation")} title={why("approve_compensation")} aria-describedby={sodId} onClick={() => decide(c.compensation_id, "APPROVE")}>Approve</button> <button className="btn-ghost" disabled={!can("approve_compensation")} title={why("approve_compensation")} onClick={() => setPending({ c, decision: "REJECT" })}>Reject</button></>}
                 {c.status === "APPROVED" && <button className="btn-danger" disabled={!can("approve_compensation")} title={why("approve_compensation")} onClick={() => setPending({ c, decision: "REVOKE" })}>Revoke</button>}
               </td>
@@ -113,6 +152,10 @@ function Compensations() {
           ))}
         </Table>
       </div>
+      {historyId && (
+        <GovernanceHistoryDrawer kind="compensation" id={historyId} name={name} onClose={() => setHistoryId(null)}
+          summary={<CompensationSummary c={data?.find((c) => c.compensation_id === historyId) ?? null} id={historyId} compensating={compensating} name={name} />} />
+      )}
       {pending && (
         <ConfirmDialog danger title={pending.decision === "REJECT" ? "Reject compensation proposal" : "Revoke approved compensation"}
           confirm={pending.decision === "REJECT" ? "Reject compensation" : "Revoke compensation"} busyLabel={pending.decision === "REJECT" ? "Rejecting…" : "Revoking…"}
@@ -126,6 +169,35 @@ function Compensations() {
         </ConfirmDialog>
       )}
     </Card>
+  );
+}
+
+/* The record as the list last read it, above its recorded history (components/GovernanceHistory.tsx). The history
+   itself comes only from the record's event route; nothing in it is derived from these current values. */
+function ExceptionSummary({ x, id }: { x: any; id: string }) {
+  if (!x) return <Notice tone="warn">This exception is no longer in the organisation&apos;s exception list. Its recorded events are shown as the server holds them.</Notice>;
+  return (
+    <KV cols={2} items={[
+      ["Target", x.target_type === "OBLIGATION" ? <A key="t" href={`/obligations/${x.target_id}`}>obligation {x.target_id.slice(0, 8)}…</A> : <span key="t" className="mono text-xs">{x.target_type} {x.target_id}</span>],
+      ["Current state", <ExceptionBadge key="s" state={x.state} />],
+      ["Validity", `${fmtDate(x.valid_from)} → ${fmtDate(x.valid_to)}`],
+      ["Exception ID", <span key="i" className="mono text-xs">{id}</span>],
+    ]} />
+  );
+}
+
+function CompensationSummary({ c, id, compensating, name }: { c: any; id: string; compensating: (c: any) => string; name: (id?: string | null) => string }) {
+  if (!c) return <Notice tone="warn">This compensating control is no longer in the organisation&apos;s compensation list. Its recorded events are shown as the server holds them.</Notice>;
+  return (
+    <KV cols={2} items={[
+      ["Obligation", <A key="o" href={`/obligations/${c.obligation_lineage_id}`}>{c.obligation_lineage_id.slice(0, 8)}…</A>],
+      ["Current status", <Badge key="s" code={c.status} />],
+      ["Primary control", <span key="p" className="mono text-xs">{c.primary_control_key}</span>],
+      ["Compensating", <span key="c" className="mono text-[11px]">{compensating(c)}</span>],
+      ["Validity", `${fmtDate(c.valid_from)} → ${c.valid_to ? fmtDate(c.valid_to) : "open"}`],
+      ["Approved by", c.approved_by ? name(c.approved_by) : "—"],
+      ["Compensation ID", <span key="i" className="mono text-xs">{id}</span>],
+    ]} />
   );
 }
 

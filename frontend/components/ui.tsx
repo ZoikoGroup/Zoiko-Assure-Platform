@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ButtonHTMLAttributes, DependencyList, HTMLAttributes, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject, SelectHTMLAttributes,
 } from "react";
@@ -686,8 +686,12 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), selec
 const openDialogs: object[] = [];
 
 /** Dialog behaviour shared by every modal surface here and in components/ds: initial focus in the body, a Tab trap,
- *  Escape for the topmost overlay only, and focus returned to where it was. The panel needs tabIndex={-1}. */
+ *  Escape for the topmost overlay only, and focus returned to where it was. The panel needs tabIndex={-1}.
+ *  Escape calls the dialog's current `onClose` (H15). It used to keep the one given when the dialog opened, so a close
+ *  that checks state (for example "not while saving") was bypassed by Escape; refs that dialogs use for this still work. */
 export function useDialog(open: boolean, onClose: () => void, panel: RefObject<HTMLDivElement | null>) {
+  const close = useRef(onClose);
+  useLayoutEffect(() => { close.current = onClose; });
   useEffect(() => {
     if (!open) return;
     const token = {};
@@ -699,7 +703,7 @@ export function useDialog(open: boolean, onClose: () => void, panel: RefObject<H
     (first ?? panel.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (openDialogs[openDialogs.length - 1] !== token) return;
-      if (e.key === "Escape") { e.stopPropagation(); onClose(); return; }
+      if (e.key === "Escape") { e.stopPropagation(); close.current(); return; }
       if (e.key !== "Tab" || !panel.current) return;
       const els = Array.from(panel.current.querySelectorAll<HTMLElement>(FOCUSABLE));
       if (!els.length) return;
@@ -717,19 +721,24 @@ export function useDialog(open: boolean, onClose: () => void, panel: RefObject<H
   }, [open]);
 }
 
-export function Modal({ open, onClose, title, children, size = "md" }: { open: boolean; onClose: () => void; title: string; children: ReactNode; size?: "sm" | "md" | "lg" }) {
+/** `busy` (H15): a request the dialog sent is still running, so Escape, the backdrop and the Close button do nothing
+ *  (the Close button is disabled). Closing then would hide the outcome of a write that may still be saved, and reopening
+ *  would allow it to be sent again. Pass the dialog's own busy state; its Cancel button should be disabled with it. */
+export function Modal({ open, onClose, title, children, size = "md", busy = false }:
+  { open: boolean; onClose: () => void; title: string; children: ReactNode; size?: "sm" | "md" | "lg"; busy?: boolean }) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(open, onClose, panel);
+  const close = () => { if (!busy) onClose(); };
+  useDialog(open, close, panel);
   if (!open) return null;
   const w = size === "sm" ? "max-w-md" : size === "lg" ? "max-w-4xl" : "max-w-2xl";
   return (
-    <div className="za-overlay-in fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-slate-900/40 p-4 pt-[10vh] dark:bg-scrim" onMouseDown={onClose}>
-      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
+    <div className="za-overlay-in fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-slate-900/40 p-4 pt-[10vh] dark:bg-scrim" onMouseDown={close}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy || undefined} tabIndex={-1}
         className={`za-dialog-in w-full ${w} rounded-xl border border-slate-200 bg-white shadow-xl focus:outline-none`} onMouseDown={(e) => e.stopPropagation()}>
         <header className="flex items-center justify-between gap-3 border-b border-slate-200 py-3.5 pl-5 pr-3">
           <h3 id={titleId} className="text-[15px] font-semibold leading-6 text-slate-900">{title}</h3>
-          <IconButton label="Close" icon={X} onClick={onClose} />
+          <IconButton label="Close" icon={X} onClick={close} disabled={busy} />
         </header>
         <div className="p-5" data-dialog-body>{children}</div>
       </div>
@@ -737,19 +746,21 @@ export function Modal({ open, onClose, title, children, size = "md" }: { open: b
   );
 }
 
-export function Drawer({ open, onClose, title, children, side = "right", width = "max-w-2xl" }:
-  { open: boolean; onClose: () => void; title: string; children: ReactNode; side?: "left" | "right"; width?: string }) {
+/** `busy`: as for Modal. */
+export function Drawer({ open, onClose, title, children, side = "right", width = "max-w-2xl", busy = false }:
+  { open: boolean; onClose: () => void; title: string; children: ReactNode; side?: "left" | "right"; width?: string; busy?: boolean }) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(open, onClose, panel);
+  const close = () => { if (!busy) onClose(); };
+  useDialog(open, close, panel);
   if (!open) return null;
   return (
-    <div className="za-overlay-in fixed inset-0 z-50 bg-slate-900/30 dark:bg-scrim" onMouseDown={onClose}>
-      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}
+    <div className="za-overlay-in fixed inset-0 z-50 bg-slate-900/30 dark:bg-scrim" onMouseDown={close}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy || undefined} tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}
         className={`absolute inset-y-0 ${side === "left" ? "za-drawer-left left-0 border-r" : "za-drawer-right right-0 border-l"} flex w-full ${width} flex-col border-slate-200 bg-white shadow-xl focus:outline-none`}>
         <header className="flex shrink-0 items-center justify-between border-b border-slate-200 px-4 py-3">
           <h3 id={titleId} className="text-[15px] font-semibold leading-5 text-slate-900">{title}</h3>
-          <IconButton label="Close" icon={X} onClick={onClose} />
+          <IconButton label="Close" icon={X} onClick={close} disabled={busy} />
         </header>
         <div className="scroll-thin flex-1 overflow-y-auto p-4" data-dialog-body>{children}</div>
       </div>
@@ -836,14 +847,16 @@ export type ToastItem = { id: number; text: string; tone: ToastTone };
 export const ToastContext = createContext<(text: string, tone?: ToastTone) => void>(() => {});
 const ToastCtx = ToastContext;
 
-/** The queue behind a toast viewport: `push` adds a message that leaves after 4.5 s; `dismiss` removes one early. */
+/** The queue behind a toast viewport: `push` adds a message that leaves after 4.5 s; `dismiss` removes one early. A
+ *  message identical to one already showing (same text and tone) is not added again, so a repeated outcome is not
+ *  stacked or announced twice. */
 export function useToastQueue() {
   const [items, setItems] = useState<ToastItem[]>([]);
   const dismiss = useCallback((id: number) => setItems((x) => x.filter((t) => t.id !== id)), []);
   const push = useCallback((text: string, tone: ToastTone = "info") => {
     const id = Date.now() + Math.random();
-    setItems((x) => [...x, { id, text, tone }]);
-    setTimeout(() => dismiss(id), 4500);
+    setItems((x) => (x.some((t) => t.text === text && t.tone === tone) ? x : [...x, { id, text, tone }]));
+    setTimeout(() => dismiss(id), 4500);  // a no-op when the message was already showing
   }, [dismiss]);
   return { items, push, dismiss };
 }
@@ -875,7 +888,13 @@ export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [result, setResult] = useState<any>(null);
+  // One run at a time (H15): a second activation before the first has finished (a double click, Enter pressed again in a
+  // form, another button sharing this hook) is ignored rather than sent again, because no write endpoint takes an
+  // idempotency key. A ref, because `busy` is state and only takes effect on the next render.
+  const running = useRef(false);
   const run = async (fn: () => Promise<any>) => {
+    if (running.current) return undefined;
+    running.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -885,6 +904,7 @@ export function useAction() {
     } catch (e) {
       setError(e);
     } finally {
+      running.current = false;
       setBusy(false);
     }
   };

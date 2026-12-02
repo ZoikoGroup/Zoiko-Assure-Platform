@@ -92,9 +92,12 @@ function useHealthCheck() {
       next = report ? { kind: "report", report, http503: false, ...stamp(t0) } : { kind: "bad-response", error: null, ...stamp(t0) };
     } catch (e) {
       // The API client raises on any non-2xx answer. A 503 carrying a health report is the API saying "unavailable".
+      // Status 0 is no usable answer (lib/errors.ts): an answer that is not JSON is still an answer without a report;
+      // a failed connection (or the abort above) is no answer.
       const report = e instanceof ApiError && e.status === 503 ? parseReport(e.detail) : null;
       next = report ? { kind: "report", report, http503: true, ...stamp(t0) }
-        : e instanceof ApiError ? { kind: "bad-response", httpStatus: e.status, error: e, ...stamp(t0) }
+        : e instanceof ApiError && e.status !== 0 ? { kind: "bad-response", httpStatus: e.status, error: e, ...stamp(t0) }
+        : e instanceof ApiError && e.noAnswer === "malformed" ? { kind: "bad-response", error: e, ...stamp(t0) }
         : { kind: "no-response", error: e, timedOut, ...stamp(t0) };
     } finally {
       clearTimeout(timer);

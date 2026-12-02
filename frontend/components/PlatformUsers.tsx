@@ -1,11 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { ArrowRight, Building2, Info, KeyRound, Search, ShieldCheck, UserRound, Users } from "lucide-react";
 import { useApi } from "@/lib/api";
 import { useAuth, type Me } from "@/lib/actor";
+import { matchesAdminSearch, readUsersTab, type UsersTab } from "@/lib/platformAdmin";
 import { ROLE_CODES, roleAbout, roleLabel } from "@/lib/roles";
 import {
   Alert, Button, DescriptionList, EmptyState, ErrorState, KpiCard, PlaneBadge, SearchInput, Select, Skeleton,
@@ -28,9 +30,11 @@ import { YourSessions, type Session } from "./your-access/Sessions";
    Each tab reads its data the first time it is opened and keeps it while the page is open, so switching tabs never
    repeats a request; every registry read is an audit record. The one write is ending one of your own sessions
    (POST /sessions/{id}/revoke). The role registry, role assignments, other people's effective access and sessions
-   are organisation-administrator reads: this role is refused them (and every refusal is audited), so none is made. */
+   are organisation-administrator reads: this role is refused them (and every refusal is audited), so none is made.
+   The open tab is part of the address (?tab=staff|admins|roles; none for Your Access, lib/platformAdmin.ts), so a tab
+   can be linked to and Back returns to it; the page that renders this view needs a Suspense boundary for that. */
 
-type TabKey = "access" | "staff" | "admins" | "roles";
+type TabKey = UsersTab;
 /** Below 640px the four full labels need about 500px, so the tab strip would scroll and hide the last tab: there they
  *  use their short names and no icon (each tab's accessible name is the label it shows). */
 const TABS: { value: TabKey; label: string; short: string; icon: LucideIcon }[] = [
@@ -94,9 +98,20 @@ export function PlatformUsers() {
   const { me } = useAuth();
   const { setTitle } = usePageTitle();
   useEffect(() => { setTitle("Users & Roles"); return () => setTitle(""); }, [setTitle]);
-  const [tab, setTab] = useState<TabKey>("access");
-  const [opened, setOpened] = useState<Set<TabKey>>(() => new Set<TabKey>(["access"]));
-  const open = (v: string) => { const t = v as TabKey; setTab(t); setOpened((s) => (s.has(t) ? s : new Set(s).add(t))); };
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const tab = readUsersTab(params.get("tab"));
+  const [opened, setOpened] = useState<Set<TabKey>>(() => new Set<TabKey>([tab]));
+  useEffect(() => { setOpened((s) => (s.has(tab) ? s : new Set(s).add(tab))); }, [tab]);
+  const wanted = (t: TabKey) => tab === t || opened.has(t);  // the open tab reads at once, before the effect records it
+  const open = (v: string) => {
+    const t = readUsersTab(v);
+    const qs = new URLSearchParams(window.location.search);
+    if (t === "access") qs.delete("tab"); else qs.set("tab", t);
+    const s = qs.toString();
+    router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
+  };
 
   // Each tab's reads, made the first time it is opened and kept while the page is open.
   const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
@@ -108,8 +123,8 @@ export function PlatformUsers() {
   if (staffType) qs.set("actor_type", staffType);
   if (staffRole) qs.set("role", staffRole);
   const staffQuery = qs.toString();
-  const staff = useApi<StaffRow[]>(opened.has("staff") ? `/actors${staffQuery ? `?${staffQuery}` : ""}` : null, [], { keepOnFailure: false });
-  const registry = useApi<RegistryOrg[]>(opened.has("admins") ? "/platform/organisations" : null, [], { keepOnFailure: false });
+  const staff = useApi<StaffRow[]>(wanted("staff") ? `/actors${staffQuery ? `?${staffQuery}` : ""}` : null, [], { keepOnFailure: false });
+  const registry = useApi<RegistryOrg[]>(wanted("admins") ? "/platform/organisations" : null, [], { keepOnFailure: false });
 
   if (!me) return null;
   return (
@@ -315,11 +330,15 @@ const ADMIN_SORTS: { key: AdminSort; label: string; sortValue: (o: RegistryOrg) 
 
 /** Every organisation's Organisation Admins, from the one registry read this tab makes. Organisations the Action Queue
  *  lists as Action required (ACTIVE, no Organisation Admin) carry its classification; appointing is done on the
- *  organisation's own record, which each row links to. */
+ *  organisation's own record, which each row links to. The search narrows the rows already read (organisation name or
+ *  ID, admin name or email) and makes no request; the summary figures always count the whole registry. */
 function OrganisationAdmins({ registry }: { registry: Loaded<RegistryOrg[]> }) {
   const orgs = useMemo(() => registry.data ?? [], [registry.data]);
   const flagged = useMemo(() => actionRequiredByOrganisation(orgs), [orgs]);
-  const { sorted, sort, toggle } = useSortedRows(orgs, ADMIN_SORTS);
+  const [search, setSearch] = useState("");
+  const matching = useMemo(() => orgs.filter((o) => matchesAdminSearch(o, search)), [orgs, search]);
+  const searching = !!search.trim();
+  const { sorted, sort, toggle } = useSortedRows(matching, ADMIN_SORTS);
   const dir = (k: AdminSort) => (sort?.key === k ? sort.dir : null);
   const adminCount = orgs.reduce((n, o) => n + o.admins.length, 0);
   const loading = !registry.data && !registry.error;
@@ -333,13 +352,25 @@ function OrganisationAdmins({ registry }: { registry: Loaded<RegistryOrg[]> }) {
       </ul>
       <RegistrySection title="Organisation Admins by organisation"
         description="Read from the organisation registry when you opened this tab; each registry read is recorded in the platform audit trail. To appoint an Organisation Admin, open the organisation."
-        aside={registry.data && <p className="type-caption text-fg-muted">{count(orgs.length, "organisation")}</p>}>
+        aside={registry.data && (
+          <p className="type-caption text-fg-muted" aria-live="polite">
+            {searching ? `${count(matching.length, "organisation")} match, of ${orgs.length}` : count(orgs.length, "organisation")}
+          </p>
+        )}>
         {!registry.data && registry.error ? <ErrorState error={registry.error} title="The organisation registry could not be loaded" onRetry={() => registry.reload()} />
           : loading ? <ListLoading label="Loading the organisation registry" />
           : orgs.length === 0 ? <EmptyState icon={Building2} title="No organisations yet" description="Organisations are created in Tenants & Entities."
               action={<Link href="/organisations" className={buttonClasses({ variant: "secondary", size: "sm" })}>Open Tenants &amp; Entities</Link>} />
           : (
             <>
+              <div role="search" aria-label="Search Organisation Admins" className="mb-4 md:max-w-md">
+                <SearchInput aria-label="Organisation, admin name or email" placeholder="Search organisation, admin name or email" maxLength={200}
+                  value={search} onChange={(e) => setSearch(e.target.value)} onClear={() => setSearch("")} />
+              </div>
+              {matching.length === 0 ? (
+                <EmptyState icon={Building2} title="No organisations match" description="No organisation name or ID, and no Organisation Admin's name or email, contains this text."
+                  action={<Button size="sm" variant="secondary" onClick={() => setSearch("")}>Clear search</Button>} />
+              ) : <>
               <div role="group" aria-label="Sort organisations" className="mb-3 flex flex-wrap items-center gap-2 xl:hidden">
                 <span className="type-caption text-fg-muted">Sort by</span>
                 {ADMIN_SORTS.map((s) => <SortChip key={s.key} label={s.label} dir={dir(s.key)} onSort={() => toggle(s.key)} />)}
@@ -380,6 +411,7 @@ function OrganisationAdmins({ registry }: { registry: Loaded<RegistryOrg[]> }) {
                   </TBody>
                 </Table>
               </div>
+              </>}
             </>
           )}
       </RegistrySection>

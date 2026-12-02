@@ -1,11 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Copy, Landmark, Plus, Search } from "lucide-react";
 import { ApiError, api, errText, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
+import { NO_REGISTRY_FILTERS, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters } from "@/lib/platformAdmin";
 import {
   Alert, Button, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody, THead,
   Table, Td, TextInput, Th, Tr, buttonClasses,
@@ -21,7 +23,10 @@ import { useAction, usePageTitle, useSortedRows } from "./ui";
 
    Reads, exactly as before: the whole registry (GET /platform/organisations) for the headline counts, and the filtered
    registry (?status=&q=) only while a filter is applied. The status filter applies at once; the name search is sent
-   only when submitted. Sorting is done in the browser on the rows already read, so it never makes a request. */
+   only when submitted. Sorting is done in the browser on the rows already read, so it never makes a request. The
+   applied filters live in the page's own address (?q=&status=, lib/platformAdmin.ts), so going back from an
+   organisation's record returns to the same view and a filtered view can be bookmarked or shared; the page that renders
+   the directory therefore needs a Suspense boundary (app/organisations/page.tsx). */
 
 /* ------------------------------------------------------------------------------------------- the registry's shapes */
 /** One legal entity, as GET /platform/organisations returns it (routers/platform.py `_view`). */
@@ -137,13 +142,20 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   // The headline counts read the whole registry; the list applies the server-side filters (GET
   // /platform/organisations?status=&q=). The search text is sent only when submitted.
   const orgs = useApi<RegistryOrg[]>("/platform/organisations", [], { keepOnFailure: false });
-  const [text, setText] = useState("");
-  const [q, setQ] = useState("");
-  const [status, setStatus] = useState("");
-  const qs = new URLSearchParams();
-  if (q) qs.set("q", q);
-  if (status) qs.set("status", status);
-  const query = qs.toString();
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const { q, status } = readRegistryFilters(params);
+  const [text, setText] = useState(q);
+  // Back, Forward or a link can change the applied search: the box follows the address (typing alone never does).
+  useEffect(() => { setText(q); }, [q]);
+  const setFilters = (f: RegistryFilters) => {
+    const s = withRegistryFilters(window.location.search, f);
+    router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
+  };
+  const setQ = (v: string) => setFilters({ q: v, status });
+  const setStatus = (v: string) => setFilters({ q, status: v as OrgStatus | "" });
+  const query = registryQuery({ q, status });
   const filtered = useApi<RegistryOrg[]>(query ? `/platform/organisations?${query}` : null, [], { keepOnFailure: false });
   const [open, setOpen] = useState(false);
   const list = useMemo(() => orgs.data ?? [], [orgs.data]);
@@ -152,7 +164,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   const flagged = useMemo(() => actionRequiredByOrganisation(shown), [shown]);
   const { sorted, sort, toggle } = useSortedRows(shown, SORTS);
   const dir = (key: SortKey) => (sort?.key === key ? sort.dir : null);
-  const clear = () => { setText(""); setQ(""); setStatus(""); };
+  const clear = () => { setText(""); setFilters(NO_REGISTRY_FILTERS); };
 
   const firstLoad = orgs.loading && !orgs.data;
   const loading = firstLoad || (!!query && filtered.loading && !filtered.data);

@@ -1,6 +1,9 @@
 "use client";
 
-import { useParams } from "next/navigation";
+import Link from "next/link";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { dossierHref, readShortcut } from "@/lib/controlShortcut";
+import { DEFAULT_DAYS, WINDOW_DAYS, controlPageHref, evaluationHref, readControlContext, testRunHref } from "@/lib/controlRecords";
 import { useId, useRef, useState } from "react";
 import { api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { AccessDenied } from "@/components/AccessDenied";
@@ -11,9 +14,23 @@ import { useCan } from "@/lib/roles";
 import { A, Badge, Card, ErrorBox, Hash, Json, KV, LiveRegion, FieldError, Modal, Notice, PageHeader, PermissionNote, Table, useAction, useToast } from "@/components/ui";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 
+/** Where "Review conflict" leads for a SOURCE_CONFLICT reason: the Evidence › Conflicts tab, showing the conflicts of the
+ *  one evidence record the evaluation read as CONFLICTING, or every OPEN conflict when it read several (or none is named). */
+function conflictReviewHref(evidence: { evidence_id?: string; condition?: string | null }[]): string {
+  const ids = [...new Set(evidence.filter((e) => e.condition === "CONFLICTING" && e.evidence_id).map((e) => e.evidence_id as string))];
+  return ids.length === 1 ? `/evidence?tab=conflicts&evidence=${encodeURIComponent(ids[0])}` : "/evidence?tab=conflicts&status=OPEN";
+}
+
 export default function ControlPage() {
   const { id } = useParams<{ id: string }>();
-  const [days, setDays] = useState(30);
+  // Opened from an obligation dossier (lib/controlShortcut.ts): the way back, when the address names a plain lineage ID.
+  const fromDossier = readShortcut(useSearchParams()).from;
+  // The window is kept in the address (?days=), so the record pages linked below can return to it.
+  const params = useSearchParams();
+  const router = useRouter();
+  const [days, setDays] = useState(() => readControlContext(params).days ?? DEFAULT_DAYS);
+  const recordCtx = { days, from: fromDossier };
+  const chooseDays = (n: number) => { setDays(n); router.replace(controlPageHref(id, { days: n, from: fromDossier }), { scroll: false }); };
   const { data: d, error, reload } = useApi<any>(`/controls/${id}?days=${days}`);
   const [run, setRun] = useState<any>(null);
   const a = useAction();
@@ -28,11 +45,11 @@ export default function ControlPage() {
   if (isNotFound(error)) return <NotFound record />;
   return (
     <>
-      <PageHeader kicker="Control implementation" spec="WF-STA-02 Control Evaluation" title={d?.definition.title ?? "Control"}
+      <PageHeader kicker={fromDossier ? <A href={dossierHref(fromDossier)}>← Back to the obligation dossier</A> : "Control implementation"} spec="WF-STA-02 Control Evaluation" title={d?.definition.title ?? "Control"}
         subtitle={d ? `${d.definition.key} · scope ${d.subject.display_name}` : undefined}
         help="Its tests and their evidence decide whether the control operated in the chosen window. Recording an evaluation stores an immutable ControlEvaluation for that window."
         actions={<>
-          <select aria-label="Evaluation window" className="input py-1 text-xs" value={days} onChange={(e) => setDays(Number(e.target.value))}>{[7, 30, 90, 180].map((x) => <option key={x} value={x}>last {x} days</option>)}</select>
+          <select aria-label="Evaluation window" className="input py-1 text-xs" value={days} onChange={(e) => chooseDays(Number(e.target.value))}>{WINDOW_DAYS.map((x) => <option key={x} value={x}>last {x} days</option>)}</select>
           <button className="btn-primary" disabled={a.busy || !canAny(EVALUATE)} title={whyAny(EVALUATE)} onClick={() => a.run(async () => {
             const now = new Date(); const r = await api(`/controls/${id}/evaluate`, { method: "POST", json: { window_from: new Date(now.getTime() - days * 864e5).toISOString(), window_to: now.toISOString() } });
             reload(); return r;
@@ -46,7 +63,8 @@ export default function ControlPage() {
             <KV cols={4} items={[["Objective", d.definition.objective], ["Method", d.implementation.method], ["Owner", name(d.implementation.owner_actor_id)], ["Category", d.definition.category],
               ["Window state", <Badge key="s" code={ce.state} />], ["Precedence rule", <span key="p" className="mono text-xs">{ce.precedence_rule}</span>],
               ["Aggregation", <span key="a" className="mono text-xs">{ce.aggregation_mode}</span>], ["Automation", <span key="u" className="mono text-xs">{ce.automation_requirement}</span>]]} />
-            {ce.reason_codes.length > 0 && <div className="mt-3 flex flex-wrap gap-1">{ce.reason_codes.map((r: string) => <Badge key={r} code="WARN" label={r} />)}</div>}
+            {ce.reason_codes.length > 0 && <div className="mt-3 flex flex-wrap items-center gap-1">{ce.reason_codes.map((r: string) => <Badge key={r} code="WARN" label={r} />)}
+              {ce.reason_codes.includes("SOURCE_CONFLICT") && <span className="ml-1 text-xs"><A href={conflictReviewHref(ce.tests.flatMap((t: any) => t.evidence ?? []))}>Review conflict</A></span>}</div>}
             <p className="mt-3 text-xs text-slate-500">Precedence: FAILING &gt; REQUIRES_REVIEW &gt; NOT_EVALUATED &gt; DEGRADED &gt; OPERATING. External tool status is an input with provenance, never the control state.</p>
           </Card>
           <Card title="Tests in window">
@@ -59,7 +77,8 @@ export default function ControlPage() {
                     <td className="td mono text-xs">{td?.source_class}</td>
                     <td className="td text-[11px]">{[t.required && "required", t.primary && "primary", t.ipe_required && "IPE required", t.degrades_on_fail && "degrades"].filter(Boolean).join(" · ")}</td>
                     <td className="td"><Badge code={t.status} /></td>
-                    <td className="td mono text-[11px]">{t.reason_codes.join(", ") || "—"}</td>
+                    <td className="td mono text-[11px]">{t.reason_codes.join(", ") || "—"}
+                      {t.reason_codes.includes("SOURCE_CONFLICT") && <div className="mt-0.5 font-sans text-xs"><A href={conflictReviewHref(t.evidence ?? [])}>Review conflict</A></div>}</td>
                     <td className="td">{(t.evidence || []).map((e: any) => <div key={e.evidence_id ?? e}><A href={`/evidence/${e.evidence_id ?? e}`}>{String(e.evidence_id ?? e).slice(0, 8)}…</A> {e.condition && <Badge code={e.condition} />} <ManualProvenance origin={e.origin_class} /></div>)}</td>
                     <td className="td"><button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setRun(td)}>Record result</button></td>
                   </tr>
@@ -68,23 +87,26 @@ export default function ControlPage() {
             </Table>
           </Card>
           <Card title="Test run history">
-            <Table head={["Test", "Occurred", "Window", "Result", "Source", "External status", "Source run"]}>
+            <Table head={["Test", "Occurred", "Window", "Result", "Source", "External status", "Source run", ""]}>
               {d.tests.flatMap((t: any) => t.runs.map((r: any) => (
                 <tr key={r.test_run_id}>
                   <td className="td text-xs">{t.name}</td><td className="td text-xs">{fmtDate(r.occurred_at, true)}</td>
                   <td className="td text-xs">{fmtDate(r.window_from)} → {fmtDate(r.window_to)}</td><td className="td"><Badge code={r.result} /></td>
                   <td className="td mono text-xs">{r.source_system}</td><td className="td text-xs">{r.external_status ?? "—"}</td>
                   <td className="td">{r.source_run_id ? <A href={`/ipe/${r.source_run_id}`}>{r.source_run_id.slice(0, 8)}…</A> : "—"}</td>
+                  <td className="td whitespace-nowrap text-xs"><RecordLink href={testRunHref(id, r.test_run_id, recordCtx)} label={`Details of the ${t.name} run of ${fmtDate(r.occurred_at, true)}`} /></td>
                 </tr>
               )))}
             </Table>
           </Card>
-          <Card title="Recorded control evaluations">
-            <Table head={["Window", "Cutoff", "State", "Rule", "Reasons", "Digest"]} empty={!d.evaluations.length}>
-              {d.evaluations.map((e: any) => (
-                <tr key={e.evaluation_id}><td className="td text-xs">{fmtDate(e.window_from)} → {fmtDate(e.window_to)}</td><td className="td mono text-xs">#{e.record_cutoff_seq}</td>
+          <Card title="Recorded control evaluations" subtitle="The 20 most recently recorded, newest first. Each is immutable; the first is the latest.">
+            <Table head={["Window", "Cutoff", "State", "Rule", "Reasons", "Digest", ""]} empty={!d.evaluations.length}>
+              {d.evaluations.map((e: any, i: number) => (
+                <tr key={e.evaluation_id}><td className="td text-xs">{fmtDate(e.window_from)} → {fmtDate(e.window_to)}
+                    {i === 0 && <div className="mt-0.5"><Badge code="OK" label="LATEST" title="The most recently recorded evaluation of this control" /></div>}</td><td className="td mono text-xs">#{e.record_cutoff_seq}</td>
                   <td className="td"><Badge code={e.state} /></td><td className="td mono text-xs">{e.precedence_rule}</td>
-                  <td className="td mono text-[11px]">{e.reason_codes.join(", ") || "—"}</td><td className="td"><Hash value={e.dependency_digest} n={8} /></td></tr>
+                  <td className="td mono text-[11px]">{e.reason_codes.join(", ") || "—"}</td><td className="td"><Hash value={e.dependency_digest} n={8} /></td>
+                  <td className="td whitespace-nowrap text-xs"><RecordLink href={evaluationHref(id, e.evaluation_id, recordCtx)} label={`Details of the evaluation recorded ${fmtDate(e.created_at, true)}`} /></td></tr>
               ))}
             </Table>
           </Card>
@@ -94,6 +116,11 @@ export default function ControlPage() {
       {run && <RecordRun td={run} entityId={d?.implementation.entity_id} onClose={() => setRun(null)} onDone={(r) => { setRun(null); toast(`Test result ${r.result} recorded${r.evidence_ids?.length ? ` with ${r.evidence_ids.length} evidence record(s)` : ""}. Record an evaluation to update the control state.`, "good"); reload(); }} />}
     </>
   );
+}
+
+/** A record page link in a table row: "Details" on screen, the row it opens in its accessible name. */
+function RecordLink({ href, label }: { href: string; label: string }) {
+  return <Link href={href} aria-label={label} className="font-medium text-navy-700 underline-offset-2 hover:text-navy-900 hover:underline">Details</Link>;
 }
 
 /* The rules of POST /test-runs (app/engines/test_results.py): result is one of five codes; SKIPPED needs a reason;

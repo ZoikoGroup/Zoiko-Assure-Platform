@@ -10,7 +10,13 @@ import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
-import { Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Skeleton, StateBadge, TextInput, Textarea, Timeline } from "@/components/ds";
+import {
+  HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, nameApplied, namesActors, staffNames, statusApplied, targetStatus,
+  type HistoryKind,
+} from "@/lib/platformAdmin";
+import {
+  Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Select, Skeleton, StateBadge, TextInput, Textarea, Timeline,
+} from "@/components/ds";
 import { ClassificationBadge } from "@/components/platformQueue";
 import {
   OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
@@ -49,6 +55,9 @@ function OrganisationRecord() {
   const suspended = o?.status === "SUSPENDED";
   // The Action Queue's own rule decides whether a missing Organisation Admin needs action (ACTIVE organisations).
   const needsAdmin = useMemo(() => (o ? actionRequiredByOrganisation([o]).get(o.tenant_id) : undefined), [o]);
+  // What the last rename, suspension or reactivation did, once its dialog has closed. Opening another dialog clears it.
+  const [notice, setNotice] = useState<string | null>(null);
+  const openDialog = (d: Dialog) => { setNotice(null); setDialog(d); };
   const close = () => setDialog(null);
   const saved = (data: RegistryRecord) => { org.setData(data); };
 
@@ -62,14 +71,18 @@ function OrganisationRecord() {
       <RegistryHeading kicker="Customer organisation · registry record"
         title={o?.legal_name ?? "Organisation"} badge={o && <OrganisationStatus status={o.status} />}
         actions={o && <>
-          <Button variant="secondary" icon={Pencil} onClick={() => setDialog("edit")}>Edit name</Button>
-          <Button variant="secondary" icon={UserPlus} onClick={() => setDialog("admin")}>Appoint Organisation Admin</Button>
+          <Button variant="secondary" icon={Pencil} onClick={() => openDialog("edit")}>Edit name</Button>
+          <Button variant="secondary" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>
           {suspended
-            ? <Button variant="primary" icon={CirclePlay} onClick={() => setDialog("status")}>Reactivate</Button>
-            : <Button variant="danger" icon={CirclePause} onClick={() => setDialog("status")}>Suspend</Button>}
+            ? <Button variant="primary" icon={CirclePlay} onClick={() => openDialog("status")}>Reactivate</Button>
+            : <Button variant="danger" icon={CirclePause} onClick={() => openDialog("status")}>Suspend</Button>}
         </>}>
         <p>Status, placement, legal entities and Organisation Admins, administered by the Zoiko platform. This organisation&apos;s regulatory records are not visible here.</p>
       </RegistryHeading>
+
+      {/* Always present, so the outcome is announced when it is written; the visible copy below can be dismissed. */}
+      <p role="status" aria-live="polite" className="sr-only">{notice ?? ""}</p>
+      {notice && <Alert tone="verified" onDismiss={() => setNotice(null)}>{notice}</Alert>}
 
       {!o && org.error ? (
         <RegistrySection title="Registry record">
@@ -133,7 +146,7 @@ function OrganisationRecord() {
                       {needsAdmin ? needsAdmin.why : "Nobody administers this organisation. Its people cannot sign in while it is suspended."}
                     </p>
                   </div>
-                  <Button variant="primary" size="sm" icon={UserPlus} onClick={() => setDialog("admin")}>Appoint Organisation Admin</Button>
+                  <Button variant="primary" size="sm" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>
                 </div>
               ) : (
                 <ul aria-label="Organisation Admins" className="divide-y divide-line">
@@ -153,20 +166,13 @@ function OrganisationRecord() {
 
           <RegistrySection title="Administrative history"
             description={`Platform changes to this organisation, as recorded in its audit trail, newest first.${o.admin_events.length >= 50 ? " The registry returns the 50 most recent." : ""}`}>
-            {o.admin_events.length === 0 ? <EmptyState compact title="No platform changes recorded" /> : (
-              <Timeline label="Administrative history" items={o.admin_events.map((e) => ({
-                id: String(e.record_seq),
-                title: eventTitle(e),
-                meta: <EventMeta e={e} />,
-                description: <EventDetail e={e} />,
-              }))} />
-            )}
+            {o.admin_events.length === 0 ? <EmptyState compact title="No platform changes recorded" /> : <AdministrativeHistory events={o.admin_events} />}
           </RegistrySection>
         </>
       )}
 
-      {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} />}
-      {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} />}
+      {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
+      {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
       {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => org.reload()} />}
     </div>
   );
@@ -202,14 +208,64 @@ function eventTitle(e: AdminEvent): string {
   return EVENT_LABEL[e.action] ?? e.action;
 }
 
-/** When, who and the recorded action code. The record carries the actor's ID only (no display name), so the ID is
- *  what is shown. */
-function EventMeta({ e }: { e: AdminEvent }) {
+/** The history, with a filter by kind of change (offered when it holds more than one kind) and the acting accounts'
+ *  names. The record carries each actor's ID only. Platform changes are made by Zoiko staff accounts, which the staff
+ *  directory (GET /actors) names: it is served to this role, lists tenant-less accounts only and records no audit entry,
+ *  so it is read once, and only when an entry names an actor. An ID it does not name stays an ID. Filtering is done on
+ *  the entries already read and makes no request. */
+function AdministrativeHistory({ events }: { events: AdminEvent[] }) {
+  const { me } = useAuth();
+  const [kind, setKind] = useState<HistoryKind | "">("");
+  const counts = useMemo(() => historyCounts(events), [events]);
+  const active = kind && counts.has(kind) ? kind : "";  // a kind the record no longer holds falls back to every entry
+  const shown = useMemo(() => filterHistory(events, active), [events, active]);
+  const staff = useApi<unknown>(namesActors(events) ? "/actors" : null, [], { keepOnFailure: false });
+  const names = useMemo(() => staffNames(staff.data), [staff.data]);
+  const options = [{ value: "", label: `All recorded changes (${events.length})` },
+    ...[...counts].map(([k, n]) => ({ value: k, label: `${HISTORY_KIND_LABEL[k]} (${n})` }))];
+  return (
+    <div className="space-y-4">
+      {(counts.size > 1 || staff.error) && (
+        <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          {counts.size > 1 ? (
+            <div className="md:w-80">
+              <Field label="Show">
+                <Select value={active} onChange={(e) => setKind(e.target.value as HistoryKind | "")} options={options} />
+              </Field>
+            </div>
+          ) : <span />}
+          {!!staff.error && (
+            <p className="type-caption text-fg-muted">
+              Account names could not be loaded, so account IDs are shown.{" "}
+              <button type="button" onClick={() => staff.reload()} className="font-semibold text-accent-fg underline-offset-4 hover:underline">Try again</button>
+            </p>
+          )}
+        </div>
+      )}
+      {active && <p className="type-caption text-fg-muted" aria-live="polite">Showing {shown.length} of {events.length} recorded changes.</p>}
+      <Timeline label="Administrative history" items={shown.map((e) => ({
+        id: String(e.record_seq),
+        title: eventTitle(e),
+        meta: <EventMeta e={e} name={e.actor_id ? names.get(e.actor_id) : undefined} you={!!e.actor_id && e.actor_id === me?.actor_id} />,
+        description: <EventDetail e={e} />,
+      }))} />
+    </div>
+  );
+}
+
+/** When, who and the recorded action code. The acting account's name, where the staff directory gives one, stands
+ *  beside its recorded ID (which always stays visible). */
+function EventMeta({ e, name, you }: { e: AdminEvent; name?: string; you?: boolean }) {
   return (
     <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
       <time dateTime={e.recorded_at}>{fmtDate(e.recorded_at, true)}</time>
       <span aria-hidden>·</span>
-      {e.actor_id ? <span>Actor ID <code className="break-all type-code">{e.actor_id}</code></span> : <span>Actor not recorded</span>}
+      {e.actor_id ? (
+        <span>
+          {name && <><span className="font-semibold text-fg-secondary">{name}</span>{you && " (you)"}<span aria-hidden> · </span><span className="sr-only">, </span></>}
+          Actor ID <code className="break-all type-code">{e.actor_id}</code>
+        </span>
+      ) : <span>{historyKind(e.action) === "bootstrap" ? "Recorded by the server at start-up" : "Actor not recorded"}</span>}
       <span aria-hidden>·</span>
       <code className="type-code">{e.action}</code>
     </span>
@@ -233,27 +289,117 @@ function EventDetail({ e }: { e: AdminEvent }) {
 
 /* --------------------------------------------------------------------------------------------------------- dialogs */
 type DialogProps = { org: RegistryRecord; onClose: () => void; onSaved: (o: RegistryRecord) => void };
+/** A rename or status change also reports what it did, for the page to say once the dialog has closed. */
+type ChangeProps = DialogProps & { onDone: (message: string) => void };
 
-function EditName({ org, onClose, onSaved }: DialogProps) {
+/** Why a change did not go through, as its dialog explains it.
+ *  - refused: the server refused it (403, 404, 422 …); nothing was changed.
+ *  - stale: the server answered 409 (the organisation already had that status), and the record read again does not
+ *    show the change either, so its state moved on while the page showed an older one.
+ *  - unconfirmed: no answer, or a server fault, and the record read again does not show the change.
+ *  `recheckError`: the record could not be read again, so nothing is known yet. */
+type ChangeProblem = { kind: "refused" | "stale" | "unconfirmed"; error: unknown; recheckError?: unknown };
+
+/** One registry change (rename, suspend or reactivate) sent from a dialog.
+ *
+ *  While it is sent nothing closes the dialog (Cancel, Close, Escape, the backdrop) and a second submit is ignored: a
+ *  ref, as in ConfirmDialog and CreateOrganisation, because the shared dialog keeps the close it was given when it opened
+ *  and Enter can submit again before a re-render. Neither endpoint takes an idempotency key, so an answer that may hide
+ *  a saved change (no answer, a server fault, or a 409 saying the status is already the one asked for) is followed by one
+ *  fresh read of the record (GET /platform/organisations/{id}; each read is recorded in that organisation's audit trail,
+ *  so it is made once and never repeated on its own). The page takes that record either way. If it shows the change,
+ *  the dialog closes and the page says so; if not, the dialog stays open with the reason, and trying again is safe: a
+ *  rename to the name already held changes nothing, and a status already held is refused with a 409. */
+function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
+  const busy = useRef(false);
+  const [phase, setPhase] = useState<"idle" | "sending" | "checking">("idle");
+  const [problem, setProblem] = useState<ChangeProblem | null>(null);
+  const close = () => { if (!busy.current) onClose(); };
+  const send = (request: () => Promise<RegistryRecord>, applied: (r: RegistryRecord) => boolean,
+    say: { saved: (r: RegistryRecord) => string; already: (r: RegistryRecord) => string }) => {
+    if (busy.current) return;
+    busy.current = true;
+    setPhase("sending");
+    setProblem(null);
+    void (async () => {
+      try {
+        const r = await request();
+        onSaved(r);
+        onDone(say.saved(r));
+        onClose();
+      } catch (err) {
+        const outcome = changeOutcome(err);
+        if (outcome === "refused") { setProblem({ kind: "refused", error: err }); return; }
+        setPhase("checking");
+        const kind = outcome === "stale" ? "stale" : "unconfirmed";
+        try {
+          const now = await api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { fresh: true });
+          onSaved(now);
+          if (applied(now)) {
+            onDone(outcome === "stale" ? say.already(now)
+              : `The connection failed before the server answered, but the record read again shows the change was saved. ${say.saved(now)}`);
+            onClose();
+            return;
+          }
+          setProblem({ kind, error: err });
+        } catch (again) {
+          setProblem({ kind, error: err, recheckError: again });
+        }
+      } finally {
+        busy.current = false;
+        setPhase("idle");
+      }
+    })();
+  };
+  return { busy: phase !== "idle", phase, problem, close, send };
+}
+
+function ChangeProblemAlert({ problem }: { problem: ChangeProblem }) {
+  if (problem.kind === "refused") return <Alert tone="critical" live="assertive">{errText(problem.error)}</Alert>;
+  if (problem.kind === "stale") {
+    return (
+      <Alert tone="warning" live="assertive" title="The organisation's record had changed">
+        The server answered that this conflicts with the organisation&apos;s current state ({errText(problem.error)}).{" "}
+        {problem.recheckError
+          ? <>Its record could not be read again ({errText(problem.recheckError)}). Close this dialog and reload the page before trying again.</>
+          : <>Its record has been read again and the page now shows it: check it before trying again.</>}
+      </Alert>
+    );
+  }
+  return (
+    <Alert tone="warning" live="assertive" title={problem.recheckError ? "The change may have been saved" : "The change was not confirmed"}>
+      {unconfirmedReason(problem.error)}{" "}
+      {problem.recheckError
+        ? <>The organisation&apos;s record could not be read again to check ({errText(problem.recheckError)}). Close this dialog and reload the page to see whether it was saved. Trying again cannot apply it twice.</>
+        : <>The organisation&apos;s record, read again just now, does not show the change. You can try again; trying again cannot apply it twice.</>}
+    </Alert>
+  );
+}
+
+function EditName(props: ChangeProps) {
+  const { org } = props;
   const [name, setName] = useState(org.legal_name);
-  const a = useAction();
+  const c = useRegistryChange(props);
   const formId = useId();
-  const valid = name.trim().length >= 2 && name.trim() !== org.legal_name;
+  const valid = name.trim().length >= 2 && !nameApplied(org, name);
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!valid || a.busy) return;
-    void a.run(async () => {
-      onSaved(await api<RegistryRecord>(`/platform/organisations/${org.tenant_id}`, { method: "PATCH", json: { legal_name: name.trim() } }));
-      onClose();
-    });
+    if (!valid) return;
+    const wanted = name.trim();
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { method: "PATCH", json: { legal_name: wanted } }),
+      (r) => nameApplied(r, wanted),
+      { saved: (r) => `Name changed to “${r.legal_name}”. The change is recorded in the organisation's audit trail.`,
+        already: (r) => `The organisation is now named “${r.legal_name}”.` });
   };
   return (
-    <Modal open onClose={onClose} title="Edit organisation name" size="sm" footer={<>
-      <Button variant="secondary" onClick={onClose}>Cancel</Button>
-      <Button type="submit" form={formId} variant="primary" disabled={!valid} loading={a.busy}>Save</Button>
+    <Modal open onClose={c.close} title="Edit organisation name" size="sm" footer={<>
+      <Button variant="secondary" onClick={c.close} disabled={c.busy}>Cancel</Button>
+      <Button type="submit" form={formId} variant="primary" disabled={!valid} loading={c.busy}>
+        {c.phase === "checking" ? "Checking the record…" : c.busy ? "Saving…" : "Save"}
+      </Button>
     </>}>
       <form id={formId} onSubmit={submit} className="space-y-4">
-        {!!a.error && <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>}
+        {c.problem && <ChangeProblemAlert problem={c.problem} />}
         <Field label="Organisation legal name" required hint="The change is recorded in the organisation's audit trail.">
           <TextInput value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
         </Field>
@@ -264,32 +410,37 @@ function EditName({ org, onClose, onSaved }: DialogProps) {
 
 /** Suspend or reactivate. Suspending needs the reason and the organisation's legal name typed exactly; the button stays
  *  disabled until both are given, and the submit handler checks them again, so Enter cannot skip them either. */
-function ChangeStatus({ org, onClose, onSaved }: DialogProps) {
-  const target = org.status === "SUSPENDED" ? "ACTIVE" : "SUSPENDED";
+function ChangeStatus(props: ChangeProps) {
+  const { org } = props;
+  const target = targetStatus(org.status);
   const suspending = target === "SUSPENDED";
   const [reason, setReason] = useState("");
   const [typed, setTyped] = useState("");
-  const a = useAction();
+  const c = useRegistryChange(props);
   const formId = useId();
   const nameMatches = typed.trim() === org.legal_name;
   const valid = reason.trim().length >= 3 && (!suspending || nameMatches);
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!valid || a.busy) return;
-    void a.run(async () => {
-      onSaved(await api<RegistryRecord>(`/platform/organisations/${org.tenant_id}/status`, { method: "POST", json: { status: target, reason: reason.trim() } }));
-      onClose();
-    });
+    if (!valid) return;
+    const wanted = target;
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/status`, { method: "POST", json: { status: wanted, reason: reason.trim() } }),
+      (r) => statusApplied(r, wanted),
+      { saved: (r) => wanted === "SUSPENDED"
+          ? `${r.legal_name} is suspended. Its people's active sessions were ended, and nobody in it can sign in until it is reactivated.`
+          : `${r.legal_name} is active again. Its people can sign in.`,
+        already: (r) => `${r.legal_name} was already ${wanted === "SUSPENDED" ? "suspended" : "active"}: an earlier attempt or another Super Admin had changed it. The page now shows its current record; nothing more was changed.` });
   };
+  const verb = suspending ? "Suspending…" : "Reactivating…";
   return (
-    <Modal open onClose={onClose} title={suspending ? "Suspend organisation" : "Reactivate organisation"} size={suspending ? "md" : "sm"} footer={<>
-      <Button variant="secondary" onClick={onClose}>Cancel</Button>
-      <Button type="submit" form={formId} variant={suspending ? "danger" : "primary"} disabled={!valid} loading={a.busy}>
-        {suspending ? "Suspend organisation" : "Reactivate organisation"}
+    <Modal open onClose={c.close} title={suspending ? "Suspend organisation" : "Reactivate organisation"} size={suspending ? "md" : "sm"} footer={<>
+      <Button variant="secondary" onClick={c.close} disabled={c.busy}>Cancel</Button>
+      <Button type="submit" form={formId} variant={suspending ? "danger" : "primary"} disabled={!valid} loading={c.busy}>
+        {c.phase === "checking" ? "Checking the record…" : c.busy ? verb : suspending ? "Suspend organisation" : "Reactivate organisation"}
       </Button>
     </>}>
       <form id={formId} onSubmit={submit} className="space-y-4">
-        {!!a.error && <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>}
+        {c.problem && <ChangeProblemAlert problem={c.problem} />}
         {suspending ? (
           <Alert tone="critical" title={`Suspending ${org.legal_name}`}>
             <ul className="mt-1 list-disc space-y-1 pl-5">

@@ -121,7 +121,10 @@ const ORG_NAV: OrgNavGroup[] = [
   { group: "Assurance", items: [
     { href: "/controls", label: "Controls & Testing", icon: SlidersHorizontal, aliases: ["Controls & Tests"] },
     { href: "/evidence", label: "Evidence", icon: Archive, aliases: ["Evidence & IPE"], tabs: [
-      { id: "records", label: "Evidence Records", screen: "/evidence", aliases: ["Upload evidence", "Evidence conflicts"] },
+      { id: "records", label: "Evidence Records", screen: "/evidence", aliases: ["Upload evidence"] },
+      // The same screen as Evidence Records (its reads include GET /evidence-conflicts), so the same people are offered it;
+      // orgTabOf("/evidence") and orgMatch still resolve /evidence to Evidence Records, the first tab with that screen.
+      { id: "conflicts", label: "Conflicts", screen: "/evidence", aliases: ["Evidence conflicts", "Raise conflict", "Resolve conflict"] },
       { id: "ipe", label: "IPE", screen: "/ipe", aliases: ["IPE anomalies", "IPE policies", "Information Produced by the Entity"] },
       { id: "source-runs", label: "Source Runs", screen: "/ipe/runs" },
       { id: "retention", label: "Retention & Legal Holds", screen: "/admin/retention", aliases: ["Legal holds", "Erased evidence"] },

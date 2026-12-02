@@ -54,12 +54,12 @@ function workItems(r: Reads, open: Open, now: number): WorkItem[] {
     for (const i of open.issues) {
       items.push({ key: `iss-${i.issue_id}`, level: HIGH_SEVERITY.includes(i.severity) || isPast(i.due_at, now) ? "high" : "medium",
         what: i.title, detail: `${sentence(codeWords(i.issue_type))} · ${codeWords(i.severity)} severity · ${i.priority}`,
-        state: i.state, due: i.due_at, href: "/governance" });
+        state: i.state, due: i.due_at, href: "/governance?tab=issues" });
     }
   } else if (d?.open_issues.total) {  // the list could not be read: the recorded count stands in for it
     const sev = d.open_issues.by_severity;
     items.push({ key: "issues", level: sev.CRITICAL || sev.HIGH ? "high" : "medium", what: plural(d.open_issues.total, "open issue"),
-      detail: list(Object.entries(sev).filter(([, v]) => v > 0)), href: "/governance" });
+      detail: list(Object.entries(sev).filter(([, v]) => v > 0)), href: "/governance?tab=issues" });
   }
   for (const x of open.exceptions ?? []) {
     items.push({ key: `exc-${x.exception_id}`, level: "medium", what: `Exception request: ${x.reason}`,

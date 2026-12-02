@@ -18,6 +18,7 @@ import {
   type AnomalyRow, type CompensationRow, type ControlRow, type Dashboard, type ExceptionRow, type FactRequestRow,
   type IssueRow, type OrgRecord, type Read, type Reads,
 } from "./types";
+import { SectionBoundary } from "@/components/AppError";
 
 /* The Organisation Overview: the organisation's home screen ("/"). Every figure is read from the backend (dashboard
    projection, organisation record, controls, IPE anomalies, issues, exceptions, compensations, fact requests) and
@@ -113,14 +114,17 @@ function OverviewView() {
         <div className="-mt-1 mb-3"><button type="button" className="btn-ghost" onClick={retry}>Retry</button></div>
       )}
 
-      <SummaryCards kpis={figures.key} opens={opens} />
+      {/* Each part is kept apart (H15): a failure while showing one leaves the others, with a notice in its place. */}
+      <SectionBoundary name="Key figures"><SummaryCards kpis={figures.key} opens={opens} /></SectionBoundary>
 
       {/* Two thirds and one third on desktops; the two columns end level, whichever is taller. */}
       <div className="grid grid-cols-1 gap-x-4 gap-y-6 xl:grid-cols-3">
-        <OutstandingWork r={r} open={open} now={now} opens={opens} onRetry={retry} className="xl:col-span-2" />
+        <SectionBoundary name="Outstanding work" className="xl:col-span-2">
+          <OutstandingWork r={r} open={open} now={now} opens={opens} onRetry={retry} className="xl:col-span-2" />
+        </SectionBoundary>
         <div className="grid min-w-0 content-start gap-6 md:grid-cols-2 xl:flex xl:flex-col">
-          <AssurancePosition dash={r.dash} opens={opens} />
-          <YourActions className="xl:flex-1" />
+          <SectionBoundary name="Assurance position"><AssurancePosition dash={r.dash} opens={opens} /></SectionBoundary>
+          <SectionBoundary name="Your actions"><YourActions className="xl:flex-1" /></SectionBoundary>
         </div>
       </div>
 
@@ -128,12 +132,12 @@ function OverviewView() {
           further figures and the workspace's sections, the two columns again ending level. */}
       <div className="mt-6 grid grid-cols-1 gap-x-4 gap-y-6 xl:grid-cols-3">
         <div className="flex min-w-0 flex-col gap-6 xl:col-span-2">
-          <RecentActivity dash={r.dash} opens={opens} className="xl:flex-1" />
-          <OrganisationCard r={r} me={me} opens={opens} />
+          <SectionBoundary name="Recent activity"><RecentActivity dash={r.dash} opens={opens} className="xl:flex-1" /></SectionBoundary>
+          <SectionBoundary name="Organisation profile"><OrganisationCard r={r} me={me} opens={opens} /></SectionBoundary>
         </div>
         <div className="flex min-w-0 flex-col gap-6">
-          <MoreFigures kpis={figures.more} opens={opens} />
-          <WorkspaceSections className="xl:flex-1" />
+          <SectionBoundary name="More figures"><MoreFigures kpis={figures.more} opens={opens} /></SectionBoundary>
+          <SectionBoundary name="Workspace sections"><WorkspaceSections className="xl:flex-1" /></SectionBoundary>
         </div>
       </div>
 

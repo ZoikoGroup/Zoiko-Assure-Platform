@@ -80,7 +80,8 @@ function NewDraft({ open, onClose, versions }: { open: boolean; onClose: () => v
     router.push(`/rules/${d.draft_id}`);
   });
   return (
-    <Modal open={open} onClose={onClose} title="New rule draft">
+    // Each send creates a new draft, so the dialog stays open while it is sent (H15).
+    <Modal open={open} onClose={onClose} title="New rule draft" busy={a.busy}>
       <ErrorBox error={a.error} />
       <label className="label" htmlFor={`${fid}-od`}>Obligation definition (required)</label>
       <select id={`${fid}-od`} required aria-describedby={`${fid}-od-hint`} className="input" value={odId} onChange={(e) => setOdId(e.target.value)}>
@@ -88,8 +89,8 @@ function NewDraft({ open, onClose, versions }: { open: boolean; onClose: () => v
         {ods?.map((o) => <option key={o.obligation_definition_id} value={o.obligation_definition_id}>{o.key} — {o.title}</option>)}
       </select>
       <p id={`${fid}-od-hint`} className="mt-2 text-xs text-slate-500">The draft starts from the current published AST (if any) so changes appear as a semantic diff.</p>
-      <div className="mt-4 flex justify-end gap-2"><button className="btn-ghost" onClick={onClose}>Cancel</button>
-        <button className="btn-primary" disabled={!odId || a.busy} onClick={create}>Create draft</button></div>
+      <div className="mt-4 flex justify-end gap-2"><button className="btn-ghost" onClick={onClose} disabled={a.busy}>Cancel</button>
+        <button className="btn-primary" disabled={!odId || a.busy} aria-busy={a.busy || undefined} onClick={create}>{a.busy ? "Creating…" : "Create draft"}</button></div>
     </Modal>
   );
 }

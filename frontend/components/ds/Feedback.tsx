@@ -6,7 +6,7 @@ import type { CSSProperties, ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Inbox, Loader2, RotateCw, X } from "lucide-react";
 import { ToastContext, Tooltip as BaseTooltip, useAction, useDialog, useToastQueue, type ToastTone } from "@/components/ui";
-import { ApiError, errText } from "@/lib/api";
+import { ApiError, ERROR_TITLE, errText, errorKind } from "@/lib/api";
 import { Button, IconButton } from "./Button";
 import { STATUS_ICON, STATUS_SURFACE, STATUS_TEXT, StatusMark, statusLabel, type StatusKey } from "./Status";
 
@@ -193,15 +193,17 @@ export function EmptyState({ icon: Icon = Inbox, title, description, action, com
   );
 }
 
-/** A failed load: the server's own explanation (errText), any troubleshooting reference it sent, and an optional retry. */
-export function ErrorState({ error, title = "Something went wrong", onRetry, compact = false }:
+/** A failed load: the server's own explanation (errText), any troubleshooting reference it sent, and an optional retry.
+ *  Without a `title`, the heading names the kind of failure (lib/errors.ts ERROR_TITLE: can't reach the server, no
+ *  access, not found, the server had a problem …). */
+export function ErrorState({ error, title, onRetry, compact = false }:
   { error: unknown; title?: string; onRetry?: () => void; compact?: boolean }) {
   if (!error) return null;
   const reference = error instanceof ApiError ? error.reference : undefined;
   return (
     <div role="alert" className={`flex flex-col items-center justify-center text-center ${compact ? "px-4 py-8" : "px-6 py-12"}`}>
       <StatusMark status="critical" size="lg" />
-      <p className="mt-3 type-secondary font-semibold text-fg">{title}</p>
+      <p className="mt-3 type-secondary font-semibold text-fg">{title ?? ERROR_TITLE[errorKind(error)]}</p>
       <p className="mt-1 max-w-md type-caption text-fg-secondary">{errText(error)}</p>
       {reference && <p className="mt-1 type-caption text-fg-muted">{reference.label}: <span className="select-all type-code">{reference.value}</span></p>}
       {onRetry && <Button variant="secondary" size="sm" icon={RotateCw} onClick={onRetry} className="mt-4">Try again</Button>}

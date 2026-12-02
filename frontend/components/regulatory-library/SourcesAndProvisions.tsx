@@ -1,34 +1,55 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useApi } from "@/lib/api";
-import { Badge, Card, CoverageBadge, Drawer, ErrorBox, Hash, PageHeader, Table, TabPanel, Tabs } from "@/components/ui";
-import { RequirementList, RequirementReview } from "@/components/RequirementViews";
+import { VIEWS, listParams, readListContext, type ListContext, type View } from "@/lib/contentOps";
+import { Card, CoverageBadge, ErrorBox, PageHeader, Table, TabPanel, Tabs } from "@/components/ui";
+import { DefinitionList, LinkCheck, RequirementList } from "@/components/content/CatalogLists";
+import { useContentRole } from "@/components/content/ContentShared";
+
+/* Requirements & Provisions (organization users: a tab of the Regulatory Library; Zoiko content staff: /sources).
+   Requirement versions, obligation definitions and the catalog, each row opening its record page; content staff
+   also author, link and check the catalog there. The view and the list filters live in the address (?view=,
+   ?lifecycle=, …), next to the Regulatory Library's own ?tab=, so record pages return to the same list. */
+
+const LABEL: Record<View, string> = { requirements: "Requirements", definitions: "Obligation definitions", catalog: "Catalog & coverage", "link-check": "Link check" };
 
 export function SourcesAndProvisions() {
-  const [tab, setTab] = useState("Requirements & provisions");
-  const [open, setOpen] = useState<string | null>(null);
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const role = useContentRole();
+  const ctx = readListContext(params);
   const tabsId = useId();
+  const views = VIEWS.filter((v) => v !== "link-check" || role.canCheck);
+  const view = views.includes(ctx.view) ? ctx.view : "requirements";
+  /** The list context into the address, keeping every parameter it does not own (the Regulatory Library's tab). */
+  const setCtx = (next: ListContext) => {
+    const q = new URLSearchParams(window.location.search);
+    for (const k of ["view", "lifecycle", "origin", "jurisdiction", "instrument"]) q.delete(k);
+    listParams(next).forEach((v, k) => q.set(k, v));
+    const s = q.toString();
+    router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
+  };
   return (
     <>
       <PageHeader spec="WF-DOM-01 · ZA-DOM-001 §4 · ZA-RUL-001" title="Sources & Provisions"
-        subtitle="Regulatory instruments, their requirements and catalogue coverage."
-        help="Instruments, their atomic requirement versions and provisions, and the catalogue coverage built on them. Extraction stays a non-binding proposal until a qualified legal reviewer encodes and verifies it." />
-      <Tabs id={tabsId} tabs={["Requirements & provisions", "Catalogue & coverage"]} value={tab} onChange={setTab} />
-      <TabPanel id={tabsId} value={tab}>
-        {tab === "Requirements & provisions" && <RequirementList onOpen={setOpen} />}
-        {tab === "Catalogue & coverage" && <Catalogue />}
+        subtitle="Requirement versions, their provisions, the obligation definitions linked to them, and catalog coverage."
+        help="Traceability runs source snapshot → requirement version → provisions → obligation definitions → rule releases. Extraction stays a non-binding proposal until a qualified legal reviewer encodes and verifies it; content binds organizations only through a signed release." />
+      <Tabs id={tabsId} tabs={views.map((v) => LABEL[v])} value={LABEL[view]} onChange={(label) => setCtx({ ...ctx, view: views.find((v) => LABEL[v] === label) ?? "requirements" })} />
+      <TabPanel id={tabsId} value={LABEL[view]}>
+        {view === "requirements" && <RequirementList ctx={{ ...ctx, view }} setCtx={setCtx} />}
+        {view === "definitions" && <DefinitionList ctx={{ ...ctx, view }} />}
+        {view === "catalog" && <Catalog />}
+        {view === "link-check" && <LinkCheck ctx={{ ...ctx, view }} />}
       </TabPanel>
-      <Drawer open={!!open} onClose={() => setOpen(null)} title="Requirement review" width="max-w-4xl">
-        {open && <RequirementReview id={open} />}
-      </Drawer>
     </>
   );
 }
 
-function Catalogue() {
+function Catalog() {
   const { data, error } = useApi<any[]>("/catalog/instruments");
-  const { data: od } = useApi<any[]>("/catalog/obligation-definitions");
   const { data: fds } = useApi<any[]>("/catalog/fact-definitions");
   const { data: ctl } = useApi<any[]>("/catalog/controls");
   return (
@@ -47,23 +68,8 @@ function Catalogue() {
           ))}
         </Table>
       </Card>
-      <Card title="Obligation definitions" subtitle="Binding applicability needs both the definition and its current rule version to be ENCODED.">
-        <Table head={["Key", "Title", "Subject type", "Material", "Schedule", "Coverage mode", "Current rule · its coverage"]}>
-          {od?.map((o) => (
-            <tr key={o.obligation_definition_id}>
-              <td className="td mono text-xs">{o.key}</td><td className="td">{o.title}</td>
-              <td className="td mono text-xs">{o.subject_type}</td><td className="td">{o.material ? "yes" : "no"}</td>
-              <td className="td mono text-xs">{o.schedule_kind}</td>
-              <td className="td"><CoverageBadge mode={o.coverage_mode} /></td>
-              <td className="td">{o.current_rule_version
-                ? <span className="inline-flex flex-wrap items-center gap-1"><span className="mono text-xs">v{o.current_rule_version.version} ·</span> <Hash value={o.current_rule_version.ast_hash} n={8} /> <CoverageBadge mode={o.current_rule_version.coverage_mode} /></span>
-                : <span className="text-xs text-slate-500">No published rule version</span>}</td>
-            </tr>
-          ))}
-        </Table>
-      </Card>
       <div className="grid gap-4 lg:grid-cols-2">
-        <Card title="Fact definitions">
+        <Card title="Fact definitions" className="min-w-0">
           <Table head={["Key", "Type", "Attaches to", "Sensitivity", "Manual attestation"]}>
             {fds?.map((f) => (
               <tr key={f.fact_definition_id}>
@@ -74,7 +80,7 @@ function Catalogue() {
             ))}
           </Table>
         </Card>
-        <Card title="Control library & framework mappings" subtitle="One implementation per control/scope; frameworks are mappings, not clones (INV-08).">
+        <Card title="Control library & framework mappings" subtitle="One implementation per control/scope; frameworks are mappings, not clones (INV-08)." className="min-w-0">
           <Table head={["Control", "Category", "Mappings"]}>
             {ctl?.map((c) => (
               <tr key={c.control_definition_id}>

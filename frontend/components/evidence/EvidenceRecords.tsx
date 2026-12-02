@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { Upload as UploadIcon } from "lucide-react";
 import { uploadForm, useApi } from "@/lib/api";
@@ -7,20 +8,23 @@ import { fmtBytes, fmtDate } from "@/lib/format";
 import { DATA_CLASSES } from "@/lib/codes";
 import { useCan } from "@/lib/roles";
 import { A, Badge, Card, ErrorBox, FieldError, Modal, PageHeader, PermissionNote, SearchInput, Table, useAction, useToast } from "@/components/ui";
-import { ConflictTable, type EvidenceConflict } from "@/components/EvidenceConflicts";
+import { ConflictRegister, type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
+import { openMemberIds } from "@/lib/evidenceConflicts";
 
 /* Plain names for the recorded origin classes. The code itself stays visible beneath, for audit matching. */
 const ORIGIN: Record<string, string> = {
   HUMAN_UPLOAD: "Manual upload", ATTESTATION: "Human attestation", SYSTEM_DIRECT: "System extract", EXTERNAL_IMPORT: "Imported from tool",
 };
-const CONDITIONS = ["CURRENT", "STALE", "INVALID", "CONFLICTING", "ERASED"];
+/* The conditions GET /evidence reports (engines/evidence.py condition_from). CONFLICTING is not one of them: a conflict
+   never changes the evidence record, so membership of an OPEN conflict is filtered for separately. */
+const CONDITIONS = ["CURRENT", "STALE", "INVALID", "ERASED"];
+const IN_OPEN_CONFLICT = "IN_OPEN_CONFLICT";
 
 export function EvidenceRecords() {
   const { data, error, reload, loading } = useApi<any[]>("/evidence");
   const conflicts = useApi<EvidenceConflict[]>("/evidence-conflicts");
-  const inOpenConflict = new Set((conflicts.data ?? []).filter((c) => c.status === "OPEN").flatMap((c) => c.member_evidence_ids));
-  const titles: Record<string, string> = Object.fromEntries((data ?? []).map((e) => [e.evidence_id, e.title]));
+  const inOpenConflict = openMemberIds(conflicts.data ?? []);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [cond, setCond] = useState("ALL");
@@ -30,7 +34,12 @@ export function EvidenceRecords() {
   const canUpload = can("submit_evidence");
   const all = data ?? [];
   const counts = Object.fromEntries(CONDITIONS.map((c) => [c, all.filter((e) => e.condition === c).length]));
-  const rows = all.filter((e) => (cond === "ALL" || e.condition === cond) && (!q || `${e.title} ${e.source_system ?? ""}`.toLowerCase().includes(q.toLowerCase())));
+  const conflictCount = conflicts.data ? all.filter((e) => inOpenConflict.has(e.evidence_id)).length : null;
+  // Membership of an open conflict is known only once the conflict list is read; until then (or if it fails) this filter
+  // matches nothing and says why, rather than reporting the evidence as not in conflict.
+  const conflictFilterUnavailable = cond === IN_OPEN_CONFLICT && !conflicts.data;
+  const rows = all.filter((e) => (cond === "ALL" || (cond === IN_OPEN_CONFLICT ? inOpenConflict.has(e.evidence_id) : e.condition === cond))
+    && (!q || `${e.title} ${e.source_system ?? ""}`.toLowerCase().includes(q.toLowerCase())));
   const uploadButton = (
     <button className="btn-primary" disabled={!canUpload} title={why("submit_evidence")} onClick={() => setOpen(true)}>
       <UploadIcon size={14} aria-hidden />Upload evidence
@@ -45,20 +54,22 @@ export function EvidenceRecords() {
           <p>Only <b>CURRENT</b> evidence can support current-period proof. STALE evidence is past its validity date; manual uploads carry lower provenance (P4) and cannot on their own satisfy a control that requires automation.</p>
         </>}
         actions={uploadButton} />
-      <PermissionNote perms={["submit_evidence"]} actions={{ submit_evidence: "Upload evidence" }} />
+      <PermissionNote perms={["submit_evidence", "assurance_review"]} actions={{ submit_evidence: "Upload evidence and raise evidence conflicts", assurance_review: "Resolve evidence conflicts" }} />
       <ErrorBox error={error} />
       <Card bodyClassName="p-0"
         title={<span>Evidence <span className="font-normal text-slate-500">{data ? `· ${rows.length}${rows.length !== all.length ? ` of ${all.length}` : ""}` : ""}</span></span>}
         actions={<>
           <SearchInput aria-label="Search evidence by title or source" className="w-56" inputClassName="py-1 text-xs" placeholder="Search title or source" value={q} onChange={(e) => setQ(e.target.value)} />
-          <select aria-label="Filter by condition" className="input w-40 py-1 text-xs" value={cond} onChange={(e) => setCond(e.target.value)}>
+          <select aria-label="Filter by condition or open conflict" className="input w-44 py-1 text-xs" value={cond} onChange={(e) => setCond(e.target.value)}>
             <option value="ALL">All conditions{data ? ` (${all.length})` : ""}</option>
             {CONDITIONS.map((x) => <option key={x} value={x}>{x}{data ? ` (${counts[x]})` : ""}</option>)}
+            <option value={IN_OPEN_CONFLICT}>In open conflict{data && conflictCount !== null ? ` (${conflictCount})` : ""}</option>
           </select>
         </>}>
         <Table head={["Title", "Source", "Coverage", "Condition", "Lifecycle", "IPE", "Ledger"]} loading={loading && !data}
           empty={!!data && rows.length === 0}
-          emptyTitle={all.length ? "No evidence matches these filters" : "No evidence recorded yet"}
+          emptyTitle={conflictFilterUnavailable && all.length ? (conflicts.error ? "The conflict list could not be read, so this filter can't be applied" : "Reading the conflict list…")
+            : all.length ? "No evidence matches these filters" : "No evidence recorded yet"}
           emptyDescription={all.length ? undefined : canUpload ? "Upload a file to record your first piece of evidence." : "Evidence appears here when a connector extracts it or a Control Owner uploads it."}
           emptyAction={!all.length && canUpload ? uploadButton : all.length ? <button className="btn-ghost" onClick={() => { setQ(""); setCond("ALL"); }}>Clear filters</button> : undefined}>
           {rows.map((e) => (
@@ -73,7 +84,9 @@ export function EvidenceRecords() {
                 <div className="mono text-[10px] text-slate-500" title={`${e.origin_class} · ${e.provenance_class}`}>{e.provenance_class}</div>
               </td>
               <td className="td whitespace-nowrap text-xs">{fmtDate(e.coverage_from)} – {fmtDate(e.coverage_to)}</td>
-              <td className="td"><Badge code={e.condition} />{inOpenConflict.has(e.evidence_id) && <div className="mt-0.5 text-[11px] text-violet-700">In open conflict</div>}</td>
+              <td className="td"><Badge code={e.condition} />{inOpenConflict.has(e.evidence_id) && (
+                <div className="mt-0.5 text-[11px]"><Link href={`/evidence?tab=conflicts&evidence=${e.evidence_id}`} className="font-medium text-violet-700 hover:underline">In open conflict</Link></div>
+              )}</td>
               <td className="td"><Badge code={e.lifecycle} /></td>
               <td className="td">{e.ipe_result ? <Badge code={e.ipe_result} /> : <span className="text-xs text-slate-400" title="No IPE check applies to this evidence">—</span>}</td>
               <td className="td mono text-xs">#{e.ledger_seq}</td>
@@ -82,15 +95,9 @@ export function EvidenceRecords() {
         </Table>
       </Card>
       <Card className="mt-4" title="Evidence conflicts"
-        subtitle="Evidence from different sources that materially disagrees.">
-        <ErrorBox error={conflicts.error} />
-        {conflicts.data ? (conflicts.data.length
-          ? <>
-            <p className="mb-2 text-xs text-slate-500">Members are never altered. Control evaluations treat members of an OPEN conflict as CONFLICTING until it is resolved (ZA-EVD-001 §13).</p>
-            <ConflictTable conflicts={conflicts.data} titles={titles} emptyText="" />
-          </>
-          : <p className="text-xs text-slate-500">No evidence conflicts have been recorded.</p>)
-          : !conflicts.error && <p className="text-xs text-slate-500">Loading conflict records…</p>}
+        subtitle="Evidence from different sources that materially disagrees. Members are never altered; control evaluations treat members of an OPEN conflict as CONFLICTING until it is resolved (ZA-EVD-001 §13)."
+        actions={<A href="/evidence?tab=conflicts">Open Conflicts tab →</A>}>
+        <ConflictRegister conflicts={conflicts} evidence={{ data, error }} />
       </Card>
       {open && <Upload onClose={() => setOpen(false)} onDone={(r, title) => {
         setOpen(false);

@@ -132,7 +132,8 @@ function Challenge({ lineage, onClose, onDone }: { lineage: string; onClose: () 
   const a = useAction();
   const fid = useId();
   return (
-    <Modal open onClose={onClose} title="Challenge determination">
+    // Each send records a new challenge (no idempotency key is sent), so the dialog stays open while it is sent (H15).
+    <Modal open onClose={onClose} title="Challenge determination" busy={a.busy}>
       <Notice>A challenge creates a governed record. It never rewrites the evaluation.</Notice>
       <ErrorBox error={a.error} />
       <div className="mt-3 grid gap-3">
@@ -140,9 +141,9 @@ function Challenge({ lineage, onClose, onDone }: { lineage: string; onClose: () 
           {["FACT_WRONG", "FACT_MISSING", "RULE_WRONG", "INTERPRETATION"].map((x) => <option key={x}>{x}</option>)}</select></div>
         <div><label className="label" htmlFor={`${fid}-detail`}>Detail (required)</label><textarea id={`${fid}-detail`} required className="input" rows={3} value={detail} onChange={(e) => setDetail(e.target.value)} /></div>
       </div>
-      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!detail || a.busy} onClick={() => a.run(async () => {
+      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!detail || a.busy} aria-busy={a.busy || undefined} onClick={() => a.run(async () => {
         await api(`/applicability/determinations/${lineage}/challenge`, { method: "POST", json: { challenge_class: cls, detail } }); onDone();
-      })}>Submit challenge</button></div>
+      })}>{a.busy ? "Submitting…" : "Submit challenge"}</button></div>
     </Modal>
   );
 }

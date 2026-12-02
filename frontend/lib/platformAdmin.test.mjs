@@ -1,0 +1,196 @@
+// lib/platformAdmin.ts against the backend it reads. No test framework is installed in this frontend, so this uses
+// Node's built-in runner, which strips the TypeScript types (Node 22.18 or later). From frontend/:
+//     node --test lib/platformAdmin.test.mjs
+// The backend source is only read: the Super Admin registry routes (routers/platform.py), the staff directory
+// (routers/core.py GET /actors), the bootstrap audit action (accounts.py) and the role catalogue (security.py) are
+// compared with what the helpers assume, so a change there fails here.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import {
+  HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, USERS_TABS, changeOutcome, filterHistory,
+  historyCounts, historyKind, matchesAdminSearch, nameApplied, namesActors, readRegistryFilters, readUsersTab, registryQuery, staffNames,
+  statusApplied, targetStatus, withRegistryFilters,
+} from "./platformAdmin.ts";
+
+const read = (p) => readFileSync(new URL(`../../backend/${p}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");  // CRLF working copies
+const PLATFORM = read("app/routers/platform.py");
+const CORE = read("app/routers/core.py");
+const SECURITY = read("app/security.py");
+const ACCOUNTS = read("app/accounts.py");
+
+/** The source of a top-level Python block starting at `marker` (a class, a def, or a decorator and its def): its header,
+ *  which may span lines until its brackets close, and its indented body. */
+function block(src, marker) {
+  const start = src.indexOf(marker);
+  assert.ok(start >= 0, `${marker} not found in the backend source`);
+  const lines = src.slice(start).split("\n");
+  let i = 0;
+  if (marker.startsWith("@")) while (i < lines.length && !/^(async )?def /.test(lines[i])) i++;
+  for (let depth = 0; i < lines.length; i++) {
+    for (const ch of lines[i]) depth += "([{".includes(ch) ? 1 : ")]}".includes(ch) ? -1 : 0;
+    if (depth === 0) break;
+  }
+  i++;
+  while (i < lines.length && !/^\S/.test(lines[i])) i++;
+  return lines.slice(0, i).join("\n");
+}
+const params = (o) => new URLSearchParams(o);
+
+/* ------------------------------------------------------------------------------------------------- backend drift */
+test("the statuses match the registry's own list and the status-change body", () => {
+  assert.deepEqual([...PLATFORM.match(/^STATUSES = \(([^)]*)\)/m)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...ORG_STATUSES]);
+  const statusIn = block(PLATFORM, "class StatusIn(BaseModel):");
+  assert.deepEqual([...statusIn.match(/status: Literal\[([^\]]*)\]/)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...ORG_STATUSES]);
+  assert.match(statusIn, /reason: str = Field\(min_length=3, max_length=500\)/);
+});
+
+test("the registry filters are the list route's own: status and a 1-100 character q", () => {
+  const list = block(PLATFORM, '@router.get("/organisations")');
+  assert.match(list, /status: Literal\["ACTIVE", "SUSPENDED"\] \| None = None/);
+  const q = list.match(/q: str \| None = Query\(None, min_length=(\d+), max_length=(\d+)\)/);
+  assert.ok(q, "q is a bounded query parameter");
+  assert.equal(Number(q[1]), 1);
+  assert.equal(Number(q[2]), REGISTRY_SEARCH_MAX);
+});
+
+test("every registry route is the Super Admin's only (manage_organisations, a human platform principal)", () => {
+  assert.match(PLATFORM, /^SUPER_ADMIN_ONLY = authorize\("manage_organisations", human=True, platform=True\)$/m);
+  const routes = [...PLATFORM.matchAll(/^@router\.(get|post|patch)\("([^"]+)"/gm)].map((m) => `${m[1].toUpperCase()} ${m[2]}`);
+  assert.deepEqual(routes, ["GET /organisations", "GET /organisations/{tenant_id}", "POST /organisations", "PATCH /organisations/{tenant_id}",
+    "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/admins"]);
+  for (const m of PLATFORM.matchAll(/^def (\w+)\(([^)]*)\):/gm)) {
+    if (/ctx: Ctx/.test(m[2])) assert.match(m[2], /Depends\(SUPER_ADMIN_ONLY\)/, `${m[1]} is behind SUPER_ADMIN_ONLY`);
+  }
+  // The role holds that one permission, so nothing else on the platform is served to it.
+  assert.match(SECURITY, /"SUPER_ADMIN": \{"manage_organisations"\}/);
+});
+
+test("a status change to the status already held is a 409, and a rename never is", () => {
+  const status = block(PLATFORM, '@router.post("/organisations/{tenant_id}/status")');
+  assert.match(status, /if body\.status == t\.status:\n\s+raise HTTPException\(409/);
+  assert.match(status, /return _detail\(ctx, t\)/, "the answer is the updated record");
+  const edit = block(PLATFORM, '@router.patch("/organisations/{tenant_id}")');
+  assert.doesNotMatch(edit, /HTTPException/);
+  assert.match(edit, /if new_name != t\.legal_name:/, "the same name again changes and records nothing, so a retry is harmless");
+  assert.match(edit, /return _detail\(ctx, t\)/);
+});
+
+test("reading a record again is recorded in that organisation's audit trail (so a re-check is made once, not polled)", () => {
+  const get = block(PLATFORM, '@router.get("/organisations/{tenant_id}")');
+  assert.match(get, /action="platform\.organisation_viewed"/);
+  assert.match(get, /tenant_id=tenant_id/);
+});
+
+test("the history lists exactly the actions the kinds name, and every action written for an organisation has a kind", () => {
+  const detail = block(PLATFORM, "def _detail(ctx: Ctx, t: Tenant) -> dict:");
+  assert.match(detail, /AuditEvent\.action\.like\("organisation\.%"\)/);
+  assert.match(detail, /AuditEvent\.action == "account\.bootstrap_created"/);
+  assert.match(detail, /\.limit\(50\)/);
+  assert.match(detail, /"actor_id": e\.actor_id/);
+  const written = new Set([...PLATFORM.matchAll(/action="(organisation\.\w+)"/g)].map((m) => m[1]));
+  assert.ok(written.size >= 4);
+  for (const a of written) assert.notEqual(historyKind(a), "other", `${a} has a history kind`);
+  assert.match(ACCOUNTS, /action="account\.bootstrap_created"/);
+  assert.equal(historyKind("account.bootstrap_created"), "bootstrap");
+  assert.equal(historyKind("platform.organisation_viewed"), "other");  // not listed by _detail, but shown as recorded if it ever is
+});
+
+test("the staff directory is served to the Super Admin, lists tenant-less accounts only, and records nothing", () => {
+  assert.match(SECURITY, /^PLATFORM_READERS = \("manage_organisations", "certify_connectors"\)$/m);
+  const actors = block(CORE, '@router.get("/actors")');
+  assert.match(actors, /Depends\(authorize\([^)]*\*PLATFORM_READERS/);
+  assert.match(actors, /else Actor\.tenant_id\.is_\(None\)/);
+  assert.doesNotMatch(actors, /\baudit\(/, "a directory read writes no audit record");
+  assert.match(actors, /d = to_dict\(a\)/, "each row carries the actor's own columns (actor_id, display_name, tenant_id)");
+});
+
+/* ------------------------------------------------------------------------------------------------------- helpers */
+test("registry filters from an address: blank and unknown values are left out, long searches are cut", () => {
+  assert.deepEqual(readRegistryFilters(params({})), NO_REGISTRY_FILTERS);
+  assert.deepEqual(readRegistryFilters(params({ q: "  Acme  ", status: "SUSPENDED" })), { q: "Acme", status: "SUSPENDED" });
+  assert.deepEqual(readRegistryFilters(params({ q: "   ", status: "suspended" })), NO_REGISTRY_FILTERS);
+  assert.deepEqual(readRegistryFilters(params({ status: "DELETED" })), NO_REGISTRY_FILTERS);
+  assert.equal(readRegistryFilters(params({ q: "x".repeat(150) })).q.length, REGISTRY_SEARCH_MAX);
+  assert.equal(readRegistryFilters(params({ q: `${"y".repeat(99)}  z` })).q, "y".repeat(99), "no trailing space after the cut");
+});
+
+test("one view has one address, and other parameters are kept", () => {
+  assert.equal(registryQuery(NO_REGISTRY_FILTERS), "");
+  assert.equal(registryQuery({ status: "ACTIVE", q: "Bank & Co" }), "q=Bank+%26+Co&status=ACTIVE");
+  assert.equal(withRegistryFilters("?status=ACTIVE&demo-state=x", { q: "a", status: "" }), "demo-state=x&q=a");
+  assert.equal(withRegistryFilters("q=old", NO_REGISTRY_FILTERS), "");
+  // Round trip.
+  const f = { q: "Zoiko Group", status: "SUSPENDED" };
+  assert.deepEqual(readRegistryFilters(params(registryQuery(f))), f);
+});
+
+test("history kinds, counts and filters", () => {
+  const ev = [
+    { action: "organisation.status_changed", actor_id: "sa" },
+    { action: "organisation.admin_appointed", actor_id: "sa" },
+    { action: "organisation.status_changed", actor_id: "sa" },
+    { action: "organisation.created", actor_id: "sa" },
+    { action: "account.bootstrap_created", actor_id: null },
+    { action: "something.new", actor_id: null },
+  ];
+  const counts = historyCounts(ev);
+  assert.deepEqual([...counts], [["status", 2], ["admin", 1], ["created", 1], ["bootstrap", 1], ["other", 1]]);
+  assert.ok(!counts.has("renamed"), "a kind with no entries is not offered");
+  assert.deepEqual(filterHistory(ev, "status").map((e) => e.action), ["organisation.status_changed", "organisation.status_changed"]);
+  assert.equal(filterHistory(ev, "").length, ev.length);
+  assert.notEqual(filterHistory(ev, ""), ev, "a copy, never the record's own array");
+  for (const k of HISTORY_KINDS) assert.ok(HISTORY_KIND_LABEL[k], `${k} has a label`);
+  assert.equal(namesActors(ev), true);
+  assert.equal(namesActors([{ actor_id: null }]), false);
+});
+
+test("staff names keep tenant-less rows with an ID and a name only", () => {
+  const names = staffNames([
+    { actor_id: "sa-1", display_name: " Super Admin ", tenant_id: null },
+    { actor_id: "c-1", display_name: "Content Analyst" },
+    { actor_id: "org-1", display_name: "Org person", tenant_id: "t-1" },
+    { actor_id: "", display_name: "No id", tenant_id: null },
+    { actor_id: "x", display_name: "  ", tenant_id: null },
+    null, "text", 7,
+  ]);
+  assert.deepEqual([...names], [["sa-1", "Super Admin"], ["c-1", "Content Analyst"]]);
+  assert.equal(staffNames({ not: "a list" }).size, 0);
+  assert.equal(staffNames(null).size, 0);
+});
+
+test("change outcomes: no answer or a server fault may have saved; 409 is stale; other answers refused", () => {
+  assert.equal(changeOutcome(new TypeError("Failed to fetch")), "unknown");
+  assert.equal(changeOutcome({ status: 0 }), "unknown");
+  assert.equal(changeOutcome({ status: 500 }), "unknown");
+  assert.equal(changeOutcome({ status: 503 }), "unknown");
+  assert.equal(changeOutcome({ status: 409 }), "stale");
+  for (const s of [400, 401, 403, 404, 422, 429]) assert.equal(changeOutcome({ status: s }), "refused", String(s));
+  assert.equal(changeOutcome(new Error("other")), "refused");
+  assert.equal(changeOutcome(null), "refused");
+});
+
+test("applied checks and the status a change asks for", () => {
+  assert.equal(targetStatus("ACTIVE"), "SUSPENDED");
+  assert.equal(targetStatus("SUSPENDED"), "ACTIVE");
+  assert.equal(statusApplied({ status: "SUSPENDED" }, "SUSPENDED"), true);
+  assert.equal(statusApplied({ status: "ACTIVE" }, "SUSPENDED"), false);
+  assert.equal(nameApplied({ legal_name: "New Name" }, "  New Name "), true);
+  assert.equal(nameApplied({ legal_name: "Old" }, "New Name"), false);
+});
+
+test("Users & Roles tabs from an address", () => {
+  assert.deepEqual([...USERS_TABS], ["access", "staff", "admins", "roles"]);
+  assert.equal(readUsersTab("staff"), "staff");
+  assert.equal(readUsersTab("admins"), "admins");
+  assert.equal(readUsersTab(null), "access");
+  assert.equal(readUsersTab("ADMINS"), "access");
+  assert.equal(readUsersTab("toString"), "access");
+});
+
+test("the Organisation Admins search matches organisation names, IDs and admins' names and emails", () => {
+  const org = { legal_name: "Acme Bank plc", tenant_id: "t-123", admins: [{ display_name: "Priya Shah", email: "priya@acme.example" }, { display_name: "No Email", email: null }] };
+  for (const t of ["", "  ", "acme", "BANK", "t-12", "priya", "ACME.EXAMPLE", "no email"]) assert.equal(matchesAdminSearch(org, t), true, t);
+  for (const t of ["zoiko", "bob@", "t-999"]) assert.equal(matchesAdminSearch(org, t), false, t);
+  assert.equal(matchesAdminSearch({ ...org, admins: [] }, "priya"), false);
+});

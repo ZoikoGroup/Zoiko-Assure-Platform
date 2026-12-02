@@ -7,6 +7,7 @@ import { roleLabel, useCan } from "@/lib/roles";
 import Link from "next/link";
 import { A, Badge, Card, ErrorBox, LiveRegion, METRIC_GROUP, Notice, PageHeader, PermissionNote, Table } from "@/components/ui";
 import { AssertModal } from "@/components/AssertModal";
+import { reevaluationMessage } from "@/lib/factImpact";
 
 /* "My Work & Approvals": the decisions waiting on someone in this organisation (determinations to adopt, exception
    requests to decide) and the facts requested to finish applicability decisions. Counts are the records themselves;
@@ -59,10 +60,9 @@ export default function FactRequests() {
       {target && <AssertModal key={target.fact_key} subjectId={target?.subject_id} fact={target} onClose={() => setTarget(null)}
         onDone={(r) => {
           setTarget(null);
-          const imp: any[] = Array.isArray(r?.impact_reevaluations) ? r.impact_reevaluations : [];
-          const done = imp.filter((x) => !x.error).map((x) => `${x.obligation} → ${x.outcome}`);
-          const skipped = imp.filter((x) => x.error).map((x) => `${x.obligation}: ${describeDetail(x.error) || "could not be evaluated"}`);
-          setMsg(`Fact recorded. Re-evaluated: ${done.join(", ") || "none"}.${skipped.length ? ` Not re-evaluated: ${skipped.join("; ")}` : ""}`);
+          // The re-evaluations the write ran (same message as before), or, after a lost answer the history confirmed,
+          // that their results are not known here (lib/factImpact.ts).
+          setMsg(reevaluationMessage(r, describeDetail));
           reload();
         }} />}
     </>

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Building2, CircleAlert, Eye, UserRound } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
+import { api, errText } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { STATUS_TONE } from "./ds/Status";
 
@@ -138,7 +138,8 @@ export function fmtUtcSeconds(iso: string) {
   return new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
     second: "2-digit", timeZone: "UTC" }) + " UTC";
 }
-export const errorText = (e: unknown) => (e instanceof ApiError ? e.message : e instanceof Error ? e.message : "The request did not complete.");
+/** A failed source's reason, in the application's own wording (lib/errors.ts errText): never a raw technical message. */
+export const errorText = (e: unknown) => errText(e) || "The request did not complete.";
 
 /** The sources that failed on the latest refresh, by name, with the read each one makes. */
 export function failedSources(q: Load): { name: string; source: string; error: unknown }[] {

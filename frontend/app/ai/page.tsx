@@ -317,7 +317,8 @@ function Register({ onClose, onDone }: { onClose: () => void; onDone: () => void
     });
   };
   return (
-    <Modal open onClose={onClose} title="Register AI asset">
+    // Each send registers a new asset, so the dialog stays open while it is sent (H15).
+    <Modal open onClose={onClose} title="Register AI asset" busy={a.busy}>
       <ErrorBox error={a.error} />
       <div className="grid gap-3 sm:grid-cols-2">
         <div><label className="label" htmlFor={`${fid}-entity`}>Legal entity (required)</label><select id={`${fid}-entity`} required className="input" value={f.entity_id} onChange={(e) => setF({ ...f, entity_id: e.target.value })}><option value="">Select…</option>
@@ -336,7 +337,7 @@ function Register({ onClose, onDone }: { onClose: () => void; onDone: () => void
         <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-bom`}>AgBOM (JSON array)</label><textarea id={`${fid}-bom`} className="input mono h-32 text-[11px]" aria-invalid={!!show("bom") || undefined} aria-describedby={show("bom") ? `${fid}-bom-error` : undefined} value={bom} onChange={(e) => setBom(e.target.value)} />
           <FieldError id={`${fid}-bom`} message={show("bom")} /></div>
       </div>
-      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!f.entity_id || !f.display_name || a.busy} onClick={register}>Register</button></div>
+      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!f.entity_id || !f.display_name || a.busy} aria-busy={a.busy || undefined} onClick={register}>{a.busy ? "Registering…" : "Register"}</button></div>
     </Modal>
   );
 }
@@ -405,7 +406,8 @@ function Grant({ asset, onClose, onDone }: { asset: any; onClose: () => void; on
   const a = useAction();
   const fid = useId();
   return (
-    <Modal open onClose={onClose} title={`Grant authority · ${asset.display_name}`}>
+    // Each send issues a new active grant, so the dialog stays open while it is sent (H15).
+    <Modal open onClose={onClose} title={`Grant authority · ${asset.display_name}`} busy={a.busy}>
       <Notice>Each grant is a tuple: agent × action class × scope × reversibility × expiry × grantor. Only a human can issue one.</Notice>
       <ErrorBox error={a.error} />
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -417,9 +419,9 @@ function Grant({ asset, onClose, onDone }: { asset: any; onClose: () => void; on
         <div><label className="label" htmlFor={`${fid}-exp`}>Expires in (days)</label><input id={`${fid}-exp`} type="number" className="input" value={f.expires_in_days} onChange={(e) => setF({ ...f, expires_in_days: Number(e.target.value) })} /></div>
         <div><label className="label" htmlFor={`${fid}-fail`}>Fail mode</label><select id={`${fid}-fail`} className="input" value={f.fail_mode} onChange={(e) => setF({ ...f, fail_mode: e.target.value })}>{["FAIL_CLOSED", "FAIL_SAFE_DEGRADE"].map((x) => <option key={x}>{x}</option>)}</select></div>
       </div>
-      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!f.action_class || !f.scope || a.busy} onClick={() => a.run(async () => {
+      <div className="mt-4 flex justify-end"><button className="btn-primary" disabled={!f.action_class || !f.scope || a.busy} aria-busy={a.busy || undefined} onClick={() => a.run(async () => {
         await api("/ai/grants", { method: "POST", json: { agent_subject_id: asset.subject_id, ...f } }); onDone();
-      })}>Issue grant</button></div>
+      })}>{a.busy ? "Issuing…" : "Issue grant"}</button></div>
     </Modal>
   );
 }

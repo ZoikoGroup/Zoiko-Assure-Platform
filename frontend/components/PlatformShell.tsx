@@ -378,7 +378,7 @@ function PlatformHeader({ path, synthetic, onMenu }: { path: string; synthetic: 
         <Dropdown label="Alerts" menuClassName="w-72"
           buttonClassName="relative inline-flex h-8 min-w-8 items-center justify-center rounded-md px-2 text-[14px] font-medium text-slate-800 hover:bg-slate-100 hover:text-slate-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400"
           button={<><Bell size={16} aria-hidden className="sm:hidden" /><span className="hidden sm:inline">Alerts</span></>}>
-          <NotificationsPanel />
+          {(close) => <NotificationsPanel onNavigate={close} />}
         </Dropdown>
         <NowUtc />
         <ThemeToggle className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-200 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400" />
@@ -390,8 +390,10 @@ function PlatformHeader({ path, synthetic, onMenu }: { path: string; synthetic: 
 
 /** The notifications panel's content. It is not a modal: it takes focus when it opens, so its heading and text are
  *  announced, and Tab and Shift+Tab move on from it as usual (leaving the panel closes it). Escape closes it and returns
- *  focus to its button (the shared Dropdown). */
-function NotificationsPanel() {
+ *  focus to its button (the shared Dropdown). It reads nothing: the platform conditions that need the Super Admin are
+ *  the Action Queue's, and opening it there is what reads them (each registry read is an audit record, so the header
+ *  never makes one on every page). */
+function NotificationsPanel({ onNavigate }: { onNavigate: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const textId = useId();
   useEffect(() => { ref.current?.focus(); }, []);
@@ -401,7 +403,13 @@ function NotificationsPanel() {
   return (
     <div ref={ref} tabIndex={-1} role="group" aria-label="Needs attention" aria-describedby={textId} style={{ outlineOffset: -2 }}>
       <p aria-hidden className="border-b border-slate-100 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">Needs attention</p>
-      <p id={textId} className="px-3 py-3 text-[13px] text-slate-500">Notifications cover customer-organisation work, so Zoiko staff accounts have none.</p>
+      <p id={textId} className="px-3 py-3 text-[13px] text-slate-500">
+        Notifications cover customer-organisation work, so Zoiko staff accounts have none. Platform conditions that need you are listed in
+        the Action Queue.
+      </p>
+      <div className="border-t border-slate-100 py-1">
+        <DropdownItem icon={ClipboardCheck} href="/action-queue" onClick={onNavigate}>Open the Action Queue</DropdownItem>
+      </div>
     </div>
   );
 }
