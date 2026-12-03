@@ -6,7 +6,7 @@ import { Lock, ScrollText } from "lucide-react";
 import { Alert, EmptyState, ErrorState, Field, Select, Skeleton, TabPanel, Tabs } from "@/components/ds";
 import { RegistryHeading, RegistryScope, RegistrySection } from "@/components/PlatformAdmin";
 import { useSyntheticDataBadge } from "@/components/Shell";
-import { DemoTag, useTabInView } from "@/components/platformDemo";
+import { BackendRequired, DemoTag, useTabInView } from "@/components/platformDemo";
 import { usePageTitle } from "@/components/ui";
 import { AuditEventDetails } from "./AuditEventDetails";
 import { AuditFilters } from "./AuditFilters";
@@ -148,6 +148,7 @@ export function PlatformAdministrativeAudit() {
 
       <AuditExportControls />
       <AuditIntegrityPanel />
+      <BackendRequired screen="/administrative-audit" />
 
       {open && (
         <AuditEventDetails row={open} position={at + 1} total={stepList.length} related={related}

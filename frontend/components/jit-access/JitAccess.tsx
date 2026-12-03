@@ -6,7 +6,7 @@ import { KeyRound, RotateCcw } from "lucide-react";
 import { Alert, Button, EmptyState, ErrorState, Skeleton, TabPanel, Tabs } from "@/components/ds";
 import { RegistryHeading, RegistryScope, RegistrySection } from "@/components/PlatformAdmin";
 import { useSyntheticDataBadge } from "@/components/Shell";
-import { DemoTag } from "@/components/platformDemo";
+import { BackendRequired, DemoTag } from "@/components/platformDemo";
 import { usePageTitle } from "@/components/ui";
 import { fmtDate } from "@/lib/format";
 import { DEMO_NOW } from "./jitMockData";
@@ -140,6 +140,7 @@ export function PlatformJitAccess() {
         </>
       )}
 
+      <BackendRequired screen="/jit-access" />
       <JitPendingDecisions />
 
       {open && (

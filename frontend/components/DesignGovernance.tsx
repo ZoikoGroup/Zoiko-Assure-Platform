@@ -5,6 +5,7 @@ import { createContext, useContext, useEffect, useId, useRef, useState } from "r
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { ArrowLeft, Building2, Component, Download, Eye, FileText, Image as ImageIcon, LayoutTemplate, Search } from "lucide-react";
+import { personaOf, useAuth } from "@/lib/actor";
 import { COLOR_GROUPS, RADII, SHADOWS, SPACING, STATUSES, TYPE_ROLES, statusVars } from "@/lib/design-tokens";
 import { ToastProvider } from "./ds";
 import { Logo } from "./Shell";
@@ -19,7 +20,10 @@ const GovernanceCtx = createContext<{ theme: DsTheme; query: string }>({ theme: 
 /** The workspace's theme and the header's token search, for the page inside the shell. */
 export const useGovernance = () => useContext(GovernanceCtx);
 
-type Section = { id: string; label: string; icon: LucideIcon; href?: string };
+/** `staffOnly`: offered to Zoiko staff only (the content and platform personas). Super Admin Planes shows the platform
+ *  control plane's patterns with sample platform figures, so customer-organisation users are not offered it and are
+ *  refused it (SA4 · FE-09; components/nav.ts routeAccess and the page itself). */
+type Section = { id: string; label: string; icon: LucideIcon; href?: string; staffOnly?: boolean };
 /* The six Design Governance sections, all live. Exported so the Icons & Brand Kit can show this navigation's icons. */
 export const SECTIONS: { group: string; items: Section[] }[] = [
   { group: "Design governance", items: [
@@ -28,7 +32,7 @@ export const SECTIONS: { group: string; items: Section[] }[] = [
     { id: "flows", label: "High-Assurance Flows", icon: Eye, href: "/design-system/flows" },
   ] },
   { group: "Application shells", items: [
-    { id: "super-admin", label: "Super Admin Planes", icon: FileText, href: "/design-system/super-admin" },
+    { id: "super-admin", label: "Super Admin Planes", icon: FileText, href: "/design-system/super-admin", staffOnly: true },
     { id: "org", label: "Org Workspace", icon: Building2, href: "/design-system/org-workspace" },
   ] },
   { group: "Assets", items: [{ id: "brand", label: "Icons & Brand Kit", icon: ImageIcon, href: "/design-system/brand-kit" }] },
@@ -107,7 +111,15 @@ export function GovernanceShell({ active, searchLabel = "Search tokens", childre
   );
 }
 
+/** The sections the signed-in person is offered: staff-only ones are left out for customer-organisation users. */
+function useSections() {
+  const { me } = useAuth();
+  const staff = personaOf(me) !== "tenant";
+  return SECTIONS.map((g) => ({ ...g, items: g.items.filter((i) => staff || !i.staffOnly) })).filter((g) => g.items.length > 0);
+}
+
 function Sidebar({ active }: { active: string }) {
+  const sections = useSections();
   return (
     <>
       <div className="p-sidebar-inset pb-2">
@@ -117,7 +129,7 @@ function Sidebar({ active }: { active: string }) {
         </Link>
       </div>
       <nav className="scroll-thin flex-1 overflow-y-auto px-4 pb-4">
-        {SECTIONS.map((g) => <SectionGroup key={g.group} group={g.group} items={g.items} active={active} />)}
+        {sections.map((g) => <SectionGroup key={g.group} group={g.group} items={g.items} active={active} />)}
       </nav>
       <div className="border-t border-sidebar-line px-sidebar-inset py-4">
         <div className="flex items-center gap-3">
@@ -165,10 +177,11 @@ function SectionGroup({ group, items, active }: { group: string; items: Section[
 
 /** Below lg the sections become a scrolling row under the header, in place of the sidebar. */
 function MobileSections({ active }: { active: string }) {
+  const sections = useSections();
   return (
     <nav aria-label="Design governance sections" className="no-scrollbar -mx-gutter mt-4 overflow-x-auto px-gutter lg:hidden">
       <ul className="flex gap-2">
-        {SECTIONS.flatMap((g) => g.items).map(({ id, label, icon: Icon, href }) => (
+        {sections.flatMap((g) => g.items).map(({ id, label, icon: Icon, href }) => (
           <li key={id} className="shrink-0">
             {href ? (
               <Link href={href} aria-current={id === active ? "page" : undefined}

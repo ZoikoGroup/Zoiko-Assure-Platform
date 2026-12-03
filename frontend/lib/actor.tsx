@@ -25,12 +25,9 @@ export type Me = {
 };
 
 /** Who is signed in: a customer organisation user, Zoiko content staff, or the platform Super Admin.
- *  This only shapes navigation; the backend enforces every permission and tenant boundary. */
-export type Persona = "tenant" | "content" | "platform";
-export function personaOf(me: Me | null): Persona {
-  if (me?.tenant_id) return "tenant";
-  return me?.permissions?.includes("manage_organisations") ? "platform" : "content";
-}
+ *  This only shapes navigation; the backend enforces every permission and tenant boundary. Defined in the pure
+ *  lib/platformAccess.ts (SA2), so its tests run the same rule the app uses; re-exported here for every existing caller. */
+export { personaOf, type Persona } from "./platformAccess";
 
 /** Why a session check reached no verdict: no answer within SESSION_CHECK_TIMEOUT_MS (`timeout`), no answer the browser
  *  could read (`unreachable`: a refused connection, a network failure, or a server error sent without CORS headers), an

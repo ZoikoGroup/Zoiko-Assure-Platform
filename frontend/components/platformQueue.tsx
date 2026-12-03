@@ -5,8 +5,10 @@ import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Building2, CircleAlert, Eye, UserRound } from "lucide-react";
 import { api, errText } from "@/lib/api";
-import { fmtDate } from "@/lib/format";
+import { fmtDate, fmtUtcSeconds } from "@/lib/format";
+import { needsAdmin } from "@/lib/registryFigures";
 import { STATUS_TONE } from "./ds/Status";
+import { useRegistrySnapshot } from "./RegistrySnapshot";
 
 /* The Platform Action Queue's one implementation (Milestone 3): its reads, rules, order and refresh, shared by the
    Action Queue page (PlatformActionQueue.tsx) and the Platform Command Center (PlatformCommandCenter.tsx), so the two
@@ -15,8 +17,10 @@ import { STATUS_TONE } from "./ds/Status";
 
      GET /api/platform/organisations  the organisation registry (manage_organisations, platform human only). Registry
                                       metadata: name, status, legal entities, cells, Organisation Admins. Each read is
-                                      recorded by the server as platform.organisation_registry_read.
-     GET /api/sessions                the signed-in person's own live sessions (self-service).
+                                      recorded by the server as platform.organisation_registry_read, so it is the shared
+                                      snapshot every Super Admin screen uses (components/RegistrySnapshot.tsx, SA4 ·
+                                      FE-04): read once, again on Refresh.
+     GET /api/sessions                the signed-in person's own live sessions (self-service), read on each visit.
 
    Three rules, each evaluated on the values those reads return:
      1. An ACTIVE organisation with no current Organisation Admin (admins is empty) .......... Action required
@@ -75,7 +79,7 @@ export function organisationItems(orgs: Org[]): QueueItem[] {
     ];
     const organisation = { id: o.tenant_id, name: o.legal_name };
     const href = `/organisations/${encodeURIComponent(o.tenant_id)}`;
-    if (o.status === "ACTIVE" && o.admins.length === 0) {
+    if (needsAdmin(o)) {  // ACTIVE, with no current Organisation Admin (lib/registryFigures.ts, shared with the figures)
       out.push({
         key: `no-admin:${o.tenant_id}`, classification: "ACTION_REQUIRED", category: "tenant", organisation,
         title: "Active organisation without an Organisation Admin",
@@ -131,13 +135,9 @@ export function queueItems(orgs: Org[] | null, sessions: Session[] | null): Queu
 
 /* ------------------------------------------------------------------------------------------------------------- data */
 type Load = { orgs: Org[] | null; sessions: Session[] | null; orgError: unknown; sessionError: unknown };
-const NOTHING: Load = { orgs: null, sessions: null, orgError: null, sessionError: null };
 
-/** UTC, to the second: the platform's operating time zone, as the header clock shows. */
-export function fmtUtcSeconds(iso: string) {
-  return new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
-    second: "2-digit", timeZone: "UTC" }) + " UTC";
-}
+/** UTC, to the second (lib/format.ts), exported here as before for this module's importers. */
+export { fmtUtcSeconds };
 /** A failed source's reason, in the application's own wording (lib/errors.ts errText): never a raw technical message. */
 export const errorText = (e: unknown) => errText(e) || "The request did not complete.";
 
@@ -156,52 +156,81 @@ export type PlatformQueue = Load & {
   firstLoad: boolean;
   /** Both sources loaded on the latest refresh, so `items` is the whole queue. */
   complete: boolean;
-  /** When both sources last loaded together (ISO), or null. */
-  lastSuccess: string | null;
+  /** When the shared registry snapshot was read, and when your sessions were (ISO), or null. They can differ: the
+   *  registry is read once for every Super Admin screen (FE-04), your sessions on each visit. */
+  registryReadAt: string | null;
+  sessionsReadAt: string | null;
+  /** A change made here has updated the registry snapshot since it was read. */
+  registryChanged: boolean;
   /** Polite status text for a live region: refresh started, finished or incomplete. */
   announcement: string;
   refresh: () => Promise<void>;
 };
 
-/** Both reads, together, only when asked: on mounting the hook and on Refresh or Retry. Never on a timer. */
+/** The queue's two sources, only when asked: on mounting (the registry only if the shared snapshot has none yet) and on
+ *  Refresh or Retry (both read again). Never on a timer. */
 export function usePlatformQueue(): PlatformQueue {
-  const [data, setData] = useState<Load>(NOTHING);
-  const [loading, setLoading] = useState(true);
-  const [lastSuccess, setLastSuccess] = useState<string | null>(null);
+  const registry = useRegistrySnapshot();
+  const { ensure, refresh: readRegistry } = registry;
+  const [own, setOwn] = useState<{ sessions: Session[] | null; sessionError: unknown; at: string | null }>({ sessions: null, sessionError: null, at: null });
+  const [sessionsLoading, setSessionsLoading] = useState(true);
   const [announcement, setAnnouncement] = useState("");
   const seq = useRef(0);
-  const refresh = useCallback(async () => {
+  /** Your own sessions; undefined when a newer read has started (its answer wins). */
+  const readSessions = useCallback(async (): Promise<Session[] | null | undefined> => {
     const mine = ++seq.current;
-    setLoading(true);
-    setAnnouncement("Refreshing the Action Queue…");
-    const [o, s] = await Promise.allSettled([api<Org[]>("/platform/organisations"), api<Session[]>("/sessions")]);
-    if (mine !== seq.current) return;  // a newer refresh has started; its answer wins
-    const next: Load = {
-      orgs: o.status === "fulfilled" ? o.value : null, orgError: o.status === "rejected" ? o.reason : null,
-      sessions: s.status === "fulfilled" ? s.value : null, sessionError: s.status === "rejected" ? s.reason : null,
-    };
-    setData(next);
-    setLoading(false);
-    if (next.orgs && next.sessions) {
-      const at = new Date().toISOString();
-      setLastSuccess(at);
-      const n = queueItems(next.orgs, next.sessions).length;
-      setAnnouncement(`Action Queue refreshed at ${fmtUtcSeconds(at)}: ${count(n, "item")}.`);
-    } else {
-      setAnnouncement("The Action Queue could not be fully refreshed. Retry is available.");
+    setSessionsLoading(true);
+    try {
+      const sessions = await api<Session[]>("/sessions");
+      if (mine !== seq.current) return undefined;
+      setOwn({ sessions, sessionError: null, at: new Date().toISOString() });
+      return sessions;
+    } catch (e) {
+      if (mine !== seq.current) return undefined;
+      setOwn({ sessions: null, sessionError: e, at: null });
+      return null;
+    } finally {
+      if (mine === seq.current) setSessionsLoading(false);
     }
   }, []);
-  // Once per mount. React's development double-invocation re-runs effects on the same instance, so the ref keeps
-  // that from making (and auditing) a second registry read.
+  const settle = useCallback(async (orgsRead: Promise<Org[] | null>, verb: string) => {
+    const [orgs, sessions] = await Promise.all([orgsRead, readSessions()]);
+    if (sessions === undefined) return;  // a newer refresh has started; its answer wins
+    setAnnouncement(orgs && sessions
+      ? `Action Queue ${verb} at ${fmtUtcSeconds(new Date().toISOString())}: ${count(queueItems(orgs, sessions).length, "item")}.`
+      : "The Action Queue could not be fully refreshed. Retry is available.");
+  }, [readSessions]);
+  const refresh = useCallback(async () => {
+    setAnnouncement("Refreshing the Action Queue…");
+    await settle(readRegistry(), "refreshed");
+  }, [readRegistry, settle]);
+  // Once per mount. React's development double-invocation re-runs effects on the same instance, so the ref keeps it
+  // from reading twice; the shared snapshot is read only if no screen has read it yet (FE-04).
   const started = useRef(false);
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    void refresh();
-  }, [refresh]);
-  const items = useMemo(() => queueItems(data.orgs, data.sessions), [data.orgs, data.sessions]);
-  const firstLoad = loading && !data.orgs && !data.sessions && !data.orgError && !data.sessionError;
-  return { ...data, items, loading, firstLoad, complete: !!(data.orgs && data.sessions), lastSuccess, announcement, refresh };
+    void settle(ensure(), "loaded");
+  }, [ensure, settle]);
+  // A failed registry read is shown as before: its items are not listed and the failure is said (failedSources).
+  const orgs = registry.error ? null : registry.data;
+  const data: Load = { orgs, orgError: registry.error, sessions: own.sessions, sessionError: own.sessionError };
+  const items = useMemo(() => queueItems(orgs, own.sessions), [orgs, own.sessions]);
+  const loading = registry.loading || sessionsLoading;
+  const firstLoad = loading && !orgs && !own.sessions && !registry.error && !own.sessionError;
+  return { ...data, items, loading, firstLoad, complete: !!(orgs && own.sessions), registryReadAt: registry.readAt, sessionsReadAt: own.at,
+    registryChanged: !!registry.changedAt, announcement, refresh };
+}
+
+/** When the queue's sources were read, as both queue screens show it. */
+export function QueueReadTimes({ q }: { q: PlatformQueue }) {
+  const at = (iso: string | null, pending: boolean) => (iso
+    ? <time dateTime={iso} className="font-semibold tabular-nums text-fg-secondary">{fmtUtcSeconds(iso)}</time>
+    : <span className="font-semibold text-fg-secondary">{pending ? "reading…" : "not yet"}</span>);
+  return (
+    <>Registry read: {at(q.registryReadAt, q.loading)}{q.registryReadAt && q.registryChanged && <>, with your changes since</>}
+      <span aria-hidden> · </span><span className="sr-only">; </span>your sessions read: {at(q.sessionsReadAt, q.loading)}</>
+  );
 }
 
 /* ----------------------------------------------------------------------------------------------------------- badges */

@@ -1,0 +1,68 @@
+/* What each Super Admin demonstration screen waits for from the backend (SA4 · FE-11): the backend capabilities, by
+   their SA1 audit numbers (BE-…), without which the screen can only show demonstration data. Each states what is
+   needed and what the backend offers today, checked against the backend source named beside it. Pure data:
+   lib/backendDependencies.test.mjs checks it, and components/platformDemo.tsx BackendRequired shows it.
+
+   This describes gaps, never values. When a capability is built, its screen's data hook (use…Data.ts) is the seam
+   where the live read replaces the demonstration data, and its entry here is removed. */
+
+export type BackendDependency = {
+  /** The SA1 backend item. */
+  id: string;
+  title: string;
+  /** What the screen needs the backend to provide. */
+  needs: string;
+  /** What the backend offers today instead. */
+  today: string;
+};
+
+export type DemoScreen = "/source-integrity" | "/jit-access" | "/administrative-audit";
+
+export const BACKEND_DEPENDENCIES: Record<DemoScreen, readonly BackendDependency[]> = {
+  "/source-integrity": [
+    {
+      id: "BE-18",
+      title: "Platform read of content releases and their verification",
+      needs: "A read of the published content releases (/catalog/releases) and their verification (/catalog/releases/{id}/verify) "
+        + "that the Super Admin may make, and a trust anchor for content-release signatures (RUL-ADR-06, C-07), so that an "
+        + "intact release can verify as VALID.",
+      // backend/app/routers/catalog.py CATALOG_READ (= security.py DOSSIER_READ + CONTENT_READERS); verify_release.
+      today: "Both reads serve organisation readers and content staff only: the Super Admin's one permission, "
+        + "manage_organisations, is not among those that read the catalogue. No trust anchor exists, so an intact release "
+        + "verifies as UNVERIFIABLE, never VALID.",
+    },
+  ],
+  "/jit-access": [
+    {
+      id: "BE-19",
+      title: "Just-in-time and governed platform-role grants (WF-IAM-03, WF-IAM-04, WF-IAM-08)",
+      needs: "Requests for temporary platform access that are justified, approved by someone else, expire on their own and "
+        + "are recorded, replacing platform roles that exist only from bootstrap.",
+      // No JIT, break-glass or support-access model, table or route exists in backend/app.
+      today: "The backend has no just-in-time, break-glass or support-access model or endpoint. Platform roles come from "
+        + "bootstrap only, with no request, approval or expiry.",
+    },
+  ],
+  "/administrative-audit": [
+    {
+      id: "BE-09",
+      title: "Platform audit read",
+      needs: "A paged read of administrative audit records across the platform (proposed: GET /platform/audit-events): platform "
+        + "records and every organisation's organisation.* and platform.* records, administrative metadata only, never "
+        + "customer business events, with the read itself recorded.",
+      // backend/app/routers/core.py audit_events: authorize(*READ), tenant from the principal, platform rows never included.
+      today: "The audit read (/audit-events) serves organisation users only, each within their own organisation, and never "
+        + "includes platform records. The Super Admin sees an organisation's 50 most recent platform changes on that "
+        + "organisation's record in Tenants & Entities.",
+    },
+    {
+      id: "BE-10",
+      title: "Correlation, request context and reasons on audit records",
+      needs: "Audit records stamped with the request's correlation ID and context, and a reason recorded for organisation renames "
+        + "and Organisation Admin appointments, so related records can be followed and every change explained.",
+      // backend/app/platform.py audit() sets no correlation_id; routers/platform.py OrganisationEdit and AdminSpec take no reason.
+      today: "Audit records have a correlation field that is left empty, and no request context. Status changes record a reason; "
+        + "renames and appointments do not.",
+    },
+  ],
+};

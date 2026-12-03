@@ -1,3 +1,10 @@
+/** UTC, to the second: the platform's operating time zone, as the Super Admin header clock shows ("03 Dec 2026, 10:12:05
+ *  UTC"). Moved here from components/platformQueue.tsx (which still exports it) so the registry snapshot can use it too. */
+export function fmtUtcSeconds(iso: string) {
+  return new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
+    second: "2-digit", timeZone: "UTC" }) + " UTC";
+}
+
 export function fmtDate(v?: string | null, withTime = false): string {
   if (!v) return "—";
   const d = new Date(v);

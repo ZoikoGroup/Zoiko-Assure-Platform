@@ -3,17 +3,20 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { ArrowRight, Building2, Info, KeyRound, Search, ShieldCheck, UserRound, Users } from "lucide-react";
 import { useApi } from "@/lib/api";
 import { useAuth, type Me } from "@/lib/actor";
 import { matchesAdminSearch, readUsersTab, type UsersTab } from "@/lib/platformAdmin";
+import { registryFigures } from "@/lib/registryFigures";
 import { ROLE_CODES, roleAbout, roleLabel } from "@/lib/roles";
 import {
   Alert, Button, DescriptionList, EmptyState, ErrorState, KpiCard, PlaneBadge, SearchInput, Select, Skeleton,
   TBody, THead, Table, TabPanel, Tabs, Td, Th, Tr, buttonClasses,
 } from "./ds";
 import { ClassificationBadge, count } from "./platformQueue";
+import { RegistryReadStamp, useRegistrySnapshot } from "./RegistrySnapshot";
 import {
   OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, SortChip, actionRequiredByOrganisation, type RegistryOrg,
 } from "./PlatformAdmin";
@@ -26,7 +29,8 @@ import { YourSessions, type Session } from "./your-access/Sessions";
 
    Reads, all of them served to this role and nothing else (backend tests/read_authorization_matrix.json, SUPER_ADMIN):
      the signed-in account (from the session check the shell already made; Your Access's Refresh repeats it), GET /sessions,
-     GET /actors (this role is served only Zoiko staff accounts, tenant_id null), and GET /platform/organisations.
+     GET /actors (this role is served only Zoiko staff accounts, tenant_id null), and GET /platform/organisations through
+     the shared registry snapshot (components/RegistrySnapshot.tsx, SA4 · FE-04: read once for every Super Admin screen).
    Each tab reads its data the first time it is opened and keeps it while the page is open, so switching tabs never
    repeats a request; every registry read is an audit record. The one write is ending one of your own sessions
    (POST /sessions/{id}/revoke). The role registry, role assignments, other people's effective access and sessions
@@ -124,7 +128,16 @@ export function PlatformUsers() {
   if (staffRole) qs.set("role", staffRole);
   const staffQuery = qs.toString();
   const staff = useApi<StaffRow[]>(wanted("staff") ? `/actors${staffQuery ? `?${staffQuery}` : ""}` : null, [], { keepOnFailure: false });
-  const registry = useApi<RegistryOrg[]>(wanted("admins") ? "/platform/organisations" : null, [], { keepOnFailure: false });
+  // The shared registry snapshot (SA4 · FE-04), read only when this tab is opened and no Super Admin screen has read it.
+  // A failed read is shown as before (the tab's error state), not the earlier rows.
+  const snapshot = useRegistrySnapshot();
+  const adminsWanted = wanted("admins");
+  const { ensure } = snapshot;
+  useEffect(() => { if (adminsWanted) void ensure(); }, [adminsWanted, ensure]);
+  const registry: Loaded<RegistryOrg[]> = {
+    data: snapshot.error ? null : snapshot.data, error: snapshot.error, loading: snapshot.loading || (!snapshot.data && !snapshot.error),
+    reload: () => void snapshot.refresh(),
+  };
 
   if (!me) return null;
   return (
@@ -152,7 +165,7 @@ export function PlatformUsers() {
             <StaffTab me={me} staff={staff} filters={{ q: staffQ, type: staffType, role: staffRole }}
               onFilters={(f) => { setStaffQ(f.q); setStaffType(f.type); setStaffRole(f.role); }} />
           )}
-          {tab === "admins" && <OrganisationAdmins registry={registry} />}
+          {tab === "admins" && <OrganisationAdmins registry={registry} stamp={<RegistryReadStamp snapshot={snapshot} />} />}
           {tab === "roles" && <RolesTab />}
         </TabPanel>
       </div>
@@ -332,26 +345,27 @@ const ADMIN_SORTS: { key: AdminSort; label: string; sortValue: (o: RegistryOrg) 
  *  lists as Action required (ACTIVE, no Organisation Admin) carry its classification; appointing is done on the
  *  organisation's own record, which each row links to. The search narrows the rows already read (organisation name or
  *  ID, admin name or email) and makes no request; the summary figures always count the whole registry. */
-function OrganisationAdmins({ registry }: { registry: Loaded<RegistryOrg[]> }) {
+function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[]>; stamp: ReactNode }) {
   const orgs = useMemo(() => registry.data ?? [], [registry.data]);
   const flagged = useMemo(() => actionRequiredByOrganisation(orgs), [orgs]);
+  const figures = useMemo(() => registryFigures(orgs), [orgs]);  // the same counts as every Super Admin screen (FE-06)
   const [search, setSearch] = useState("");
   const matching = useMemo(() => orgs.filter((o) => matchesAdminSearch(o, search)), [orgs, search]);
   const searching = !!search.trim();
   const { sorted, sort, toggle } = useSortedRows(matching, ADMIN_SORTS);
   const dir = (k: AdminSort) => (sort?.key === k ? sort.dir : null);
-  const adminCount = orgs.reduce((n, o) => n + o.admins.length, 0);
   const loading = !registry.data && !registry.error;
   return (
     <div className="space-y-6">
+      {stamp}
       <ul aria-label="Organisation Admins summary" className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <li><KpiCard label="Organisations" icon={Building2} loading={loading} value={registry.data ? orgs.length : "—"} /></li>
-        <li><KpiCard label="Organisation Admins" icon={KeyRound} loading={loading} value={registry.data ? adminCount : "—"} /></li>
-        <li><KpiCard label="Active, with no Organisation Admin" icon={Info} tone={flagged.size ? "warning" : "neutral"} loading={loading}
-          value={registry.data ? flagged.size : "—"} hint={registry.data ? "Listed in the Action Queue as Action required" : undefined} /></li>
+        <li><KpiCard label="Organisations" icon={Building2} loading={loading} value={registry.data ? figures.organisations : "—"} /></li>
+        <li><KpiCard label="Organisation Admins" icon={KeyRound} loading={loading} value={registry.data ? figures.admins : "—"} /></li>
+        <li><KpiCard label="Active, with no Organisation Admin" icon={Info} tone={figures.activeWithoutAdmin ? "warning" : "neutral"} loading={loading}
+          value={registry.data ? figures.activeWithoutAdmin : "—"} hint={registry.data ? "Listed in the Action Queue as Action required" : undefined} /></li>
       </ul>
       <RegistrySection title="Organisation Admins by organisation"
-        description="Read from the organisation registry when you opened this tab; each registry read is recorded in the platform audit trail. To appoint an Organisation Admin, open the organisation."
+        description="From the organisation registry, read once for every Super Admin screen and again when you select Refresh; each registry read is recorded in the platform audit trail. To appoint an Organisation Admin, open the organisation."
         aside={registry.data && (
           <p className="type-caption text-fg-muted" aria-live="polite">
             {searching ? `${count(matching.length, "organisation")} match, of ${orgs.length}` : count(orgs.length, "organisation")}
