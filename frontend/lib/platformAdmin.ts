@@ -142,3 +142,37 @@ export function matchesAdminSearch(
   const has = (v: string | null | undefined) => !!v && v.toLocaleLowerCase().includes(t);
   return has(org.legal_name) || has(org.tenant_id) || org.admins.some((a) => has(a.display_name) || has(a.email));
 }
+
+/* --------------------------------------------------------------------------- the shared registry snapshot (SA4) */
+/** The organisations a Tenants & Entities view shows for `f`, filtered in the browser on the registry snapshot exactly as
+ *  GET /platform/organisations filters on the server (routers/platform.py list_organisations): `status` equal, `q` a
+ *  case-insensitive substring of the legal name once trimmed. The registry's own order (by creation) is kept. SA4 · FE-04:
+ *  a filtered view no longer makes a second registry read. */
+export function filterRegistry<T extends { legal_name: string; status: string }>(orgs: readonly T[], f: RegistryFilters): T[] {
+  const q = f.q.trim().toLowerCase();
+  return orgs.filter((o) => (!f.status || o.status === f.status) && (!q || o.legal_name.toLowerCase().includes(q)));
+}
+
+/** A registry row from an organisation's record as a change returns it (routers/platform.py `_detail`): everything but
+ *  its administrative history and any one-time password, which never enter the shared snapshot. */
+export function registryRow<T extends object>(record: T): Omit<T, "admin_events" | "initial_admin_password"> {
+  const { admin_events: _history, initial_admin_password: _password, ...row } = record as T & { admin_events?: unknown; initial_admin_password?: unknown };
+  return row as Omit<T, "admin_events" | "initial_admin_password">;
+}
+
+/** The registry with `row` in it: the organisation's row replaced where it is, or a new one placed in the registry's
+ *  order (routers/platform.py orders the registry by creation time). */
+export function upsertRegistry<T extends { tenant_id: string; created_at: string }>(orgs: readonly T[], row: T): T[] {
+  const at = orgs.findIndex((o) => o.tenant_id === row.tenant_id);
+  if (at >= 0) return orgs.map((o, i) => (i === at ? row : o));
+  const before = orgs.findIndex((o) => o.created_at > row.created_at);
+  return before < 0 ? [...orgs, row] : [...orgs.slice(0, before), row, ...orgs.slice(before)];
+}
+
+/** The Super Admin header's "Search organisations for …" (SA4 · FE-10): the name search as the registry accepts it
+ *  (trimmed and cut, readRegistryFilters) and where it goes, Tenants & Entities with that search applied. The header
+ *  reads nothing itself: the registry screen applies the search. Null when there is nothing to search. */
+export function organisationSearch(text: string): { q: string; href: string } | null {
+  const { q } = readRegistryFilters({ get: (name) => (name === "q" ? text : null) });
+  return q ? { q, href: `/organisations?${registryQuery({ q, status: "" })}` } : null;
+}

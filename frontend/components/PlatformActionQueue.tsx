@@ -11,7 +11,7 @@ import {
   Alert, Button, EmptyState, ErrorState, KpiCard, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TabPanel, Tabs, buttonClasses,
 } from "./ds";
 import {
-  CATEGORY, CLASSIFICATION, CategoryBadge, ClassificationBadge, REGISTRY, SESSIONS, count, errorText, failedSources, fmtUtcSeconds, usePlatformQueue,
+  CATEGORY, CLASSIFICATION, CategoryBadge, ClassificationBadge, QueueReadTimes, REGISTRY, SESSIONS, count, errorText, failedSources, usePlatformQueue,
   type Category, type Classification, type PlatformQueue, type QueueItem as Item,
 } from "./platformQueue";
 import { usePageTitle } from "./ui";
@@ -41,17 +41,12 @@ export function PlatformActionQueue() {
         <div className="min-w-0">
           <h1 className="text-[26px] font-semibold leading-tight text-fg sm:text-[28px]">{TITLE}</h1>
           <p className="mt-1 max-w-3xl text-[14px] text-fg-secondary">
-            Platform conditions that need the Super Admin, worked out from the organisation registry and your own sessions each time
-            you refresh.
+            Platform conditions that need the Super Admin, worked out from the organisation registry (read once for every Super Admin
+            screen, and again when you refresh) and your own sessions.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 lg:justify-end">
-          <p className="type-caption text-fg-muted">
-            Last successful refresh:{" "}
-            {q.lastSuccess
-              ? <time dateTime={q.lastSuccess} className="font-semibold tabular-nums text-fg-secondary">{fmtUtcSeconds(q.lastSuccess)}</time>
-              : <span className="font-semibold text-fg-secondary">{q.loading ? "loading…" : "not yet"}</span>}
-          </p>
+          <p className="type-caption text-fg-muted"><QueueReadTimes q={q} /></p>
           <Button variant="secondary" icon={RefreshCw} loading={q.loading} onClick={() => void q.refresh()}>
             {q.loading ? "Refreshing…" : "Refresh"}
           </Button>

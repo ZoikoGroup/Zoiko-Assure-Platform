@@ -6,6 +6,7 @@ import { CircleOff, Fingerprint, Library, PencilOff, PlugZap, RefreshCw, ScrollT
 import { Alert, Button, EmptyState, ErrorState, Skeleton } from "@/components/ds";
 import { RegistryHeading, RegistryScope, RegistrySection } from "@/components/PlatformAdmin";
 import { useSyntheticDataBadge } from "@/components/Shell";
+import { BackendRequired } from "@/components/platformDemo";
 import { count, fmtUtcSeconds } from "@/components/platformQueue";
 import { usePageTitle } from "@/components/ui";
 import { errText } from "@/lib/api";
@@ -93,6 +94,7 @@ export function PlatformSourceIntegrity() {
         </div>
       )}
 
+      <BackendRequired screen="/source-integrity" />
       <NotConnected />
 
       {open && <SourceDetails key={open.id} source={open} checks={checksFor(open.id)} onClose={() => setOpenId(null)} />}

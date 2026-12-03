@@ -2,7 +2,7 @@
 
 import Link, { useLinkStatus } from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Bell, Building, ChevronDown, Loader2, LogOut, Menu, Palette, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, UserCog } from "lucide-react";
 import { api, errText } from "@/lib/api";
@@ -11,6 +11,7 @@ import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
 import { AccessDenied } from "./AccessDenied";
+import { IdleSignOut } from "./IdleSignOut";
 import { PLATFORM_SCREENS, PlatformFrame } from "./PlatformShell";
 import { ThemeToggle } from "./ThemeToggle";
 import {
@@ -94,13 +95,17 @@ function Frame({ children }: { children: React.ReactNode }) {
   // the usual chrome, without rendering the page, so none of its reads is made. Record pages of organisation users and
   // unknown addresses are left to the page and the server ("server").
   const page = routeAccess(personaOf(me), path, me.permissions, PLATFORM_SCREENS) === "denied" ? <AccessDenied key={path} /> : children;
-  if (isStandalone(path)) return <>{page}</>;
+  // The platform Super Admin's idle sign-out (SA3 · FE-05, components/IdleSignOut.tsx), on every page it can open, the
+  // standalone ones included; one per signed-in account. Other personas have none.
+  const idle = personaOf(me) === "platform" ? <IdleSignOut key={me.actor_id} /> : null;
+  if (isStandalone(path)) return <>{page}{idle}</>;
   // The platform Super Admin works in its own chrome (components/PlatformShell.tsx), drawn as the Organization Workspace
   // is, with the same collapsible sidebar setting.
   if (personaOf(me) === "platform") {
     return (
       <SyntheticCtx.Provider value={setSynthetic}>
         <PlatformFrame path={path} synthetic={synthetic} collapsed={collapsed} onToggle={toggle}>{page}</PlatformFrame>
+        {idle}
       </SyntheticCtx.Provider>
     );
   }
@@ -618,13 +623,29 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   );
 }
 
-function ChangePassword({ onClose }: { onClose: () => void }) {
+/** Changing one's own password from the account menu (POST /auth/password; the Super Admin's menu opens it,
+ *  components/PlatformShell.tsx). While the request runs the dialog cannot be closed (Escape, the backdrop, Close and
+ *  Cancel do nothing) and the form is not sent again, so its outcome is always shown (H15, components/ui.tsx Modal).
+ *  On success, focus moves to Done, which the result describes. The passwords live only in the form's state while it
+ *  is open: never stored, logged or shown in a toast. */
+export function ChangePassword({ onClose }: { onClose: () => void }) {
   const [done, setDone] = useState(false);
   const toast = useToast();
+  const action = useAction();
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const resultId = useId();
+  useEffect(() => { if (done) doneRef.current?.focus(); }, [done]);
   return (
-    <Modal open onClose={onClose} title="Change password" size="sm">
-      {done ? <p className="text-[13px] text-emerald-800">Password changed. Your other sessions have been signed out.</p>
-        : <PasswordForm onCancel={onClose} onChanged={async () => { toast("Password changed", "good"); setDone(true); }} />}
+    <Modal open onClose={onClose} title="Change password" size="sm" busy={action.busy}>
+      {done ? (
+        <>
+          <p id={resultId} role="status" className="text-[13px] text-emerald-800">Password changed. Your other sessions have been signed out.</p>
+          <div className="mt-4 flex justify-end">
+            <button ref={doneRef} type="button" className="btn-primary" aria-describedby={resultId} onClick={onClose}>Done</button>
+          </div>
+        </>
+      ) : <PasswordForm action={action} busyLabel="Updating password…" onCancel={onClose}
+          onChanged={async () => { toast("Password changed", "good"); setDone(true); }} />}
     </Modal>
   );
 }
@@ -686,13 +707,17 @@ function SessionUnconfirmed() {
   );
 }
 
-function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", currentLabel = "Current password" }:
-  { onChanged: () => Promise<void>; onCancel?: () => void; submitLabel?: string; currentLabel?: string }) {
+/** `action`: the run state of a dialog that holds this form, so the dialog can stay open while the request runs (the
+ *  form's own otherwise). `busyLabel`: the submit button's text while it runs (unchanged without one). */
+function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", busyLabel, currentLabel = "Current password", action }:
+  { onChanged: () => Promise<void>; onCancel?: () => void; submitLabel?: string; busyLabel?: string; currentLabel?: string;
+    action?: ReturnType<typeof useAction> }) {
   const [cur, setCur] = useState("");
   const [nw, setNw] = useState("");
   const [conf, setConf] = useState("");
   const mismatch = !!conf && conf !== nw;
-  const a = useAction();
+  const own = useAction();
+  const a = action ?? own;
   return (
     <>
       <ErrorBox error={a.error} />
@@ -709,8 +734,8 @@ function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", cu
             className="input" value={conf} onChange={(e) => setConf(e.target.value)} />
         </Field>
         <div className="flex justify-end gap-2">
-          {onCancel && <button type="button" className="btn-ghost" onClick={onCancel}>Cancel</button>}
-          <button className="btn-primary" disabled={!cur || !nw || nw !== conf || a.busy}>{submitLabel}</button>
+          {onCancel && <button type="button" className="btn-ghost" disabled={a.busy} onClick={onCancel}>Cancel</button>}
+          <button className="btn-primary" disabled={!cur || !nw || nw !== conf || a.busy}>{a.busy && busyLabel ? busyLabel : submitLabel}</button>
         </div>
       </form>
     </>

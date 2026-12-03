@@ -6,9 +6,10 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { CirclePause, CirclePlay, Pencil, UserPlus, UserRound } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { isAcknowledged } from "@/lib/appointmentSafeguard";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
-import { personaOf, useAuth } from "@/lib/actor";
+import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import {
   HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, nameApplied, namesActors, staffNames, statusApplied, targetStatus,
@@ -19,28 +20,20 @@ import {
 } from "@/components/ds";
 import { ClassificationBadge } from "@/components/platformQueue";
 import {
-  OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
+  AppointmentAcknowledgement, OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
   outcomeUnknown, unconfirmedReason, type AdminEvent, type RegistryRecord,
 } from "@/components/PlatformAdmin";
-import { Notice, PageHeader, useAction, usePageTitle } from "@/components/ui";
+import { PlatformOnly } from "@/components/PlatformOnly";
+import { useRegistrySnapshot } from "@/components/RegistrySnapshot";
+import { useAction, usePageTitle } from "@/components/ui";
 
 /* Super Admin: one customer organisation's registry record (ZA-TEN-001 WF-TEN-01). Metadata only; no customer data.
    Only the platform Super Admin is served GET /platform/organisations/{id}, so, as on the directory (/organisations),
    nobody else's view makes the request: the server would refuse it and record the refusal in that person's own
-   organisation's audit trail. The record is read only once the signed-in person is known to be the Super Admin; the
-   application shell renders no page before the session is confirmed. */
+   organisation's audit trail. The record is read only once the signed-in person is known to be the Super Admin; anyone
+   else sees Access denied, and nothing is rendered before the session is known (components/PlatformOnly.tsx). */
 export default function OrganisationPage() {
-  const { me } = useAuth();
-  if (!me) return null;
-  if (personaOf(me) !== "platform") {
-    return (
-      <>
-        <PageHeader title="Tenants & Entities" />
-        <Notice>Tenants &amp; Entities is part of the Zoiko platform control plane and is available to the Zoiko Super Admin only. <Link href="/" className="font-semibold underline">Back to your dashboard</Link>.</Notice>
-      </>
-    );
-  }
-  return <OrganisationRecord />;
+  return <PlatformOnly><OrganisationRecord /></PlatformOnly>;
 }
 
 type Dialog = "edit" | "status" | "admin" | null;
@@ -59,7 +52,10 @@ function OrganisationRecord() {
   const [notice, setNotice] = useState<string | null>(null);
   const openDialog = (d: Dialog) => { setNotice(null); setDialog(d); };
   const close = () => setDialog(null);
-  const saved = (data: RegistryRecord) => { org.setData(data); };
+  // A change's own returned record (or the record read again to confirm one) also updates the shared registry snapshot
+  // (SA4 · FE-04), so the other Super Admin screens show it without reading the registry again.
+  const registry = useRegistrySnapshot();
+  const saved = (data: RegistryRecord) => { org.setData(data); registry.apply(data); };
 
   // Only the record's own read decides the whole page (the dialogs show their own errors). The server refusing it shows
   // Access denied, and no such organisation Page not found; any other failure keeps the page, with Try again.
@@ -173,7 +169,7 @@ function OrganisationRecord() {
 
       {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
       {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
-      {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => org.reload()} />}
+      {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => { org.reload(); registry.invalidate(); }} />}
     </div>
   );
 }
@@ -311,6 +307,7 @@ type ChangeProblem = { kind: "refused" | "stale" | "unconfirmed"; error: unknown
  *  the dialog closes and the page says so; if not, the dialog stays open with the reason, and trying again is safe: a
  *  rename to the name already held changes nothing, and a status already held is refused with a 409. */
 function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
+  const registry = useRegistrySnapshot();
   const busy = useRef(false);
   const [phase, setPhase] = useState<"idle" | "sending" | "checking">("idle");
   const [problem, setProblem] = useState<ChangeProblem | null>(null);
@@ -343,6 +340,9 @@ function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
           }
           setProblem({ kind, error: err });
         } catch (again) {
+          // Whether the change was saved is unknown: the shared registry snapshot is read again by the next screen that
+          // needs it (SA4 · FE-04).
+          registry.invalidate();
           setProblem({ kind, error: err, recheckError: again });
         }
       } finally {
@@ -471,10 +471,12 @@ function ChangeStatus(props: ChangeProps) {
 function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRefresh: () => void }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  // The Organisation Admin acknowledgement (SA3 · FE-03), given for the email entered; Appoint is sent only with it.
+  const [ackFor, setAckFor] = useState<string | null>(null);
   const a = useAction();
   const formId = useId();
   const result = a.result as { initial_admin_password?: string } | null;
-  const valid = name.trim().length >= 2 && /.+@.+\..+/.test(email.trim());
+  const valid = name.trim().length >= 2 && /.+@.+\..+/.test(email.trim()) && isAcknowledged(ackFor, email);
   // The answer carries the new admin's one-time password, shown only in this dialog, so while the request runs nothing
   // closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. Refs, as in ConfirmDialog
   // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened.
@@ -527,6 +529,7 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
             <Field label="Name" required><TextInput value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></Field>
             <Field label="Email" required><TextInput type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
           </div>
+          <AppointmentAcknowledgement organisation={org.legal_name} email={email} ackFor={ackFor} onAck={setAckFor} disabled={a.busy} />
         </form>
       )}
     </Modal>

@@ -5,15 +5,20 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Copy, Landmark, Plus, Search } from "lucide-react";
-import { ApiError, api, errText, useApi } from "@/lib/api";
+import { ApiError, api, errText } from "@/lib/api";
+import { appointmentFacts, acknowledgementLabel, isAcknowledged, normaliseEmail, plausibleEmail } from "@/lib/appointmentSafeguard";
 import { fmtDate } from "@/lib/format";
-import { NO_REGISTRY_FILTERS, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters } from "@/lib/platformAdmin";
 import {
-  Alert, Button, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody, THead,
-  Table, Td, TextInput, Th, Tr, buttonClasses,
+  NO_REGISTRY_FILTERS, filterRegistry, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters,
+} from "@/lib/platformAdmin";
+import { registryFigures } from "@/lib/registryFigures";
+import {
+  Alert, Button, Checkbox, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody,
+  THead, Table, Td, TextInput, Th, Tr, buttonClasses,
 } from "./ds";
 import { STATUS_ICON, STATUS_SURFACE, STATUS_TONE, type StatusKey } from "./ds/Status";
 import { CLASSIFICATION, ClassificationBadge, count, organisationItems, type QueueItem } from "./platformQueue";
+import { RegistryReadStamp, useRegistrySnapshot } from "./RegistrySnapshot";
 import { useAction, usePageTitle, useSortedRows } from "./ui";
 
 /* Super Admin: the customer-organisation registry (platform principal, ZA-TEN-001 WF-TEN-01 / ZA-IAM-001). The backend
@@ -21,9 +26,11 @@ import { useAction, usePageTitle, useSortedRows } from "./ui";
    (INV-14, IAM-REQ-024). The directory is Tenants & Entities (/organisations); one organisation's record is
    app/organisations/[id]/page.tsx, which uses the shared pieces exported here.
 
-   Reads, exactly as before: the whole registry (GET /platform/organisations) for the headline counts, and the filtered
-   registry (?status=&q=) only while a filter is applied. The status filter applies at once; the name search is sent
-   only when submitted. Sorting is done in the browser on the rows already read, so it never makes a request. The
+   Reads (SA4 · FE-04): the shared registry snapshot (components/RegistrySnapshot.tsx; GET /platform/organisations, read
+   once for every Super Admin screen and again on Refresh). The headline counts are the whole registry; the filters
+   (status, name search) are applied in the browser exactly as the API applies them, so a filtered view makes no second
+   read. The status filter applies at once; the name search applies when submitted. Sorting is done in the browser on the
+   rows already read, so it never makes a request. The
    applied filters live in the page's own address (?q=&status=, lib/platformAdmin.ts), so going back from an
    organisation's record returns to the same view and a filtered view can be bookmarked or shared; the page that renders
    the directory therefore needs a Suspense boundary (app/organisations/page.tsx). */
@@ -139,9 +146,13 @@ const SORTS: { key: SortKey; label: string; sortValue: (o: RegistryOrg) => strin
 export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title?: string } = {}) {
   const { setTitle } = usePageTitle();
   useEffect(() => { setTitle(title); return () => setTitle(""); }, [title, setTitle]);
-  // The headline counts read the whole registry; the list applies the server-side filters (GET
-  // /platform/organisations?status=&q=). The search text is sent only when submitted.
-  const orgs = useApi<RegistryOrg[]>("/platform/organisations", [], { keepOnFailure: false });
+  // SA4 · FE-04: the shared registry snapshot (components/RegistrySnapshot.tsx), read only if no Super Admin screen has
+  // read it yet. The headline counts are the whole registry (lib/registryFigures.ts, as on every screen); the list
+  // applies the filters in the browser exactly as the API would (filterRegistry), so a filtered view reads nothing more.
+  // The search text is applied only when submitted.
+  const snapshot = useRegistrySnapshot();
+  const { ensure } = snapshot;
+  useEffect(() => { void ensure(); }, [ensure]);
   const params = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
@@ -156,25 +167,29 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   const setQ = (v: string) => setFilters({ q: v, status });
   const setStatus = (v: string) => setFilters({ q, status: v as OrgStatus | "" });
   const query = registryQuery({ q, status });
-  const filtered = useApi<RegistryOrg[]>(query ? `/platform/organisations?${query}` : null, [], { keepOnFailure: false });
   const [open, setOpen] = useState(false);
-  const list = useMemo(() => orgs.data ?? [], [orgs.data]);
-  const shown = useMemo(() => (query ? filtered.data ?? [] : list), [query, filtered.data, list]);
-  const active = list.filter((o) => o.status === "ACTIVE").length;
+  // A failed read is shown as it always was (the list's error state with Try again), never as the earlier rows.
+  const rows = snapshot.error ? null : snapshot.data;
+  const list = useMemo(() => rows ?? [], [rows]);
+  const shown = useMemo(() => (query ? filterRegistry(list, { q, status }) : list), [query, list, q, status]);
+  const figures = useMemo(() => registryFigures(list), [list]);
   const flagged = useMemo(() => actionRequiredByOrganisation(shown), [shown]);
   const { sorted, sort, toggle } = useSortedRows(shown, SORTS);
   const dir = (key: SortKey) => (sort?.key === key ? sort.dir : null);
   const clear = () => { setText(""); setFilters(NO_REGISTRY_FILTERS); };
 
-  const firstLoad = orgs.loading && !orgs.data;
-  const loading = firstLoad || (!!query && filtered.loading && !filtered.data);
-  const failure = !orgs.data && orgs.error ? { error: orgs.error, retry: orgs.reload }
-    : query && !filtered.data && filtered.error ? { error: filtered.error, retry: filtered.reload } : null;
+  // Nothing read yet (or the first read in flight): the loading state, as before.
+  const loading = !rows && !snapshot.error;
+  const firstLoad = loading;
+  const failure = !rows && snapshot.error ? { error: snapshot.error, retry: () => void snapshot.refresh() } : null;
 
   return (
     <div className="space-y-6">
       <RegistryHeading kicker="Zoiko platform administration" title={title}
-        actions={<Button variant="primary" icon={Plus} onClick={() => setOpen(true)}>Create organisation</Button>}>
+        actions={<div className="flex flex-wrap items-center gap-x-4 gap-y-2 xl:justify-end">
+          <RegistryReadStamp snapshot={snapshot} />
+          <Button variant="primary" icon={Plus} onClick={() => setOpen(true)}>Create organisation</Button>
+        </div>}>
         <p>The customer organisations hosted on this cell: their status, legal entities, placement and Organisation Admins. You are not a member of any of them.</p>
       </RegistryHeading>
 
@@ -184,11 +199,12 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
       </RegistryScope>
 
       <ul aria-label="Registry summary" className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <li><KpiCard label="Organisations" icon={Building2} loading={firstLoad} value={orgs.data ? list.length : "—"} /></li>
-        <li><KpiCard label="Active" icon={CircleCheck} tone="verified" loading={firstLoad} value={orgs.data ? active : "—"} /></li>
-        <li><KpiCard label="Suspended" icon={CirclePause} tone={orgs.data && list.length - active ? "critical" : "neutral"} loading={firstLoad}
-          value={orgs.data ? list.length - active : "—"} /></li>
-        <li><KpiCard label="Legal entities" icon={Landmark} loading={firstLoad} value={orgs.data ? list.reduce((n, o) => n + o.entities.length, 0) : "—"} /></li>
+        <li><KpiCard label="Organisations" icon={Building2} loading={firstLoad} value={rows ? figures.organisations : "—"} /></li>
+        <li><KpiCard label="Active" icon={CircleCheck} tone="verified" loading={firstLoad} value={rows ? figures.byStatus.active : "—"} /></li>
+        {/* Organisations whose status is SUSPENDED (not every organisation that is not active): the same count as the Command Center. */}
+        <li><KpiCard label="Suspended" icon={CirclePause} tone={rows && figures.byStatus.suspended ? "critical" : "neutral"} loading={firstLoad}
+          value={rows ? figures.byStatus.suspended : "—"} /></li>
+        <li><KpiCard label="Legal entities" icon={Landmark} loading={firstLoad} value={rows ? figures.legalEntities : "—"} /></li>
       </ul>
 
       <RegistrySection title="Customer organisations"
@@ -267,7 +283,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
         </div>
       </RegistrySection>
 
-      {open && <CreateOrganisation onClose={() => setOpen(false)} onRefresh={() => { orgs.reload(); if (query) filtered.reload(); }} />}
+      {open && <CreateOrganisation onClose={() => setOpen(false)} onCreated={snapshot.apply} onUncertain={() => void snapshot.refresh()} />}
     </div>
   );
 }
@@ -377,14 +393,19 @@ export function unconfirmedReason(e: unknown): string {
 }
 
 /* ------------------------------------------------------------------------------------------- create organisation */
-function CreateOrganisation({ onClose, onRefresh }: { onClose: () => void; onRefresh: () => void }) {
+/** `onCreated`: the server's own record of the new organisation (the shared registry takes it, without the password, so
+ *  nothing is read again). `onUncertain`: an attempt whose outcome is unknown, so the registry is read again. */
+function CreateOrganisation({ onClose, onCreated, onUncertain }:
+  { onClose: () => void; onCreated: (record: RegistryOrg) => void; onUncertain: () => void }) {
   const [f, setF] = useState({ legal_name: "", entity_name: "", country: "", registration_ref: "", admin_name: "", admin_email: "" });
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  // The Organisation Admin acknowledgement (SA3 · FE-03), given for the admin email entered; creating also appoints them.
+  const [ackFor, setAckFor] = useState<string | null>(null);
   const a = useAction();
   const formId = useId();
   const created = a.result as (RegistryRecord & { initial_admin_password?: string }) | null;
   const ready = f.legal_name.trim().length >= 2 && f.entity_name.trim().length >= 2 && /^[A-Za-z]{2}$/.test(f.country.trim())
-    && f.admin_name.trim().length >= 2 && /.+@.+\..+/.test(f.admin_email.trim());
+    && f.admin_name.trim().length >= 2 && /.+@.+\..+/.test(f.admin_email.trim()) && isAcknowledged(ackFor, f.admin_email);
   // The answer to the create carries the admin's one-time password, shown only in this dialog, so while the request runs
   // nothing closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. A ref, as in ConfirmDialog
   // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened, and a second
@@ -395,7 +416,7 @@ function CreateOrganisation({ onClose, onRefresh }: { onClose: () => void; onRef
   const unconfirmed = useRef(false);
   const close = () => {
     if (busy.current) return;
-    if (unconfirmed.current) onRefresh();
+    if (unconfirmed.current) onUncertain();
     onClose();
   };
   const submit = (e: FormEvent) => {
@@ -404,15 +425,16 @@ function CreateOrganisation({ onClose, onRefresh }: { onClose: () => void; onRef
     busy.current = true;
     void a.run(async () => {
       try {
-        const r = await api("/platform/organisations", { method: "POST", json: {
+        // The new organisation's record (routers/platform.py `_detail`) with the admin's one-time password.
+        const r: RegistryRecord & { initial_admin_password?: string } = await api("/platform/organisations", { method: "POST", json: {
           legal_name: f.legal_name.trim(),
           entity: { legal_name: f.entity_name.trim(), country: f.country.trim().toUpperCase(), registration_ref: f.registration_ref.trim() || null },
           admin: { display_name: f.admin_name.trim(), email: f.admin_email.trim() },
         } });
-        onRefresh();  // the registry is read again behind this dialog, which stays open with the password
+        onCreated(r);  // the list behind this dialog, which stays open with the password, shows the new organisation at once
         return r;
       } catch (err) {
-        if (outcomeUnknown(err)) { unconfirmed.current = true; onRefresh(); }  // it may exist now: the list shows whether it does
+        if (outcomeUnknown(err)) { unconfirmed.current = true; onUncertain(); }  // it may exist now: the list shows whether it does
         throw err;
       } finally {
         busy.current = false;
@@ -455,9 +477,32 @@ function CreateOrganisation({ onClose, onRefresh }: { onClose: () => void; onRef
             <Field label="Organisation Admin name" required><TextInput value={f.admin_name} maxLength={120} onChange={set("admin_name")} /></Field>
             <Field label="Organisation Admin email" required><TextInput type="email" value={f.admin_email} onChange={set("admin_email")} /></Field>
           </div>
+          <AppointmentAcknowledgement organisation={f.legal_name.trim() || "the new organisation"} email={f.admin_email} ackFor={ackFor}
+            onAck={setAckFor} disabled={a.busy} />
         </form>
       )}
     </Modal>
+  );
+}
+
+/** What appointing an Organisation Admin means, and the acknowledgement Create organisation and Appoint Organisation
+ *  Admin require before they can be submitted (SA3 · FE-03; the wording is lib/appointmentSafeguard.ts). It is given for
+ *  the email address entered: changing the address withdraws it, and it can be given only once an address is entered.
+ *  An interim safeguard for SA1 finding S-01: it adds friction, not prevention, and the server does not record it. */
+export function AppointmentAcknowledgement({ organisation, email, ackFor, onAck, disabled = false }: {
+  organisation: string; email: string; ackFor: string | null; onAck: (ackFor: string | null) => void; disabled?: boolean;
+}) {
+  const entered = plausibleEmail(email);
+  return (
+    <div className="space-y-3">
+      <Alert tone="warning" title="Before you appoint an Organisation Admin">
+        <ul className="mt-1 list-disc space-y-1 pl-4">{appointmentFacts(organisation).map((fact) => <li key={fact}>{fact}</li>)}</ul>
+      </Alert>
+      <Checkbox checked={isAcknowledged(ackFor, email)} disabled={disabled || !entered}
+        onChange={(e) => onAck(e.target.checked ? normaliseEmail(email) : null)}
+        label={acknowledgementLabel(entered ? email.trim() : "")}
+        description={entered ? undefined : "Enter the admin's email address first."} />
+    </div>
   );
 }
 

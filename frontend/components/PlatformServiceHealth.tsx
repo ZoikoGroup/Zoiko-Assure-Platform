@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Boxes, CircleOff, Database, Globe2, History, Layers, Network, Plug, RefreshCw, Server, Timer, Workflow } from "lucide-react";
 import { ApiError, api, errText } from "@/lib/api";
+import { BUILD_ENV, readBuildStamp } from "@/lib/buildStamp";
 import { Button, Callout, DescriptionList, EmptyState, PLANES, PlaneBadge, Skeleton, StatusMark } from "./ds";
 import { STATUS_ICON, STATUS_TEXT, STATUS_TONE, type StatusKey } from "./ds/Status";
 import { fmtUtcSeconds } from "./platformQueue";
@@ -231,6 +232,8 @@ export function PlatformServiceHealth() {
         {!check ? <Loading /> : check.kind === "report" ? <Result check={check} /> : <Failure check={check} busy={busy} onRetry={() => void run()} />}
       </div>
 
+      <FrontendBuild />
+
       <NotCovered />
 
       <p className="max-w-4xl type-caption text-fg-muted">
@@ -417,6 +420,43 @@ function Failure({ check, busy, onRetry }: { check: Exclude<Check, Answered>; bu
       </p>
       <Button variant="secondary" size="sm" icon={RefreshCw} loading={busy} onClick={onRetry} className="mt-4">{busy ? "Checking…" : "Try again"}</Button>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------ frontend build */
+/** The build of this web application (SA4 · FE-08): what next.config.ts recorded when `next build` ran, read and checked
+ *  by lib/buildStamp.ts. No request: it is part of the build itself. The API reports no build or version of its own,
+ *  only its cell and dictionary version (above). */
+function FrontendBuild() {
+  const headingId = useId();
+  const stamp = readBuildStamp(BUILD_ENV);
+  const notRecorded = <span className="text-fg-muted">Not recorded</span>;
+  return (
+    <section aria-labelledby={headingId} className={PANEL}>
+      <h2 id={headingId} className={H2}>Frontend build</h2>
+      <p className="mt-1 max-w-3xl type-caption text-fg-muted">
+        The build of this web application, as recorded when it was built. It says nothing about the API, which reports no build of its own.
+      </p>
+      <div className="mt-4">
+        {stamp.kind === "development" ? (
+          <p className="type-secondary text-fg-secondary">
+            Development server: this page is served by <code className="type-code">next dev</code>, which is not a build, so there is no build stamp.
+            {stamp.version && <> Package version <code className="type-code">{stamp.version}</code>.</>}
+          </p>
+        ) : stamp.kind === "unknown" ? (
+          <p className="type-secondary text-fg-secondary">This build carries no build stamp.</p>
+        ) : (
+          <DescriptionList columns={2} items={[
+            ["Built", stamp.builtAt ? <time key="t" dateTime={stamp.builtAt} className="tabular-nums">{fmtUtcSeconds(stamp.builtAt)}</time> : notRecorded],
+            ["Source commit", stamp.commit ? <code key="c" className="type-code break-all">{stamp.commit}</code>
+              : <span key="c" className="text-fg-muted">Not recorded (no git information at build time)</span>],
+            ["Uncommitted changes at build time", stamp.uncommitted === null ? notRecorded
+              : stamp.uncommitted ? "Yes: the build includes changes not in that commit" : "None"],
+            ["Package version", stamp.version ? <code key="v" className="type-code">{stamp.version}</code> : notRecorded],
+          ]} />
+        )}
+      </div>
+    </section>
   );
 }
 

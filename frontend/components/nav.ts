@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 
 import SCREEN_ACCESS from "@/lib/screen-access.json";
+import { PLATFORM_RECORD_PATH, platformRouteAccess } from "@/lib/platformAccess";
 
 /** One navigation model for the sidebar, breadcrumbs and "Jump to" search.
  *  `for`: who can use the screen (default: tenant users only). Zoiko content staff and the platform Super Admin have no
@@ -228,7 +229,7 @@ export function orgSearchTargets(permissions?: readonly string[]): OrgSearchTarg
       }
     }
   }
-  return [...out.values(), ...EXTRA.map((e) => ({ ...e, terms: `${e.label} ${e.group}` }))];
+  return [...out.values(), ...extraFor("tenant").map((e) => ({ ...e, terms: `${e.label} ${e.group}` }))];
 }
 
 /** Detail routes whose section is not their URL prefix (the source-run and evaluation-trace detail pages). */
@@ -237,16 +238,23 @@ const DETAIL_PARENT: [RegExp, string][] = [
   [/^\/ipe\/(?!runs$)[^/]+$/, "/ipe/runs"],
 ];
 
-/** Screens reached from "Jump to" rather than the sidebar (the Design System also from the account menu). */
-const EXTRA = [
+/** Screens reached from "Jump to" rather than the sidebar (the Design System also from the account menu). `for`: who may
+ *  open the screen (default: everyone signed in). Super Admin Planes shows the platform control plane's patterns with
+ *  sample platform figures, so it is for Zoiko staff only (SA4 · FE-09): customer-organisation users are not offered it
+ *  and are refused it. */
+const STAFF: Persona[] = ["content", "platform"];
+const EXTRA: { href: string; label: string; group: string; for?: Persona[] }[] = [
   { href: "/admin/dictionary", label: "Controlled Dictionary", group: "Administration & Trust" },
   { href: "/design-system", label: "Design System & UI Kit", group: "Design Governance" },
   { href: "/design-system/components", label: "Design System Components", group: "Design Governance" },
   { href: "/design-system/flows", label: "High-Assurance Flows", group: "Design Governance" },
-  { href: "/design-system/super-admin", label: "Super Admin Planes", group: "Design Governance" },
+  { href: "/design-system/super-admin", label: "Super Admin Planes", group: "Design Governance", for: STAFF },
   { href: "/design-system/org-workspace", label: "Org Workspace", group: "Design Governance" },
   { href: "/design-system/brand-kit", label: "Icons & Brand Kit", group: "Design Governance" },
 ];
+/** The EXTRA screens a persona may open, without the `for` field (callers list them as plain page targets). */
+const extraFor = (persona: Persona) =>
+  EXTRA.filter((e) => (e.for ?? ALL).includes(persona)).map(({ href, label, group }) => ({ href, label, group }));
 
 /** Screens with their own full-page workspace chrome, shown without the application sidebar and header. They still
  *  require a signed-in session (the Shell checks it first); the Design Governance workspace holds no tenant data. */
@@ -254,15 +262,18 @@ export const isStandalone = (path: string) => path === "/design-system" || path.
 
 /** A customer organisation's registry record is platform administration, not part of the Super Admin's own
  *  dashboard: its breadcrumb reads "Platform administration › Tenants & Entities › <name>" (the list lives on
- *  "/organisations"). */
-const PLATFORM_DETAIL = /^\/organisations\/[^/]+$/;
+ *  "/organisations"). The pattern is lib/platformAccess.ts PLATFORM_RECORD_PATH, shared with the platform route rules. */
+const PLATFORM_DETAIL = PLATFORM_RECORD_PATH;
 
 export type RouteMeta = { group: string; item: { href: string; label: string }; isDetail: boolean };
 
 /** Where a path sits in the navigation: its group, its sidebar item, and whether it is a detail page below it. */
 export function routeMeta(path: string): RouteMeta | null {
   const extra = EXTRA.find((e) => e.href === path);
-  if (extra) return { group: extra.group, item: extra, isDetail: false };
+  if (extra) {
+    const { for: _who, ...item } = extra;  // the screen as before, without who may open it
+    return { group: extra.group, item, isDetail: false };
+  }
   if (PLATFORM_DETAIL.test(path)) return { group: "Platform administration", item: { href: "/organisations", label: "Tenants & Entities" }, isDetail: true };
   const parent = DETAIL_PARENT.find(([re]) => re.test(path))?.[1];
   const item = parent
@@ -293,12 +304,12 @@ export function canOpen(persona: Persona, path: string, permissions?: readonly s
   }
   const meta = routeMeta(path);
   if (!meta) return false;
-  return EXTRA.some((e) => e.href === meta.item.href) || navFor(persona, permissions).some((g) => g.items.some((i) => i.href === meta.item.href));
+  return extraFor(persona).some((e) => e.href === meta.item.href) || navFor(persona, permissions).some((g) => g.items.some((i) => i.href === meta.item.href));
 }
 
 /** Everything "Jump to" can reach for this persona (with `permissions`). */
 export function jumpTargets(persona: Persona, permissions?: readonly string[]) {
-  return [...navFor(persona, permissions).flatMap((g) => g.items.map(({ href, label }) => ({ href, label, group: g.group }))), ...EXTRA];
+  return [...navFor(persona, permissions).flatMap((g) => g.items.map(({ href, label }) => ({ href, label, group: g.group }))), ...extraFor(persona)];
 }
 
 /** The app's record pages: one record of a screen, by its ID (app/<screen>/[id]). Any other address below a screen
@@ -318,12 +329,16 @@ export type RouteAccess = "allowed" | "denied" | "server";
  *    shows Access denied when its read is refused). And any address that is not a known screen, so it still ends in the
  *    404 page.
  *  `platformScreens`: the Super Admin's own screens, most of which NAV does not list (components/PlatformShell.tsx), so
- *  canOpen alone would refuse the Super Admin there. */
+ *  canOpen alone would refuse the Super Admin there. Those and every organisation registry record are decided by the
+ *  shared platform rule (lib/platformAccess.ts platformRouteAccess), which each platform page applies again
+ *  (components/PlatformOnly.tsx). */
 export function routeAccess(persona: Persona, path: string, permissions: readonly string[] | undefined,
   platformScreens: ReadonlySet<string>): RouteAccess {
   if (path === "/" || path === "/login") return "allowed";  // every account's own home, and sign-in
-  if (platformScreens.has(path) || PLATFORM_DETAIL.test(path)) return persona === "platform" ? "allowed" : "denied";
-  if (EXTRA.some((e) => e.href === path)) return "allowed";
+  const platform = platformRouteAccess(persona, path, platformScreens);
+  if (platform) return platform;
+  const extra = EXTRA.find((e) => e.href === path);
+  if (extra) return (extra.for ?? ALL).includes(persona) ? "allowed" : "denied";  // FE-09: Super Admin Planes is staff-only
   const org = persona === "tenant" ? orgMatch(path) : null;  // organisation users: their own sidebar
   const meta = org ?? routeMeta(path);
   if (!meta) {

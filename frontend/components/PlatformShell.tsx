@@ -7,13 +7,15 @@ import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import {
   ArrowUpFromLine, Bell, Building2, ChevronDown, ClipboardCheck, Database, FileCheck2, FileCog, FileText, KeyRound, LayoutGrid, LogOut, Menu,
-  Palette, PanelLeftClose, PanelLeftOpen, ScrollText, Server, ShieldCheck, UserCog,
+  Palette, PanelLeftClose, PanelLeftOpen, ScrollText, Search, Server, ShieldCheck, UserCog,
 } from "lucide-react";
 import { useAuth } from "@/lib/actor";
+import { organisationSearch } from "@/lib/platformAdmin";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import { PLANES } from "./ds/Plane";
 import { jumpTargets, navFor, routeMeta } from "./nav";
-import { Logo, NavIcon, NavPending, ORG_FOCUS, OrgBreadcrumb } from "./Shell";
+import { RegistrySnapshotProvider } from "./RegistrySnapshot";
+import { ChangePassword, Logo, NavIcon, NavPending, ORG_FOCUS, OrgBreadcrumb } from "./Shell";
 import { ThemeToggle } from "./ThemeToggle";
 import { Drawer, Dropdown, DropdownItem, IconButton, Tooltip, usePageTitle } from "./ui";
 
@@ -68,6 +70,8 @@ function platformNav(permissions?: readonly string[]): Group[] {
 }
 
 type PageTarget = { href: string; label: string; group: string; terms: string };
+/** One result of the header search: a page, or the organisation search (SA4 · FE-10). `hint`: the page's sidebar group. */
+type SearchOption = { href: string; label: string; hint: string; organisations?: boolean };
 
 /** The pages the header search can open: every linked sidebar entry, under the sidebar's own name and group (so the
  *  platform screens that nav.ts does not list are found, and "/" is "Command Center"), then the other pages NAV offers
@@ -129,7 +133,10 @@ export function PlatformFrame({ path, synthetic, collapsed = false, onToggle, ch
       </Drawer>
       <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ${collapsed ? "lg:pl-16" : "lg:pl-[220px]"}`}>
         <PlatformHeader path={path} synthetic={synthetic} onMenu={() => setMobile(true)} />
-        <main id="main" key={me?.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6">{children}</main>
+        {/* The shared organisation-registry snapshot (SA4 · FE-04): one per signed-in account, kept across Super Admin pages. */}
+        <main id="main" key={me?.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6">
+          <RegistrySnapshotProvider>{children}</RegistrySnapshotProvider>
+        </main>
       </div>
     </div>
   );
@@ -225,11 +232,14 @@ function NavEntry({ item: { label, icon: Icon, href }, here, narrow }: { item: I
 }
 
 /** The account menu in the header, as the organisation header's: who is signed in, their roles, and that they belong to
- *  no customer organisation. */
+ *  no customer organisation. Change password opens the shared dialog (components/Shell.tsx ChangePassword,
+ *  POST /auth/password); it is the only way to replace a password from this chrome (SA2 · FE-02). */
 function AccountMenu() {
   const { me, logout } = useAuth();
   const c = workContext(me);
+  const [pw, setPw] = useState(false);
   return (
+    <>
     <Dropdown label={`Account menu, ${shortName(me?.display_name)}`} menuClassName="w-72"
       buttonClassName="flex items-center gap-2 rounded-md py-1 pl-1 pr-1.5 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400"
       button={<>
@@ -255,12 +265,15 @@ function AccountMenu() {
             <div className="text-[11px] text-slate-500">Not a member of any customer organisation</div>
           </div>
           <DropdownItem icon={UserCog} href="/admin/users" onClick={close}>My access & permissions</DropdownItem>
+          <DropdownItem icon={KeyRound} onClick={() => { close(); setPw(true); }}>Change password</DropdownItem>
           <DropdownItem icon={Palette} href="/design-system" onClick={close}>Design system &amp; UI kit</DropdownItem>
           <div className="my-1 border-t border-slate-100" />
           <DropdownItem icon={LogOut} danger onClick={logout}>Sign out</DropdownItem>
         </>
       )}
     </Dropdown>
+    {pw && <ChangePassword onClose={() => setPw(false)} />}
+    </>
   );
 }
 
@@ -297,32 +310,43 @@ function PlatformHeader({ path, synthetic, onMenu }: { path: string; synthetic: 
   // Jumps to the screens this account may open (navigation, not record search), so it says "pages".
   const targets = useMemo(() => pageTargets(me?.permissions), [me]);
   const hits = useMemo(() => (q ? targets.filter((i) => i.terms.toLowerCase().includes(q.toLowerCase())).slice(0, 7) : []), [q, targets]);
+  // SA4 · FE-10: after the pages, "Search organisations for …" hands the text to Tenants & Entities (?q=), whose own
+  // name search applies it (to the shared registry read). The header itself reads nothing. Offered only for text that
+  // is a search (not blank) and when this account has the registry screen.
+  const orgSearch = useMemo(() => (targets.some((t) => t.href === "/organisations") ? organisationSearch(q) : null), [q, targets]);
+  const options = useMemo<SearchOption[]>(() => [
+    ...hits.map(({ href, label, group }) => ({ href, label, hint: group })),
+    ...(orgSearch ? [{ href: orgSearch.href, label: `Search organisations for “${orgSearch.q}”`, hint: "Tenants & Entities", organisations: true }] : []),
+  ], [hits, orgSearch]);
   // A combobox with a list popup (WAI-ARIA APG): focus stays in the field and the highlighted result is referenced by
-  // aria-activedescendant. The popup shows the matches, or says there are none.
+  // aria-activedescendant. The popup shows the matches (or says no page matches) and the organisation search.
   const shown = open && q !== "";
-  const expanded = shown && hits.length > 0;
-  const current = expanded && active < hits.length ? active : -1;
+  const expanded = shown && options.length > 0;
+  const current = expanded && active < options.length ? active : -1;
   const optionId = (i: number) => `${listId}-option-${i}`;
   const reset = () => { setQ(""); setOpen(false); setActive(-1); };
 
   // The number of matches is announced once typing pauses, and only when it changes, not on every keystroke.
+  const offersOrgSearch = !!orgSearch;
   useEffect(() => {
     if (!shown) { setSaid(""); return; }
-    const t = setTimeout(() => setSaid(hits.length ? `${hits.length} matching page${hits.length === 1 ? "" : "s"}` : "No matching pages"), 600);
+    const pages = hits.length ? `${hits.length} matching page${hits.length === 1 ? "" : "s"}` : "No matching pages";
+    const t = setTimeout(() => setSaid(offersOrgSearch ? `${pages}, and an organisation search` : pages), 600);
     return () => clearTimeout(t);
-  }, [shown, hits.length]);
+  }, [shown, hits.length, offersOrgSearch]);
 
   const onSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      if (!hits.length) return;  // nothing to move through: the keys keep their usual caret behaviour
+      if (!options.length) return;  // nothing to move through: the keys keep their usual caret behaviour
       e.preventDefault();
       const down = e.key === "ArrowDown";
-      if (!expanded) { setOpen(true); setActive(e.altKey ? -1 : down ? 0 : hits.length - 1); return; }
-      setActive(down ? (current + 1) % hits.length : current <= 0 ? hits.length - 1 : current - 1);
+      if (!expanded) { setOpen(true); setActive(e.altKey ? -1 : down ? 0 : options.length - 1); return; }
+      setActive(down ? (current + 1) % options.length : current <= 0 ? options.length - 1 : current - 1);
     } else if (e.key === "Enter") {
-      // The highlighted result, or else the first match, as before.
-      const target = hits[current >= 0 ? current : 0];
+      // The highlighted result, or else the first one: the first matching page, as before, or the organisation search
+      // when no page matches.
+      const target = options[current >= 0 ? current : 0];
       if (target) { e.preventDefault(); reset(); router.push(target.href); }
     } else if (e.key === "Escape") {
       // The first Escape closes the popup and keeps the text; the next clears the text.
@@ -354,24 +378,29 @@ function PlatformHeader({ path, synthetic, onMenu }: { path: string; synthetic: 
             onFocus={() => setOpen(true)} onBlur={() => { setOpen(false); setActive(-1); }}
             role="combobox" aria-autocomplete="list" aria-expanded={expanded} aria-controls={listId}
             aria-activedescendant={current >= 0 ? optionId(current) : undefined} autoComplete="off"
-            placeholder="Search pages…" aria-label="Search Super Admin pages" aria-keyshortcuts="/ Control+K Meta+K"
+            placeholder="Search pages…" aria-label="Search Super Admin pages, or organisations by name" aria-keyshortcuts="/ Control+K Meta+K"
             className={`w-52 rounded-md border border-transparent bg-transparent py-1.5 pl-2.5 pr-2.5 text-[14px] text-slate-900 transition-colors placeholder:text-slate-500 hover:border-slate-200 focus:border-navy-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-navy-100 xl:w-72 ${q ? "" : "xl:pr-16"}`} />
           {!q && <kbd aria-hidden className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 font-sans text-[13px] text-slate-500 xl:block">/ {mac ? "⌘K" : "Ctrl K"}</kbd>}
-          {/* Pressing on a result must not blur the field first (which would close the popup before the click lands). */}
-          <div id={listId} role="listbox" aria-label="Matching pages" hidden={!expanded} onMouseDown={(e) => e.preventDefault()}
-            className={`${POPUP} py-1`}>
-            {expanded && hits.map(({ href, label, group }, i) => (
-              <Link key={href} href={href} id={optionId(i)} role="option" aria-selected={i === current} tabIndex={-1} onClick={reset}
-                className={`flex items-center justify-between gap-2 px-3 py-1.5 text-[13px] text-slate-700 hover:bg-slate-50 ${i === current ? "bg-slate-100 text-slate-900 outline-2 -outline-offset-2 outline-focus" : ""}`}>
-                {label}<span className="sr-only">, </span><span className="shrink-0 text-[11px] text-slate-500">{group}</span>
-              </Link>
-            ))}
+          {/* Pressing on a result must not blur the field first (which would close the popup before the click lands). The
+              note that no page matches sits above the list, outside it (a listbox holds options only). */}
+          <div hidden={!shown} onMouseDown={(e) => e.preventDefault()} className={POPUP}>
+            {shown && hits.length === 0 && (
+              <p className={`px-3 pt-2 text-[13px] text-slate-600 ${options.length ? "pb-1" : "pb-2"}`}>
+                No pages match <span className="font-semibold text-slate-900">“{q}”</span>.
+              </p>
+            )}
+            <div id={listId} role="listbox" aria-label="Search results" hidden={!expanded} className="py-1">
+              {expanded && options.map(({ href, label, hint, organisations }, i) => (
+                <Link key={href} href={href} id={optionId(i)} role="option" aria-selected={i === current} tabIndex={-1} onClick={reset}
+                  className={`flex items-center justify-between gap-2 px-3 py-1.5 text-[13px] text-slate-700 hover:bg-slate-50 ${organisations && hits.length ? "border-t border-slate-100" : ""} ${i === current ? "bg-slate-100 text-slate-900 outline-2 -outline-offset-2 outline-focus" : ""}`}>
+                  {organisations
+                    ? <span className="flex min-w-0 items-start gap-1.5"><Search size={13} aria-hidden className="mt-0.5 shrink-0 text-slate-500" /><span className="line-clamp-2 [overflow-wrap:anywhere]">{label}</span></span>
+                    : label}
+                  <span className="sr-only">, </span><span className="shrink-0 text-[11px] text-slate-500">{hint}</span>
+                </Link>
+              ))}
+            </div>
           </div>
-          {shown && hits.length === 0 && (
-            <p onMouseDown={(e) => e.preventDefault()} className={`${POPUP} px-3 py-2 text-[13px] text-slate-600`}>
-              No pages match <span className="font-semibold text-slate-900">“{q}”</span>.
-            </p>
-          )}
           <p role="status" aria-live="polite" className="sr-only">{said}</p>
         </div>
 
