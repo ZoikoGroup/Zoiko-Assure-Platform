@@ -71,15 +71,15 @@ def test_source_mapping_required():
 
 
 def test_decision_table_first_match_and_blank_prohibited():
-    _, issues = rules.compile_decision_table({"table_mode": "FIRST_MATCH", "columns": [{"column_id": "c", "fact": "a", "value_type": "BOOLEAN"}],
+    _, issues = rules.compile_decision_table({"table_mode": "FIRST_MATCH", "columns": [{"column_id": "c", "fact": "a", "operator": "EQ", "value_type": "BOOLEAN"}],
                                               "rows": [{"row_id": "R1", "cells": {"c": None}, "source_mappings": ["s"]}]})
     codes_ = {i["code"] for i in issues}
     assert "RUL_PROHIBITED_CONSTRUCT" in codes_ and "RUL_DECISION_CELL_BLANK" in codes_
 
 
 def test_single_match_invariant_breach_is_error_not_uncertain():
-    table = {"table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c1", "fact": "a", "value_type": "BOOLEAN"},
-                                                                {"column_id": "c2", "fact": "b", "value_type": "BOOLEAN"}],
+    table = {"table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c1", "fact": "a", "operator": "EQ", "value_type": "BOOLEAN"},
+                                                                {"column_id": "c2", "fact": "b", "operator": "EQ", "value_type": "BOOLEAN"}],
              "rows": [{"row_id": "R1", "cells": {"c1": True, "c2": "ANY"}, "source_mappings": ["s"]},
                       {"row_id": "R2", "cells": {"c1": "ANY", "c2": True}, "source_mappings": ["s"]}]}
     ast, issues = rules.compile_decision_table(table)

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_rule_integrity import _tampered
 
 TAG = secrets.token_hex(3).upper()
@@ -163,7 +163,8 @@ def world(client):
     assert S["E1"]["outcome"] == "APPLIES"
     det_lineage = S["E1"]["current_determination"]["lineage_id"]
     adopt = client.post(f"/api/applicability/determinations/{det_lineage}/attest", headers=H(cco),
-                        json={"decision": "ADOPT", "authority_basis": "Board resolution HPI-1"})
+                        json={"decision": "ADOPT", "authority_basis": "Board resolution HPI-1",
+                              **attest_pins(client, H(cco), det_lineage)})
     assert adopt.status_code == 200, adopt.text
     S["adopt"] = adopt.json()
     S["lineage"] = S["adopt"]["obligation"]["lineage_id"]
@@ -189,7 +190,8 @@ def world(client):
     S["E2"] = _evaluate(client, cco, sid, S["odef"])
     assert S["E2"]["outcome"] == "DOES_NOT_APPLY" and S["E2"]["current_determination"]["needs_review"] is True
     close = client.post(f"/api/applicability/determinations/{det_lineage}/attest", headers=H(cco),
-                        json={"decision": "ADOPT", "authority_basis": "Board review of correction HPI-2"})
+                        json={"decision": "ADOPT", "authority_basis": "Board review of correction HPI-2",
+                              **attest_pins(client, H(cco), det_lineage)})
     assert close.status_code == 200, close.text
     S["close"] = close.json()
 

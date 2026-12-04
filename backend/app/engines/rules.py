@@ -274,8 +274,9 @@ DECISION_TABLE_SET_REF_KEYS = frozenset({"set_version_id"})  # a set-reference c
 def decision_table_shape_problems(table: Any) -> list[dict]:
     """Structural problems that stop a decision table from being compiled at all: the table is an object, ``columns``
     a list of objects each with a string ``column_id`` and ``fact``, ``rows`` a list of objects whose ``cells`` (if
-    present) is an object and whose ``row_id`` is a string, and no object carries a key its level does not define
-    (_unknown_key_problems). Reported as RUL_SCHEMA_INVALID, never raised."""
+    present) is an object and whose ``row_id`` is a string, no object carries a key its level does not define
+    (_unknown_key_problems), and every column states its operator and expected type (_implicit_column_problems).
+    Reported as RUL_SCHEMA_INVALID, never raised."""
     if not isinstance(table, dict):
         return [_issue("RUL_SCHEMA_INVALID", "decision_table must be an object.")]
     issues = []
@@ -288,7 +289,24 @@ def decision_table_shape_problems(table: Any) -> list[dict]:
             for r in rows):
         issues.append(_issue("RUL_SCHEMA_INVALID", "rows must be a list of objects with a string row_id and an object "
                                                    "of cells."))
-    return issues + _unknown_key_problems(table)
+    return issues + _unknown_key_problems(table) + _implicit_column_problems(table)
+
+
+def _implicit_column_problems(table: dict) -> list[dict]:
+    """ZA-RUL-001 §07 input_columns: "Each column has explicit operator and expected type". A column without an operator
+    was compiled as EQ and one without a value_type as ENUM, with no issue: an author who meant {"operator": "GTE"} and
+    left it out got an equality rule (RUL-INV-10: no semantic loss between the authoring view and the AST). One
+    RUL_SCHEMA_INVALID per missing key, columns in table order, operator before value_type. A value that is present is
+    checked where it always was (validate: operators, literal types)."""
+    issues = []
+    cols = table.get("columns")
+    for col in cols if isinstance(cols, list) else ():
+        if isinstance(col, dict):
+            issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table column {col.get('column_id')} has no explicit {k}; "
+                                                    "every input column states its operator and expected type "
+                                                    "(ZA-RUL-001 §07).")
+                       for k in ("operator", "value_type") if k not in col]
+    return issues
 
 
 def _unknown_key_problems(table: dict) -> list[dict]:

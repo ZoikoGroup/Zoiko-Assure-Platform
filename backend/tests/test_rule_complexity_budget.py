@@ -189,7 +189,7 @@ def test_runtime_table_limits_match_the_compiler(monkeypatch, limit):
     cols = SPEC_LIMITS[limit] + 1 if limit == "max_conditions_per_row" else 1
     rows = SPEC_LIMITS[limit] + 1 if limit == "max_table_rows" else 1
     spec = {"decision_table_id": "dt", "table_mode": "ANY_MATCH", "source_mappings": ["sm_dt"],
-            "columns": [{"column_id": f"c{j}", "fact": "f.e", "operator": "EQ"} for j in range(cols)],
+            "columns": [{"column_id": f"c{j}", "fact": "f.e", "operator": "EQ", "value_type": "ENUM"} for j in range(cols)],
             "rows": [{"row_id": f"r{i}", "cells": {f"c{j}": f"V{i}" for j in range(cols)}, "source_mappings": ["s"]}
                      for i in range(rows)]}
     ast, issues = rules.compile_decision_table(spec)

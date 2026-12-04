@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3)
 TA, TB = f"tenant-fci-a-{TAG}", f"tenant-fci-b-{TAG}"
@@ -178,7 +178,8 @@ def world(client):
     S["ev"][("other", A, "now")] = _evaluate(client, CCO_B, S["other"], S["odef"][A], NOW)["evaluation_id"]
     lineage = adopted["current_determination"]["lineage_id"]
     r = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO_A),
-                    json={"decision": "ADOPT", "authority_basis": "Board resolution (impact probe)"})
+                    json={"decision": "ADOPT", "authority_basis": "Board resolution (impact probe)",
+                          **attest_pins(client, H(CCO_A), lineage)})
     assert r.status_code == 200, r.text
     S["adopted"] = r.json()
     S["ev"][("adopt", A, "now")] = adopted["evaluation_id"]
@@ -577,7 +578,8 @@ def test_records_written_after_the_echoed_watermark_are_not_in_the_answer(client
     known = _watermark()
     # ---- recorded after the watermark
     adopted = _ok(client.post(f"/api/applicability/determinations/{d1['lineage_id']}/attest", headers=H(CCO_A),
-                              json={"decision": "ADOPT", "authority_basis": "Board resolution (late probe)"}))
+                              json={"decision": "ADOPT", "authority_basis": "Board resolution (late probe)",
+                                    **attest_pins(client, H(CCO_A), d1["lineage_id"])}))
     corrected = _write(client, CCO_A, sid, F, False, ago(100), change_kind="CORRECTION", reason="late correction")
     late = f"FCI_{TAG.upper()}_LATE"
     S["odef"][late] = _publish(client, late, [F], S["requirement"], S["src"])

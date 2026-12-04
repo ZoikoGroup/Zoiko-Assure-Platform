@@ -32,7 +32,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import delete, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -172,8 +172,12 @@ def _evaluate(sid, odef=None):
 
 
 def _attest(lineage, **extra):
+    """An attestation of the revision the module's CCO reads as current, pinned with the evaluation it rests on (both
+    required); `extra` may name other pins. An actor that cannot read the lineage still sends a well-formed request,
+    which the server refuses itself."""
+    pins = {} if {"revision_id", "evaluation_id"} <= extra.keys() else attest_pins(S["client"], H(CCO), lineage)
     return S["client"].post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                            json={"decision": "ADOPT", "authority_basis": "Board delegation SUI", **extra})
+                            json={"decision": "ADOPT", "authority_basis": "Board delegation SUI", **pins, **extra})
 
 
 def _proposed(name) -> dict:

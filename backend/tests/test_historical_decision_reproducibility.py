@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_rule_integrity import _tampered
 
 TAG = secrets.token_hex(3).upper()
@@ -163,7 +163,8 @@ def world(client):
     # Org A CCO attests determination (decision: ADOPT)
     lineage = ev1["current_determination"]["lineage_id"]
     att_res = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(cco_a),
-                          json={"decision": "ADOPT", "authority_basis": "Board resolution 2025-01"}).json()
+                          json={"decision": "ADOPT", "authority_basis": "Board resolution 2025-01",
+                                **attest_pins(client, H(cco_a), lineage)}).json()
     S["det1"] = att_res["determination"]
     S["att1"] = att_res["attestation"]
     S["obl1"] = att_res["obligation"]
@@ -331,7 +332,8 @@ def test_re_evaluation_after_correction_and_decision_closure(client, world):
 
     # 3. CCO acknowledges non-applicability and attests decision
     close_att = client.post(f"/api/applicability/determinations/{det_rev['lineage_id']}/attest", headers=H(cco_a),
-                            json={"decision": "ADOPT", "authority_basis": "Board review of correction r2"}).json()
+                            json={"decision": "ADOPT", "authority_basis": "Board review of correction r2",
+                                  **attest_pins(client, H(cco_a), det_rev["lineage_id"])}).json()
     close_seq = close_att["determination"]["record_from_seq"]
 
     # 4. Obligation is closed; active revision lifecycle is CLOSED

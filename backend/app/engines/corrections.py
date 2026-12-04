@@ -136,6 +136,19 @@ def _visible(model, seq: int):
     return (model.record_from_seq <= seq) & ((model.record_to_seq.is_(None)) | (model.record_to_seq > seq))
 
 
+def _newest_knowledge(evs) -> dict[tuple, ApplicabilityEvaluation]:
+    """Per (subject, obligation definition), the evaluation made with the newest knowledge among ``evs``: the highest
+    record cutoff, then the highest record_seq, exactly as engines/applicability.latest_evaluation chooses it for the
+    determination, the fact-change and rule-publication impacts and the dashboard (each persisted evaluation takes its own
+    record_seq, so there is no tie; evaluation_id, this report's record-order key, only makes the choice total). An
+    evaluation requested later at an earlier record cutoff is what Assure knew then (ZA-TIM-001 §01 AS_KNOWN_THEN;
+    TIM-REQ-006), never the current conclusion WF-TIM-03 materiality is about."""
+    out: dict[tuple, ApplicabilityEvaluation] = {}
+    for e in sorted(evs, key=lambda e: (e.record_cutoff_seq, e.record_seq, e.evaluation_id)):
+        out[(e.subject_id, e.obligation_definition_id)] = e
+    return out
+
+
 def tenant_impact(db, *, tenant_id: str, release: ContentRelease, as_of_seq: int) -> dict:
     """The organisation's impact report for ``release`` as known at record sequence ``as_of_seq``. Read-only."""
     scope, problems = release_scope(db, release)
@@ -151,12 +164,7 @@ def tenant_impact(db, *, tenant_id: str, release: ContentRelease, as_of_seq: int
             .order_by(ApplicabilityEvaluation.record_seq, ApplicabilityEvaluation.evaluation_id)).scalars().all()
 
     prior_evs, new_evs = evaluations(prior_ids), evaluations(new_ids)
-    latest_new: dict[tuple, ApplicabilityEvaluation] = {}
-    for e in new_evs:
-        latest_new[(e.subject_id, e.obligation_definition_id)] = e
-    latest_prior: dict[tuple, ApplicabilityEvaluation] = {}
-    for e in prior_evs:
-        latest_prior[(e.subject_id, e.obligation_definition_id)] = e
+    latest_prior, latest_new = _newest_knowledge(prior_evs), _newest_knowledge(new_evs)
 
     subjects = []
     for (sid, odef_id), pe in sorted(latest_prior.items()):

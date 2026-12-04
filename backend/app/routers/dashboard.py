@@ -10,7 +10,7 @@ from ..engines import evidence as evd
 from ..models import (ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot, ConnectorDefinition,
                       EvidenceArtifact, FactRequest, Issue, LegalEntity, ObligationDefinition, ObligationInstance,
                       ObligationOccurrence, OutboxEvent, Subject, TenantLedgerHead, TestRun)
-from ..platform import current_watermark, ensure_utc
+from ..platform import current_watermark, ensure_utc, utc_instants
 from ..security import DOSSIER_READ, Ctx, authorize
 
 router = APIRouter()
@@ -73,7 +73,7 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         select(ObligationOccurrence.obligation_lineage_id, ObligationOccurrence.due_at)
         .where(ObligationOccurrence.tenant_id == t, ObligationOccurrence.fulfilled_at.is_(None))).all()
         if lineage in adopted_lineages]
-    return {
+    return utc_instants({  # every instant on the wire as a UTC instant with "Z" (ZA-API-001 §03)
         # ZA-TIM-001 §03 / §16: the operational dashboard answers "What is the current obligation state?" in the CURRENT
         # perspective (valid_at now, known_at the latest committed watermark), echoing both resolved values and the
         # perspective; each derived state names its own source and its coordinates in `provenance`.
@@ -97,7 +97,7 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         **_trends(db, t, arts, obls, latest, evaluations),
         "language_note": "Assure reports evidential states against named requirement versions and periods — never an unqualified compliance claim.",
         "provenance": _provenance(obls, latest, evaluations),
-    }
+    })
 
 
 def _provenance(obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot], evaluations: list) -> dict:

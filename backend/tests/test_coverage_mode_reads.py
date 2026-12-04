@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3)
 TA, TB = f"tenant-cmr-a-{TAG}", f"tenant-cmr-b-{TAG}"
@@ -109,7 +109,8 @@ def _applies(client, sid: str, cco: str, odefs: list[str], adopt: bool) -> dict:
         out[odef] = ev["evaluation_id"]
         if adopt:
             r = client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                            headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation"})
+                            headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation", **attest_pins(
+                                client, H(cco), ev["current_determination"]["lineage_id"])})
             assert r.status_code == 200, r.text
     return out
 

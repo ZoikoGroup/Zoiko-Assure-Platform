@@ -387,7 +387,7 @@ def test_the_ast_proof_is_the_compilers_and_a_compiled_table_is_not_reported_twi
 
     def table(b):
         return {"table_mode": "SINGLE_MATCH_VALIDATED", "decision_table_id": "dt",
-                "columns": [{"column_id": "c_n", "fact": "n", "value_type": "INTEGER"},
+                "columns": [{"column_id": "c_n", "fact": "n", "value_type": "INTEGER", "operator": "EQ"},
                             {"column_id": "c_t", "fact": "t", "value_type": "DECIMAL", "operator": "GTE"}],
                 "rows": [{"row_id": "r1", "cells": {"c_n": 1, "c_t": "ANY"}, "source_mappings": ["s"]},
                          {"row_id": "r2", "cells": {"c_n": b, "c_t": "5"}, "source_mappings": ["s"]}]}
@@ -402,7 +402,8 @@ def test_an_invalid_literal_is_refused_by_type_checking_exactly_as_in_a_compiled
     is not coerced, so it reads as distinct from 2 in a compiled table and in AST alike, and neither reports an overlap.
     The rule still cannot pass: validation refuses the literal itself (RUL_TYPE_MISMATCH)."""
     from app.engines import rules
-    table = {"table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c", "fact": "n", "value_type": "INTEGER"}],
+    table = {"table_mode": "SINGLE_MATCH_VALIDATED",
+             "columns": [{"column_id": "c", "fact": "n", "value_type": "INTEGER", "operator": "EQ"}],
              "rows": [{"row_id": "r1", "cells": {"c": "01"}, "source_mappings": ["s"]},
                       {"row_id": "r2", "cells": {"c": 2}, "source_mappings": ["s"]}]}
     compiled, issues = rules.compile_decision_table(table)

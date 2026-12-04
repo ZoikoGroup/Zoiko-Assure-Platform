@@ -17,7 +17,7 @@ from sqlalchemy import select
 
 from .. import iam
 from ..db import capability
-from ..models import Actor, AuthSession, RoleAssignment, RoleAssignmentEvent
+from ..models import ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, Actor, AuthSession, RoleAssignment, RoleAssignmentEvent
 from ..platform import audit, ensure_utc, to_dict
 from ..security import ROLE_PERMISSIONS, Ctx, Requirement, authenticated, authorize
 
@@ -108,6 +108,48 @@ def revoke(assignment_id: str, body: RevokeIn, ctx: Ctx = Depends(authorize(*ROL
     a = iam.revoke_role(ctx, assignment_id, body.reason)
     ctx.db.commit()
     return iam.assignment_view(a)
+
+
+# ---------------------------------------------------------------- accounts (SA5 BE-02)
+# SA1 BE-02: "a tenant equivalent for security admins", permission manage_role_assignments (TENANT_SECURITY_ADMIN).
+ACCOUNT_ADMIN = ("manage_role_assignments",)
+
+
+class AccountStatusIn(BaseModel):
+    # Trimmed before the length check: a blank or space-padded reason is not a mandatory reason (SA1 BE-02).
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def _account_view(p: Actor, revoked: int) -> dict:
+    # The account's identity and status only: a security administrator holds no business read (ZA-IAM-001 §08).
+    return {"principal_id": p.actor_id, "display_name": p.display_name, "actor_type": p.actor_type,
+            "tenant_id": p.tenant_id, "status": p.status, "sessions_revoked": revoked}
+
+
+@router.post("/principals/{principal_id}/deactivate")
+def deactivate_principal(principal_id: str, body: AccountStatusIn,
+                         ctx: Ctx = Depends(authorize(*ACCOUNT_ADMIN, human=True))):
+    """SA5 BE-02: deactivate an account of the caller's organisation. Its sessions are revoked at once and it is refused
+    at sign-in and on every request until reactivated (app/iam.py set_account_status). Not the caller's own account,
+    and not one holding a role the caller could not revoke (app/iam.py account_target)."""
+    p = iam.account_target(ctx, principal_id)
+    revoked = iam.set_account_status(ctx.db, p, ACCOUNT_DEACTIVATED, actor=ctx.actor, tenant_id=ctx.tenant,
+                                     reason=body.reason, authority=list(ctx.authority))
+    ctx.db.commit()
+    return _account_view(p, revoked)
+
+
+@router.post("/principals/{principal_id}/reactivate")
+def reactivate_principal(principal_id: str, body: AccountStatusIn,
+                         ctx: Ctx = Depends(authorize(*ACCOUNT_ADMIN, human=True))):
+    """SA5 BE-02: reactivate a deactivated account of the caller's organisation. The status only: no session is
+    restored and its role assignments are as they were."""
+    p = iam.account_target(ctx, principal_id)
+    iam.set_account_status(ctx.db, p, ACCOUNT_ACTIVE, actor=ctx.actor, tenant_id=ctx.tenant, reason=body.reason,
+                           authority=list(ctx.authority))
+    ctx.db.commit()
+    return _account_view(p, 0)
 
 
 # ---------------------------------------------------------------- sessions (ZA-IAM-001 §05, §23; WF-IAM-01)

@@ -23,7 +23,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -154,7 +154,10 @@ def _post(lineage, path, body, key=None):
 
 
 def _attest(lineage, decision="ADOPT", key=None, **extra):
-    return _post(lineage, "attest", {"decision": decision, "authority_basis": BASIS, **extra}, key)
+    """An attestation of the revision the caller reads as current, pinned with its evaluation (both required); `extra`
+    may name other pins."""
+    pins = {} if {"revision_id", "evaluation_id"} <= extra.keys() else attest_pins(S["client"], H(CCO), lineage)
+    return _post(lineage, "attest", {"decision": decision, "authority_basis": BASIS, **pins, **extra}, key)
 
 
 def _challenge(lineage, key=None, cls="FACT_WRONG", detail="The entity type is wrong"):
@@ -217,41 +220,60 @@ def test_every_attestation_and_challenge_refusal_keeps_its_status_and_shape(clie
         return lambda x: x.status_code == 422 and isinstance(x.json()["detail"], list) and \
             any(field in e["loc"] for e in x.json()["detail"])
     transition = ("from_state", "decision", "message")
+    # Every attest request names the revision and evaluation its caller reads as current (both required), so each
+    # refusal below is the one that request meets; the cases at the end are the pins' own refusals.
+    pins = {lin: attest_pins(client, H(CCO), lin) for lin in (p, r, j, a, n["lineage"], u["lineage"])}
+    nowhere = {"revision_id": "no-such-revision", "evaluation_id": "no-such-evaluation"}
+
+    def body(lineage, **kw):
+        return {"decision": "ADOPT", "authority_basis": BASIS, **pins.get(lineage, nowhere), **kw}
+
+    def without(b, key):
+        return {k: v for k, v in b.items() if k != key}
     cases = [
         # coded refusals (codes this API introduced; none is in ZA-APP-001 §12 or ZA-API-001)
-        ((p, "attest", {"decision": "REJECT", "authority_basis": BASIS, "reason": "No"}), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
-        ((a, "attest", {"decision": "ADOPT", "authority_basis": BASIS}), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
-        ((j, "attest", {"decision": "ADOPT", "authority_basis": BASIS}), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
-        ((p, "attest", {"decision": "ADOPT", "authority_basis": BASIS, "revision_id": "not-the-current-revision"}),
+        ((p, "attest", body(p, decision="REJECT", reason="No")), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
+        ((a, "attest", body(a)), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
+        ((j, "attest", body(j)), coded(409, "DETERMINATION_TRANSITION_NOT_PERMITTED", *transition)),
+        ((p, "attest", body(p, revision_id="not-the-current-revision")),
          coded(409, "STALE_DETERMINATION_REVISION", "current_revision_id", "message")),
-        ((p, "attest", {"decision": "ADOPT", "authority_basis": BASIS, "evaluation_id": "not-the-evaluation"}),
+        ((p, "attest", body(p, evaluation_id="not-the-evaluation")),
          coded(409, "STALE_EVALUATION", "evaluation_id", "message")),
         ((p, "challenge", {"challenge_class": "NOPE", "detail": "x"}), coded(422, "CHALLENGE_CLASS_INVALID", "allowed")),
         ((p, "challenge", {"challenge_class": "FACT_WRONG", "detail": "   "}), coded(422, "CHALLENGE_DETAIL_REQUIRED", "message")),
         # uncoded refusals: a sentence as `detail` (no approved code exists)
-        ((n["lineage"], "attest", {"decision": "ADOPT", "authority_basis": BASIS}),
+        ((n["lineage"], "attest", body(n["lineage"])),
          sentence(409, "A newer evaluation exists; re-review before attesting")),
-        ((u["lineage"], "attest", {"decision": "ADOPT", "authority_basis": BASIS}),
+        ((u["lineage"], "attest", body(u["lineage"])),
          sentence(409, "UNCERTAIN cannot be adopted (DOM-INV-03); resolve facts first")),
-        ((r, "attest", {"decision": "REJECT", "authority_basis": BASIS}), sentence(422, "Rejection reason is mandatory")),
-        ((r, "attest", {"decision": "REJECT", "authority_basis": BASIS, "reason": "  "}), sentence(422, "Rejection reason is mandatory")),
-        ((p, "attest", {"decision": "ADOPT", "authority_basis": "   "}),
+        ((r, "attest", body(r, decision="REJECT")), sentence(422, "Rejection reason is mandatory")),
+        ((r, "attest", body(r, decision="REJECT", reason="  ")), sentence(422, "Rejection reason is mandatory")),
+        ((p, "attest", body(p, authority_basis="   ")),
          sentence(422, "authority_basis is required (APP §13: named actor, authority basis, exact revision)")),
-        ((p, "attest", {"decision": "REVOKE", "authority_basis": BASIS}), sentence(422, "decision must be ADOPT or REJECT")),
-        (("no-such-lineage", "attest", {"decision": "ADOPT", "authority_basis": BASIS}), sentence(404, "Determination not found")),
+        ((p, "attest", body(p, decision="REVOKE")), sentence(422, "decision must be ADOPT or REJECT")),
+        (("no-such-lineage", "attest", body("no-such-lineage")), sentence(404, "Determination not found")),
         (("no-such-lineage", "challenge", {"challenge_class": "FACT_WRONG", "detail": "x"}), sentence(404, "Not Found")),
         # request validation (FastAPI's list form)
-        ((p, "attest", {"authority_basis": BASIS}), validation("decision")),
-        ((p, "attest", {"decision": "ADOPT", "authority_basis": "x" * 201}), validation("authority_basis")),
-        ((p, "attest", {"decision": "ADOPT", "authority_basis": BASIS, "valid_from": "2027-01-01"}), validation("valid_from")),
+        ((p, "attest", without(body(p), "decision")), validation("decision")),
+        ((p, "attest", body(p, authority_basis="x" * 201)), validation("authority_basis")),
+        ((p, "attest", body(p, valid_from="2027-01-01")), validation("valid_from")),
         ((p, "challenge", {"challenge_class": "FACT_WRONG"}), validation("detail")),
+        # the pins: both required; a missing, empty, null or over-long one is a validation error, a blank one is refused
+        ((p, "attest", without(body(p), "revision_id")), validation("revision_id")),
+        ((p, "attest", without(body(p), "evaluation_id")), validation("evaluation_id")),
+        ((p, "attest", body(p, revision_id="")), validation("revision_id")),
+        ((p, "attest", body(p, evaluation_id=None)), validation("evaluation_id")),
+        ((p, "attest", body(p, evaluation_id="e" * 37)), validation("evaluation_id")),
+        ((p, "attest", body(p, revision_id="   ")), sentence(422, "revision_id is required (APP §12/§13: the exact "
+                                                                   "determination revision and the evaluation the "
+                                                                   "decision rests on)")),
     ]
     before = db_fingerprint()
     failures = [(c, x.status_code, x.text[:200]) for c, check in cases if not check(x := _post(*c))]
     assert not failures, failures
-    for path, body in (("attest", {"decision": "ADOPT", "authority_basis": BASIS}),
-                       ("challenge", {"challenge_class": "FACT_WRONG", "detail": "x"})):
-        bad_key = _post(p, path, body, key="k" * 201)
+    for path, req in (("attest", body(p)),
+                      ("challenge", {"challenge_class": "FACT_WRONG", "detail": "x"})):
+        bad_key = _post(p, path, req, key="k" * 201)
         assert coded(422, "IDEMPOTENCY_KEY_INVALID", "message")(bad_key), bad_key.text
     assert db_fingerprint() == before  # no refusal writes anything (no audit row, no outbox event, no key)
 
@@ -260,7 +282,8 @@ def test_every_attestation_and_challenge_refusal_keeps_its_status_and_shape(clie
 def test_a_keyed_attestation_retried_after_its_commit_returns_the_same_result_and_writes_once(client, world):
     x = _proposed("retry-adopt")
     key = f"adopt-{secrets.token_hex(8)}"
-    first = _attest(x["lineage"], key=key)
+    pin = attest_pins(client, H(CCO), x["lineage"])  # a retry repeats the request, pins included
+    first = _attest(x["lineage"], key=key, **pin)
     assert first.status_code == 200, first.text
     obligation = first.json()["obligation"]["lineage_id"]
     once = _counts(x["lineage"], key, obligation)
@@ -270,7 +293,7 @@ def test_a_keyed_attestation_retried_after_its_commit_returns_the_same_result_an
     other = _proposed("retry-other")["lineage"]  # another determination, for the cross-lineage key reuse below
     before = db_fingerprint()
     for body_extra in ({}, {"authority_basis": f"  {BASIS}  "}):  # the request as the action reads it (trimmed)
-        again = _post(x["lineage"], "attest", {"decision": "ADOPT", "authority_basis": BASIS, **body_extra}, key)
+        again = _post(x["lineage"], "attest", {"decision": "ADOPT", "authority_basis": BASIS, **pin, **body_extra}, key)
         assert again.status_code == 200, again.text
         for part, ident in (("attestation", "attestation_id"), ("determination", "revision_id"), ("obligation", "revision_id")):
             assert again.json()[part][ident] == first.json()[part][ident], part
@@ -286,7 +309,8 @@ def test_a_keyed_attestation_retried_after_its_commit_returns_the_same_result_an
     y = _proposed("retry-reject")
     assert _challenge(y["lineage"]).status_code == 200
     rkey = f"reject-{secrets.token_hex(8)}"
-    rejected = [_attest(y["lineage"], "REJECT", key=rkey, reason="Declined") for _ in range(2)]
+    rpin = attest_pins(client, H(CCO), y["lineage"])
+    rejected = [_attest(y["lineage"], "REJECT", key=rkey, reason="Declined", **rpin) for _ in range(2)]
     assert [z.status_code for z in rejected] == [200, 200] and rejected[0].json() == rejected[1].json()
     assert rejected[1].json()["obligation"] is None
     assert _counts(y["lineage"], rkey)["events"]["determination.rejected"] == 1
@@ -327,11 +351,12 @@ def test_a_failed_attestation_leaves_no_key_and_its_retry_commits_once(client, w
     def boom(*a, **k):
         raise HTTPException(503, "simulated failure after the attestation was written")
     monkeypatch.setattr(appl, "_activate_obligation", boom)
+    pin = attest_pins(client, H(CCO), x["lineage"])
     before = db_fingerprint()
-    assert _attest(x["lineage"], key=key).status_code == 503
+    assert _attest(x["lineage"], key=key, **pin).status_code == 503
     assert db_fingerprint() == before  # rolled back with everything else: no attestation, event, audit row or key
     monkeypatch.undo()
-    ok = [_attest(x["lineage"], key=key) for _ in range(2)]
+    ok = [_attest(x["lineage"], key=key, **pin) for _ in range(2)]
     assert [z.status_code for z in ok] == [200, 200] and ok[0].json() == ok[1].json()
     c = _counts(x["lineage"], key, ok[0].json()["obligation"]["lineage_id"])
     assert (c["attestations"], c["attest_audits"], c["events"]["determination.adopted"], c["keys"]) == (1, 1, 1, 1)
@@ -352,13 +377,14 @@ def test_a_response_lost_after_the_commit_is_recovered_with_the_same_key(client,
             calls.append(obj)
             raise RuntimeError("simulated failure after commit")
         return real(obj)
+    pin = attest_pins(client, H(CCO), x["lineage"])  # read before the response failure is injected
     monkeypatch.setattr(router, "to_dict", fail_once)
     with pytest.raises(RuntimeError):
-        _attest(x["lineage"], key=key)
+        _attest(x["lineage"], key=key, **pin)
     monkeypatch.undo()
     committed = _counts(x["lineage"], key)
     assert (committed["attestations"], committed["keys"]) == (1, 1)  # it did commit
-    retry = _attest(x["lineage"], key=key)
+    retry = _attest(x["lineage"], key=key, **pin)
     assert retry.status_code == 200, retry.text
     from app.db import AdminSession
     with AdminSession() as db:
@@ -424,11 +450,14 @@ def test_concurrent_duplicate_attestations_with_one_key_commit_once(client, worl
     from app.engines import applicability as appl
     x = _proposed("race-attest-key")
     key = f"race-{secrets.token_hex(8)}"
+    with SessionLocal() as db:
+        _ctx(db)
+        pins = attest_pins_db(db, TA, x["lineage"])  # both duplicates name the revision they reviewed
 
     def attest():
         with SessionLocal() as db:
             r = appl.attest(db, ctx=_ctx(db), determination_lineage_id=x["lineage"], decision="ADOPT",
-                            authority_basis=BASIS, idempotency_key=key)
+                            authority_basis=BASIS, idempotency_key=key, **pins)
             db.commit()
             return r["attestation"].attestation_id, r["determination"].revision_id
     out, waited = _race(monkeypatch, "_activate_obligation", attest, attest)

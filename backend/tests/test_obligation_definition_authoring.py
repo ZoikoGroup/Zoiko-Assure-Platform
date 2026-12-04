@@ -19,7 +19,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_authorization import db_fingerprint, denials
 from test_regulatory_traceability import _publish, _requirement, _reviewed_draft, _source
 from test_rule_integrity import _tampered
@@ -247,7 +247,8 @@ def test_authored_definition_flows_through_applicability_and_adoption_unchanged(
     assert ev["outcome"] == "APPLIES"
     lineage = ev["current_determination"]["lineage_id"]
     assert client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(A_CCO),
-                       json={"decision": "ADOPT", "authority_basis": "Board delegation"}).status_code == 200
+                       json={"decision": "ADOPT", "authority_basis": "Board delegation",
+                             **attest_pins(client, H(A_CCO), lineage)}).status_code == 200
     [o] = [o for o in client.get("/api/obligations", headers=H(A_CCO)).json() if o["obligation_definition_id"] == oid]
     dossier = client.get(f"/api/obligations/{o['lineage_id']}", headers=H(A_CCO)).json()
     assert sorted((p["requirement_version_id"], p["provision_id"]) for p in dossier["provisions"]) == sorted(_links(v))
@@ -256,7 +257,8 @@ def test_authored_definition_flows_through_applicability_and_adoption_unchanged(
     assert [(r["requirement"]["requirement_version_id"], sorted(p["provision_id"] for p in r["provisions"]))
             for r in prov["requirements"]] == [(v["requirement_version_id"], sorted(p for _, p in _links(v)))]
     assert client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(A_CCO),
-                       json={"decision": "ADOPT", "authority_basis": "Board delegation"}).status_code == 409
+                       json={"decision": "ADOPT", "authority_basis": "Board delegation",
+                             **attest_pins(client, H(A_CCO), lineage)}).status_code == 409
     assert len([x for x in client.get("/api/obligations", headers=H(A_CCO)).json() if x["obligation_definition_id"] == oid]) == 1
     assert client.get(f"/api/obligations/{o['lineage_id']}", headers=H(B_CCO)).status_code == 404  # tenant isolation
 

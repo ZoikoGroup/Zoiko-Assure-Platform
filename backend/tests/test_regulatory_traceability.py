@@ -21,7 +21,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_authorization import db_fingerprint, denials
 
 TAG = secrets.token_hex(3).upper()
@@ -252,12 +252,24 @@ def test_review_verification_and_ai_content_rules(client, world):
     frozen = client.put(f"/api/catalog/provisions/{props[0]['provision_id']}", headers=H(AUTHOR), json={
         "duty_bearer": "FIRM", "modality": "MUST", "action": "changed", "regulated_object": "plan", "normalized_meaning": "x" * 3})
     assert frozen.status_code == 409 and frozen.json()["detail"]["error"] == "PROVISION_NOT_EDITABLE"
-    # A requirement with no provisions is never verified (DOM §13 RequirementVersion 1:N ProvisionVersion).
+    # A requirement with no provisions is never verified (DOM §13 RequirementVersion 1:N ProvisionVersion). No API path
+    # creates one (an extraction proposing nothing is refused: tests/test_extraction_without_proposals.py), so this one is
+    # recorded below the API, as legacy or corrupted data would be.
+    from datetime import date
+    from app.db import AdminSession
+    from app.models import Instrument, RequirementVersion
+    from app.platform import next_record_seq
     plain = _source(client, "This annex describes the scope of the regulation.").json()
-    empty = client.post(f"/api/catalog/sources/{plain['source_id']}/extract", headers=H(AUTHOR), json={
-        "instrument_identifier": INSTR, "requirement_key": f"RT-{TAG}-EMPTY", "requirement_title": "Scope",
-        "locator": "Annex I", "valid_from": "2025-01-01"}).json()
-    r = client.post(f"/api/catalog/requirements/{empty['requirement_version']['requirement_version_id']}/verify", headers=H(LEGAL))
+    with AdminSession() as db:
+        inst = db.execute(select(Instrument).where(Instrument.identifier == INSTR)).scalar_one()
+        empty = RequirementVersion(requirement_key=f"RT-{TAG}-EMPTY", instrument_id=inst.instrument_id,
+                                   source_id=plain["source_id"], title="Scope", locator="Annex I",
+                                   valid_from=date(2025, 1, 1), lifecycle="REVIEW_REQUIRED", origin="AI_PROPOSED",
+                                   record_seq=next_record_seq(db))
+        db.add(empty)
+        db.commit()
+        empty_id = empty.requirement_version_id
+    r = client.post(f"/api/catalog/requirements/{empty_id}/verify", headers=H(LEGAL))
     assert r.status_code == 409 and r.json()["detail"]["error"] == "REQUIREMENT_HAS_NO_PROVISIONS"
 
 
@@ -540,7 +552,8 @@ def test_applicability_and_obligation_trace_to_the_exact_requirement_and_source(
     assert {m["requirement_version_id"] for f in facts.values() for m in f["resolved"]} == {v1["requirement_version_id"]}
     assert prov["source_mapping_coverage"]["unresolved"] == [] and {x["key"] for x in prov["required_facts"]} == set(facts)
     adopt = client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                        headers=H(A_CCO), json={"decision": "ADOPT", "authority_basis": "Board delegation"})
+                        headers=H(A_CCO), json={"decision": "ADOPT", "authority_basis": "Board delegation", **attest_pins(
+                            client, H(A_CCO), ev["current_determination"]["lineage_id"])})
     assert adopt.status_code == 200, adopt.text
     obls = [o for o in client.get("/api/obligations", headers=H(A_CCO)).json() if o["obligation_definition_id"] == odef_id]
     assert len(obls) == 1 and obls[0]["lifecycle"] == "ADOPTED"
@@ -549,7 +562,8 @@ def test_applicability_and_obligation_trace_to_the_exact_requirement_and_source(
     assert op["evaluation"]["evaluation_id"] == ev["evaluation_id"] and op["binding_basis"] == "RELEASE_BOUND"
     assert op["requirements"][0]["requirement"]["requirement_key"] == f"RT-{TAG}-CHAIN"
     again = client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                        headers=H(A_CCO), json={"decision": "ADOPT", "authority_basis": "Board delegation"})
+                        headers=H(A_CCO), json={"decision": "ADOPT", "authority_basis": "Board delegation", **attest_pins(
+                            client, H(A_CCO), ev["current_determination"]["lineage_id"])})
     assert again.status_code == 409  # no second adoption, so no duplicate obligation
     assert len([o for o in client.get("/api/obligations", headers=H(A_CCO)).json() if o["obligation_definition_id"] == odef_id]) == 1
     # Tenant isolation: another organisation reaches neither the evaluation nor the obligation.

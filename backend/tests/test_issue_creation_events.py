@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"ICE-{TAG}-REG"
@@ -215,7 +215,7 @@ def _flagged_adoption(client, name):
     assert ev.status_code == 200 and ev.json()["outcome"] == "APPLIES", ev.text
     lineage = ev.json()["current_determination"]["lineage_id"]
     r = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                    json={"decision": "ADOPT", "authority_basis": "Board delegation ICE"})
+                    json={"decision": "ADOPT", "authority_basis": "Board delegation ICE", **attest_pins(client, H(CCO), lineage)})
     assert r.status_code == 200, r.text
     _fact(client, sid, "entity.financial_entity_type", "PAYMENT_INSTITUTION", change=True)
     with AdminSession() as db:
@@ -342,7 +342,7 @@ def test_an_issue_never_exists_without_its_creation_record(client, world, monkey
     lineage = client.post("/api/applicability/evaluations", headers=H(CCO), json={
         "subject_id": sid, "obligation_definition_id": S["odef"]}).json()["current_determination"]["lineage_id"]
     assert client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                       json={"decision": "ADOPT", "authority_basis": "Board delegation ICE"}).status_code == 200
+                       json={"decision": "ADOPT", "authority_basis": "Board delegation ICE", **attest_pins(client, H(CCO), lineage)}).status_code == 200
     monkeypatch.setattr(governance, "record_issue_created", fault)
     with pytest.raises(RuntimeError, match="injected creation-record fault"):
         _fact(client, sid, "entity.financial_entity_type", "PAYMENT_INSTITUTION", change=True)

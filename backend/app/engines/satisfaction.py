@@ -29,7 +29,7 @@ from sqlalchemy import func, select
 
 from ..models import (Compensation, ControlDefinition, ControlImplementation, ObligationInstance,
                       SatisfactionExpressionVersion, Subject)
-from ..platform import audit, digest, ensure_utc, next_record_seq
+from ..platform import audit, digest, ensure_utc, next_record_seq, utc_instants
 from .assurance import expression_problems
 from .locks import xact_lock
 
@@ -242,7 +242,8 @@ def hash_intact(e: SatisfactionExpressionVersion) -> bool:
 def view(db, e: SatisfactionExpressionVersion) -> dict:
     return {"integrity": {"ast_hash_matches": hash_intact(e)},"expression_version_id": e.expression_version_id, "obligation_lineage_id": e.obligation_lineage_id,
             "version": e.version, "ast": e.ast, "ast_hash": e.ast_hash, "rationale": e.rationale,
-            "valid_from": e.valid_from, "valid_to": e.valid_to, "record_seq": e.record_seq,
+            # UTC instants with "Z", as every other serialised row (ZA-API-001 §03), whatever the driver returns
+            "valid_from": utc_instants(e.valid_from), "valid_to": utc_instants(e.valid_to), "record_seq": e.record_seq,
             "control_mappings": [{"path": p, "node_id": n.get("node_id"), "control_key": n["control_key"],
                                   "binding": "EXACT" if n.get("control_implementation_id") else "SELECTOR",
                                   "control_implementation_id": n.get("control_implementation_id")}
@@ -293,8 +294,8 @@ def create_version(ctx, *, lineage_id: str, ast: dict, valid_from: datetime, val
         SatisfactionExpressionVersion.obligation_lineage_id == lineage_id)).scalar() or 0) + 1
     seq = next_record_seq(db)
     e = SatisfactionExpressionVersion(tenant_id=tenant, obligation_lineage_id=lineage_id, version=number, ast=ast,
-                                      ast_hash=h, rationale=rationale.strip(), valid_from=valid_from, valid_to=valid_to,
-                                      record_seq=seq)
+                                      ast_hash=h, rationale=rationale.strip(), valid_from=ensure_utc(valid_from),
+                                      valid_to=ensure_utc(valid_to), record_seq=seq)  # TIM §02: UTC instants
     db.add(e)
     db.flush()
     prev = max(existing, key=lambda x: x.version) if existing else None

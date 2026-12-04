@@ -23,7 +23,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -171,8 +171,12 @@ def _evaluate(sid, odef):
 
 
 def _attest(lineage, actor=CCO, **extra):
+    """An attestation of the revision the module's CCO reads as current, pinned with the evaluation it rests on (both
+    required); `extra` may name other pins. An actor that cannot read the lineage still sends a well-formed request,
+    which the server refuses itself."""
+    pins = {} if {"revision_id", "evaluation_id"} <= extra.keys() else attest_pins(S["client"], H(CCO), lineage)
     return S["client"].post(f"/api/applicability/determinations/{lineage}/attest", headers=H(actor),
-                            json={"decision": "ADOPT", "authority_basis": BASIS, **extra})
+                            json={"decision": "ADOPT", "authority_basis": BASIS, **pins, **extra})
 
 
 def _flag(x, kind) -> str:
@@ -319,7 +323,8 @@ def test_another_organisation_reaches_no_link_of_the_chain(client, world):
               ("POST", f"/api/obligations/{lin}/expression-versions", {"ast": {"node_type": "CONTROL", "node_id": "c",
                                                                                "control_key": CONTROL},
                                                                        "valid_from": period["period_from"], "rationale": "x"}),
-              ("POST", f"/api/applicability/determinations/{x['lineage']}/attest", {"decision": "ADOPT", "authority_basis": BASIS}),
+              ("POST", f"/api/applicability/determinations/{x['lineage']}/attest", {"decision": "ADOPT", "authority_basis": BASIS,
+                                                                                **attest_pins(client, H(CCO), x["lineage"])}),
               ("POST", f"/api/applicability/determinations/{x['lineage']}/challenge", {"challenge_class": "FACT_WRONG", "detail": "x"})]
     before = db_fingerprint()
     leaks = []
@@ -408,8 +413,11 @@ def _engine_attest(lineage, expected_revision_id=None):
     from app.security import Ctx
     with SessionLocal() as db:
         set_principal(db, TA, CCO)
+        pins = attest_pins_db(db, TA, lineage)  # what this caller reads as current, unless it names its revision
+        if expected_revision_id is not None:
+            pins["expected_revision_id"] = expected_revision_id
         r = appl.attest(db, ctx=Ctx(db=db, actor=db.get(Actor, CCO)), determination_lineage_id=lineage, decision="ADOPT",
-                        authority_basis=BASIS, expected_revision_id=expected_revision_id)
+                        authority_basis=BASIS, **pins)
         db.commit()
         return r["obligation"].lineage_id if r["obligation"] else None
 

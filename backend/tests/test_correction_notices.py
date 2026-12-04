@@ -22,7 +22,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"CN-{TAG}-REG"
@@ -157,7 +157,8 @@ def world(client):
                          json={"subject_id": sid, "obligation_definition_id": S["odef"]}).json()
         assert ev["outcome"] == "APPLIES" and ev["rule_version_id"] == S["rv1"]["rule_version_id"], ev
         assert client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation"}).status_code == 200
+                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation", **attest_pins(
+                               client, H(cco), ev["current_determination"]["lineage_id"])}).status_code == 200
         [obl] = [o for o in client.get("/api/obligations", headers=H(cco)).json()
                  if o["obligation_definition_id"] == S["odef"]]
         S[f"eval_{k}"], S[f"obl_{k}"] = ev["evaluation_id"], obl
