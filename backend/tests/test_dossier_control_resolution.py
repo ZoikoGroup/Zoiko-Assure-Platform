@@ -168,8 +168,10 @@ def _watermark(seq: int, perspective: str = "CURRENT") -> dict:
 
 
 def _jsonable(o):
+    """The value as the API writes it (datetimes as UTC instants with "Z", ZA-API-001 §03; app.platform.utc_instants)."""
     from fastapi.encoders import jsonable_encoder
-    return jsonable_encoder(o)
+    from app.platform import utc_instants
+    return jsonable_encoder(utc_instants(o))
 
 
 # ------------------------------------------------------------------------------------------------ current watermark

@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .db import capability, get_db, set_principal, set_system_scope, set_tenant_scope
-from .models import Actor, AuthCredential, AuthSession, Tenant
+from .models import ACCOUNT_ACTIVE, Actor, AuthCredential, AuthSession, Tenant
 from .platform import audit, ensure_utc
 
 INTERACTIVE_TYPES = {"HUMAN", "EXTERNAL_AUDITOR"}
@@ -108,6 +108,8 @@ def resolve_token(db: Session, token: str) -> tuple[Actor, AuthSession]:
     actor = db.get(Actor, sess.actor_id)
     if not actor:
         raise HTTPException(401, "Unknown actor")
+    if actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: refused on every request, even for a session that escaped revocation
+        raise HTTPException(401, "Session is no longer valid; sign in again")
     set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)
     if not tenant_active(db, actor):
         raise HTTPException(401, "Your organisation's access is suspended")
@@ -196,6 +198,12 @@ def _login(body: LoginIn, request: Request, db: Session):
         check_password(body.password, _DUMMY_HASH)
         raise _login_failed(db, "NOT_INTERACTIVE" if actor.actor_type not in INTERACTIVE_TYPES else "NO_CREDENTIAL",
                             actor=actor)
+    # SA5 BE-02: a deactivated account gets the same answer as a wrong password. The status is read again now that the
+    # credential row is locked: deactivation locks it too (app/iam.py), so a sign-in that waited for a deactivation
+    # sees it, and a deactivation that waited for a sign-in revokes the session that sign-in created.
+    if db.execute(select(Actor.status).where(Actor.actor_id == actor.actor_id)).scalar() != ACCOUNT_ACTIVE:
+        check_password(body.password, _DUMMY_HASH)
+        raise _login_failed(db, "DEACTIVATED", actor=actor)
     if cred.locked_until and ensure_utc(cred.locked_until) > now:
         check_password(body.password, _DUMMY_HASH)  # same answer and the same work as a wrong password
         raise _login_failed(db, "LOCKED", actor=actor)

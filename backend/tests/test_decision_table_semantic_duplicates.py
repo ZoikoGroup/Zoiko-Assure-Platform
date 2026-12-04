@@ -19,6 +19,11 @@ each column, of each row and of a set-reference cell is now one the RuleSchemaVe
 with RUL_SCHEMA_INVALID before anything is compiled, so nothing downstream (validation, vectors, diff) sees a misread
 table. The keys accepted are those the compiler reads plus the §07 fields that execute nothing (row_note,
 mutual_exclusivity_assertion, and row_result, whose only defined value is MATCH); valid tables compile exactly as before.
+
+Explicit columns (ZA-RUL-001 §07 input_columns: "Each column has explicit operator and expected type"; RUL-INV-10). A
+column without an operator compiled as EQ and one without a value_type as ENUM, with no issue at all: an author who meant
+"at least" and left the operator out got "exactly". Such a column is refused with RUL_SCHEMA_INVALID before compilation;
+a column stating both compiles exactly as before, and a stated but invalid value is still reported by validation.
 """
 from __future__ import annotations
 
@@ -97,7 +102,8 @@ def test_compilation_and_its_hash_are_unchanged():
     before this change (the canonical hash below was computed on the previous implementation); only analysis changed."""
     from app.engines import rules
     table = {"table_mode": "ANY_MATCH", "decision_table_id": "dt_guard", "source_mappings": ["sm_dt"],
-             "columns": [{"column_id": "c_eu", "fact": "entity.established_in_eu", "value_type": "BOOLEAN"},
+             "columns": [{"column_id": "c_eu", "fact": "entity.established_in_eu", "value_type": "BOOLEAN",
+                          "operator": "EQ"},
                          {"column_id": "c_t", "fact": "turnover", "value_type": "DECIMAL", "operator": "GTE"},
                          {"column_id": "c_at", "fact": "reported_at", "value_type": "TIMESTAMP", "operator": "GTE"}],
              "rows": [{"row_id": "r1", "cells": {"c_eu": True, "c_t": "1.0", "c_at": "ANY"}, "source_mappings": ["sm_r1"]},
@@ -152,7 +158,7 @@ def _draft(client) -> str:
     """ANY_MATCH: established in the EU with turnover at least 50 000 000, written twice ("50000000.0" / ".00")."""
     t, p = secrets.token_hex(3), S["rv"]["provisions"][0]
     table = {"table_mode": "ANY_MATCH", "decision_table_id": f"dt_{t}", "source_mappings": [f"sm_{t}_dt"],
-             "columns": [{"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"},
+             "columns": [{"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN", "operator": "EQ"},
                          {"column_id": "c_t", "fact": TURN, "value_type": "DECIMAL", "operator": "GTE"}],
              "rows": [{"row_id": rid, "cells": {"c_eu": True, "c_t": v}, "source_mappings": [f"sm_{t}_{rid}"]}
                       for rid, v in (("r1", "50000000.0"), ("r2", "50000000.00"))]}
@@ -224,12 +230,13 @@ FDK = {"n": {"data_type": "INTEGER", "enum_domain": None, "status": "RELEASED"},
 
 
 def _keyed() -> dict:
-    """A valid SINGLE_MATCH_VALIDATED table using every accepted key: column c_n states its operator and type, column c_e
-    takes the defaults (EQ, ENUM) and separates the rows; row r1 carries the §07 non-executable fields."""
+    """A valid SINGLE_MATCH_VALIDATED table using every accepted key: column c_n states GTE / INTEGER, column c_e states
+    EQ / ENUM (every column states both, ZA-RUL-001 §07; see the explicit-column tests below) and separates the rows;
+    row r1 carries the §07 non-executable fields."""
     return {"decision_table_id": "dt_k", "table_mode": "SINGLE_MATCH_VALIDATED", "source_mappings": ["sm_k"],
             "mutual_exclusivity_assertion": "Rows differ on the entity kind (A / B).",
             "columns": [{"column_id": "c_n", "fact": "n", "operator": "GTE", "value_type": "INTEGER"},
-                        {"column_id": "c_e", "fact": "e"}],
+                        {"column_id": "c_e", "fact": "e", "operator": "EQ", "value_type": "ENUM"}],
             "rows": [{"row_id": "r1", "cells": {"c_n": 10, "c_e": "A"}, "source_mappings": ["sm_r1"],
                       "row_note": "Large kind-A entities.", "row_result": "MATCH"},
                      {"row_id": "r2", "cells": {"c_n": "ANY", "c_e": "B"}, "source_mappings": ["sm_r2"]}]}
@@ -248,16 +255,16 @@ def _schema_refusal(table: dict) -> list[dict]:
 
 
 def test_every_accepted_key_compiles_and_the_non_executable_ones_change_nothing():
-    """Positive: the table compiles with no issue and validates; the defaults still apply (EQ, ENUM); the §07 fields that
-    execute nothing (mutual_exclusivity_assertion, row_note, row_result MATCH) leave the compiled AST exactly as it is
-    without them."""
+    """Positive: the table compiles with no issue and validates; each column compiles with the operator and type it states;
+    the §07 fields that execute nothing (mutual_exclusivity_assertion, row_note, row_result MATCH) leave the compiled AST
+    exactly as it is without them."""
     from app.engines import rules
     ast, issues = _compile(_keyed())
     assert issues == [] and ast["node_id"] == "dt_k" and ast["single_match"] is True
     assert ast["source_mappings"] == ["sm_k"] and [r["source_mappings"] for r in ast["children"]] == [["sm_r1"], ["sm_r2"]]
     preds = {p["node_id"]: p for r in ast["children"] for p in r["children"]}
     assert (preds["row_r1_c_n"]["operator"], preds["row_r1_c_n"]["args"][1]["type"]) == ("GTE", "INTEGER")
-    assert (preds["row_r1_c_e"]["operator"], preds["row_r1_c_e"]["args"][1]["type"]) == ("EQ", "ENUM")  # the defaults
+    assert (preds["row_r1_c_e"]["operator"], preds["row_r1_c_e"]["args"][1]["type"]) == ("EQ", "ENUM")  # as stated
     assert rules.validate(ast, FDK, {})["ok"]
     bare = _keyed()
     del bare["mutual_exclusivity_assertion"], bare["rows"][0]["row_note"], bare["rows"][0]["row_result"]
@@ -288,11 +295,13 @@ def test_an_unknown_row_key_is_refused():
 
 def test_a_misspelled_operator_key_is_refused_not_compiled_as_equality():
     """{"operater": "GTE"} compiled, with no issue at all, as EQ (the default for a column without an operator): a rule
-    meant as "at least 10" applied only to exactly 10. It is refused; spelled right, it compiles as GTE."""
+    meant as "at least 10" applied only to exactly 10. It is refused, as an unknown key and as a column with no explicit
+    operator (ZA-RUL-001 §07); spelled right, it compiles as GTE."""
     t = _keyed()
     t["columns"][0] = {"column_id": "c_n", "fact": "n", "operater": "GTE", "value_type": "INTEGER"}
     issues = _schema_refusal(t)
-    assert len(issues) == 1 and "column c_n" in issues[0]["message"] and "'operater'" in issues[0]["message"]
+    assert len(issues) == 2 and all("column c_n" in i["message"] for i in issues)
+    assert "'operater'" in issues[0]["message"] and "no explicit operator" in issues[1]["message"]
     t["columns"][0] = {"column_id": "c_n", "fact": "n", "operator": "GTE", "value_type": "INTEGER"}
     ast, issues = _compile(t)
     assert issues == [] and ast["children"][0]["children"][0]["operator"] == "GTE"
@@ -301,7 +310,7 @@ def test_a_misspelled_operator_key_is_refused_not_compiled_as_equality():
 def test_a_set_reference_cell_carries_only_its_set_version_and_row_result_is_match_only():
     """A set-reference cell is {"set_version_id": ...} (as the seeded table writes it); a key beside it used to be dropped.
     row_result: §07 "For applicability table: MATCH only", so any other result is refused rather than ignored."""
-    ok = {"table_mode": "ANY_MATCH", "columns": [{"column_id": "c", "fact": "e", "operator": "IN"}],
+    ok = {"table_mode": "ANY_MATCH", "columns": [{"column_id": "c", "fact": "e", "operator": "IN", "value_type": "ENUM"}],
           "rows": [{"row_id": "r1", "cells": {"c": {"set_version_id": "sv@1"}}, "source_mappings": ["s"]}]}
     ast, issues = _compile(ok)
     assert issues == [] and ast["children"][0]["children"][0]["args"][1] == {
@@ -396,7 +405,7 @@ def _keyed_draft(client, turnover: dict | None = None) -> tuple[str, dict]:
     turnover = turnover or {"column_id": "c_t", "fact": TURN, "operator": "GTE", "value_type": "DECIMAL"}
     table = {"decision_table_id": f"dt_{t}", "table_mode": "SINGLE_MATCH_VALIDATED", "source_mappings": [f"sm_{t}_dt"],
              "mutual_exclusivity_assertion": "Rows differ on establishment in the EU.",
-             "columns": [{"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"}, turnover],
+             "columns": [{"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN", "operator": "EQ"}, turnover],
              "rows": [{"row_id": "r1", "cells": {"c_eu": True, "c_t": "50000000"}, "source_mappings": [f"sm_{t}_r1"],
                        "row_note": "EU entities at the threshold.", "row_result": "MATCH"},
                       {"row_id": "r2", "cells": {"c_eu": False, "c_t": "100000000"}, "source_mappings": [f"sm_{t}_r2"]}]}
@@ -442,7 +451,8 @@ def test_the_api_refuses_a_misspelled_operator_with_rul_schema_invalid(client, w
     did, _ = _keyed_draft(client, {"column_id": "c_t", "fact": TURN, "operater": "GTE", "value_type": "DECIMAL"})
     rep = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR)).json()
     assert rep["ok"] is False and "compiled_ast" not in rep
-    assert [i["code"] for i in rep["issues"]] == ["RUL_SCHEMA_INVALID"] and "'operater'" in rep["issues"][0]["message"]
+    assert [i["code"] for i in rep["issues"]] == ["RUL_SCHEMA_INVALID"] * 2 and "'operater'" in rep["issues"][0]["message"]
+    assert "no explicit operator" in rep["issues"][1]["message"]
     r = client.post(f"/api/rules/drafts/{did}/test", headers=H(AUTHOR))
     assert r.status_code == 422 and r.json()["detail"]["error"] == "RUL_SCHEMA_INVALID", r.text
     r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
@@ -450,3 +460,102 @@ def test_the_api_refuses_a_misspelled_operator_with_rul_schema_invalid(client, w
     with AdminSession() as db:
         d = db.get(RuleDraft, did)
         assert (d.status, d.vector_report) == ("VALIDATION_FAILED", None)
+
+
+# ------------------------------------------------------------------- §07 explicit operator and expected type
+def test_a_column_without_an_operator_is_refused_not_compiled_as_equality():
+    """The author meant "at least 10" and left the operator out: it compiled, with no issue, as EQ ("exactly 10"). It is
+    refused now (one issue naming the column and the key); stating GTE compiles as GTE."""
+    t = _keyed()
+    t["columns"][0] = {"column_id": "c_n", "fact": "n", "value_type": "INTEGER"}
+    issues = _schema_refusal(t)
+    assert len(issues) == 1 and "column c_n has no explicit operator" in issues[0]["message"]
+    assert "node_id" not in issues[0] or issues[0]["node_id"] is None
+    t["columns"][0]["operator"] = "GTE"
+    ast, issues = _compile(t)
+    assert issues == [] and ast["children"][0]["children"][0]["operator"] == "GTE"
+
+
+def test_a_column_without_a_value_type_is_refused_not_compiled_as_enum():
+    """A column without its expected type compiled its literals as ENUM. It is refused; stating INTEGER compiles the
+    literal as INTEGER."""
+    t = _keyed()
+    t["columns"][0] = {"column_id": "c_n", "fact": "n", "operator": "GTE"}
+    issues = _schema_refusal(t)
+    assert len(issues) == 1 and "column c_n has no explicit value_type" in issues[0]["message"]
+    t["columns"][0]["value_type"] = "INTEGER"
+    ast, issues = _compile(t)
+    assert issues == [] and ast["children"][0]["children"][0]["args"][1]["type"] == "INTEGER"
+
+
+def test_every_missing_operator_and_type_is_reported_in_a_fixed_order():
+    """Every missing key is one issue: columns in table order, operator before value_type, after any unknown key (the
+    order _unknown_key_problems gives), whatever the order the keys were written in."""
+    t = _keyed()
+    t["columns"] = [{"column_id": "c_n", "fact": "n"}, {"fact": "e", "operator": "EQ", "column_id": "c_e"}]
+    t["columns"][0]["label"] = "Size"
+    issues = _schema_refusal(t)
+    assert [i["message"].split(";")[0] for i in issues] == [
+        "Decision-table column c_n has unknown key 'label'", "Decision-table column c_n has no explicit operator",
+        "Decision-table column c_n has no explicit value_type", "Decision-table column c_e has no explicit value_type"]
+
+
+def test_a_stated_but_invalid_operator_or_type_is_still_reported_by_validation():
+    """The new check is about keys that are absent. A stated value compiles as written and is judged where it always was:
+    an unknown operator by validation (RUL_UNKNOWN_OPERATOR), an unknown type by type checking (RUL_TYPE_MISMATCH)."""
+    from app.engines import rules
+    for key, value, code in (("operator", "BOGUS", "RUL_UNKNOWN_OPERATOR"), ("value_type", "WIDGET", "RUL_TYPE_MISMATCH")):
+        t = _keyed()
+        t["columns"][0][key] = value
+        ast, issues = _compile(t)
+        assert ast is not None and issues == [], (key, issues)
+        assert code in {i["code"] for i in rules.validate(ast, FDK, {})["issues"]}, key
+
+
+def test_the_seeded_decision_table_states_every_operator_and_type(client):
+    """The seeded DORA scope table (app/seed.py) states the operator and the expected type of every column, compiles with
+    no issue, and compiles to the canonical AST its rule version was released with: the type made explicit there (ENUM,
+    the fact's own data type and the former default) changed nothing."""
+    from app.db import AdminSession
+    from app.engines import rules
+    from app.models import FactDefinition, RuleDraft, RuleVersion
+    with AdminSession() as db:
+        data_type = {f.key: f.data_type for f in db.execute(select(FactDefinition)).scalars()}
+        drafts = [d for d in db.execute(select(RuleDraft).where(RuleDraft.authoring_mode == "DECISION_TABLE")).scalars()
+                  if (d.decision_table or {}).get("decision_table_id") == "dt_dora_scope"]
+        assert drafts, "the seeded DORA decision table is missing"
+        for d in drafts:
+            assert all("operator" in c and "value_type" in c for c in d.decision_table["columns"]), d.decision_table
+            # Each stated type is its fact's own data type (a set-reference column's type never reaches the AST, so
+            # only this pins the value the seed states).
+            assert {c["column_id"]: c["value_type"] for c in d.decision_table["columns"]} == {
+                c["column_id"]: data_type[c["fact"]] for c in d.decision_table["columns"]}
+            ast, issues = rules.compile_decision_table(d.decision_table)
+            assert issues == [], issues
+            released = db.execute(select(RuleVersion).where(RuleVersion.draft_id == d.draft_id)).scalars().all()
+            assert released and all(rv.canonical_ast == rules.canonicalize(ast) for rv in released)
+
+
+@pytest.mark.parametrize("missing", ["operator", "value_type"])
+def test_the_api_refuses_a_column_without_an_operator_or_type_with_rul_schema_invalid(client, world, missing):
+    """Through the drafts API: validation reports one RUL_SCHEMA_INVALID naming the column and the key (no compiled AST),
+    the vector run is refused (422) and review is refused (409) before any vector runs; the same draft with the column
+    complete validates."""
+    from app.db import AdminSession
+    from app.models import RuleDraft
+    column = {"column_id": "c_t", "fact": TURN, "operator": "GTE", "value_type": "DECIMAL"}
+    del column[missing]
+    did, _ = _keyed_draft(client, column)
+    rep = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR)).json()
+    assert rep["ok"] is False and "compiled_ast" not in rep
+    assert [i["code"] for i in rep["issues"]] == ["RUL_SCHEMA_INVALID"]
+    assert f"column c_t has no explicit {missing}" in rep["issues"][0]["message"]
+    r = client.post(f"/api/rules/drafts/{did}/test", headers=H(AUTHOR))
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "RUL_SCHEMA_INVALID", r.text
+    r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_SCHEMA_INVALID", r.text
+    with AdminSession() as db:
+        d = db.get(RuleDraft, did)
+        assert (d.status, d.vector_report) == ("VALIDATION_FAILED", None)
+    complete, _ = _keyed_draft(client)
+    assert client.post(f"/api/rules/drafts/{complete}/validate", headers=H(AUTHOR)).json()["ok"] is True

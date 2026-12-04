@@ -28,7 +28,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_rule_integrity import _tampered
 
 TAG = secrets.token_hex(3).upper()
@@ -182,7 +182,8 @@ def world(client):
         assert S[f"E_{org}"]["outcome"] == "APPLIES"
     # Organisation A adopts; organisation B's determination stays PROPOSED.
     adopt = client_post(f"/api/applicability/determinations/{S['E_A']['current_determination']['lineage_id']}/attest",
-                        ORGS["A"][2], {"decision": "ADOPT", "authority_basis": "Board resolution ROT-1"})
+                        ORGS["A"][2], {"decision": "ADOPT", "authority_basis": "Board resolution ROT-1", **attest_pins(
+                            client, H(ORGS["A"][2]), S["E_A"]["current_determination"]["lineage_id"])})
     S["adopt"], S["lineage"] = adopt, adopt["obligation"]["lineage_id"]
     S["seq_adopted"] = adopt["obligation"]["record_from_seq"]
     e_at = datetime.fromisoformat(S["E_A"]["effective_at"].replace("Z", "+00:00"))

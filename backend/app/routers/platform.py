@@ -18,15 +18,18 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from ..accounts import ORG_ADMIN_ROLE
 from ..auth import generate_password, hash_password
 from ..db import CELL_ID, capability, set_tenant_scope
-from ..iam import is_current, provision_roles
-from ..models import (Actor, AuditEvent, AuthCredential, AuthSession, Cell, LegalEntity, RoleAssignment, Subject,
-                      Tenant, new_id)
-from ..platform import audit, emit
-from ..security import Ctx, authorize, system_scope
+from ..engines.locks import xact_lock
+from ..iam import (close_assignment, end_sessions, is_current, provision_roles, set_account_status,
+                   sync_role_cache)
+from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, Actor, AuditEvent, AuthCredential,
+                      AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant, new_id)
+from ..platform import audit, emit, sha256_hex
+from ..security import Ctx, Requirement, authorize, system_scope
 
 router = APIRouter(prefix="/platform")
 
@@ -47,8 +50,9 @@ def _admins(db, tenant_ids: list[str]) -> dict[str, list[dict]]:
             RoleAssignment.scope_type == "TENANT")).scalars() if is_current(a)}
         for a in db.execute(select(Actor).where(Actor.tenant_id.in_(tenant_ids))
                             .order_by(Actor.display_name, Actor.actor_id)).scalars():
-            if a.actor_id in holders:
-                out[a.tenant_id].append({"actor_id": a.actor_id, "display_name": a.display_name, "email": a.email})
+            if a.actor_id in holders:  # status: SA5 BE-02 (ACTIVE or DEACTIVATED)
+                out[a.tenant_id].append({"actor_id": a.actor_id, "display_name": a.display_name, "email": a.email,
+                                         "status": a.status})
     return out
 
 
@@ -88,9 +92,38 @@ def _detail(ctx: Ctx, t: Tenant) -> dict:
     return view
 
 
+EMAIL_TAKEN = "An account with this email already exists"
+
+
 def _email_taken(db, email: str) -> bool:
+    """Whether an account in any organisation, or none, already uses `email` (trimmed and lower-cased by the caller),
+    compared case-insensitively. The address is locked first, until this transaction commits or rolls back
+    (engines/locks.py), so concurrent creates and appointments for one address run one after the other: the later one
+    checks after the earlier has committed and gets the same 409. The database enforces the rule itself (SA5 BE-03,
+    migration 0014: unique index on lower(email)) for every writer; the insert below maps a violation of it to the same
+    409 (`_add_account`). Whether to keep this lock now that the index exists is the API/Platform Engineering Lead's
+    decision; it is kept unchanged until then."""
+    xact_lock(db, "account-email", sha256_hex(email))  # the address, not its text, names the lock
     with capability(db, "auth"):  # identity discovery across organisations (ZA-IAM-001 §22 lookup path)
         return db.execute(select(Actor.actor_id).where(func.lower(Actor.email) == email)).first() is not None
+
+
+def _add_account(db, actor: Actor) -> None:
+    """Insert `actor`. SA1 BE-03: a violation of the unique email index is the 409 the address check gives; the whole
+    request is rolled back first, so nothing it wrote before (organisation, entity, subject) survives."""
+    db.add(actor)
+    try:
+        db.flush()
+    except IntegrityError as e:
+        if not _email_index_violation(e):
+            raise
+        db.rollback()
+        raise HTTPException(409, EMAIL_TAKEN) from None
+
+
+def _email_index_violation(e: IntegrityError) -> bool:
+    name = getattr(getattr(e.orig, "diag", None), "constraint_name", None)  # PostgreSQL (psycopg)
+    return name == ACTOR_EMAIL_INDEX or (name is None and ACTOR_EMAIL_INDEX in str(e.orig))  # SQLite names the index
 
 
 def _appoint_admin(ctx: Ctx, tenant_id: str, display_name: str, email: str) -> str:
@@ -98,8 +131,7 @@ def _appoint_admin(ctx: Ctx, tenant_id: str, display_name: str, email: str) -> s
     temp = generate_password()
     admin = Actor(tenant_id=tenant_id, actor_type="HUMAN", display_name=display_name.strip(), email=email,
                   roles=[], authority_basis=f"Organisation Admin appointed by {ctx.actor.display_name}")
-    ctx.db.add(admin)
-    ctx.db.flush()
+    _add_account(ctx.db, admin)
     # The organisation's first administrator, as a recorded TENANT-scope assignment (ZA-IAM-001 §22; Stage 4b). The
     # Super Admin gains no role in the organisation by doing this.
     provision_roles(ctx.db, admin, [ORG_ADMIN_ROLE], source="PLATFORM_APPOINTMENT", granted_by=ctx.actor,
@@ -193,7 +225,7 @@ def create_organisation(body: OrganisationIn, ctx: Ctx = Depends(SUPER_ADMIN_ONL
         raise HTTPException(409, "This cell is not provisioned")
     email = body.admin.email.strip().lower()
     if _email_taken(db, email):
-        raise HTTPException(409, "An account with this email already exists")
+        raise HTTPException(409, EMAIL_TAKEN)
     tenant_id = new_id()
     set_tenant_scope(db, tenant_id)  # writes are confined to the new organisation's scope
     t = Tenant(tenant_id=tenant_id, legal_name=body.legal_name.strip(), contracting_region=cell.region,
@@ -259,9 +291,133 @@ def appoint_admin(tenant_id: str, body: AdminSpec, ctx: Ctx = Depends(SUPER_ADMI
     t = _load(ctx, tenant_id)
     email = body.email.strip().lower()
     if _email_taken(ctx.db, email):
-        raise HTTPException(409, "An account with this email already exists")
+        raise HTTPException(409, EMAIL_TAKEN)
     temp = _appoint_admin(ctx, tenant_id, body.display_name, email)
     ctx.db.commit()
     out = _detail(ctx, t)
     out["initial_admin_password"] = temp
     return out
+
+
+# ---------------------------------------------------------------- Organisation Admins: account status and revocation
+# SA5 Backend Implementation Approval (Vijay Kumar, 3 December 2026), items 1 and 2, with the SA1 audit's BE-01/BE-02.
+STAFF_ACCOUNTS_UNAVAILABLE = ("Zoiko platform staff accounts cannot be deactivated or reactivated yet; only "
+                              "Organisation Admin accounts can")
+LAST_ADMIN = ("An active organisation must keep at least one active Organisation Admin; appoint a replacement first")
+
+
+class AccountStatusIn(BaseModel):
+    # Trimmed before the length check, as revoke_org_admin trims: a blank or padded reason is not a mandatory reason.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def _admin_assignments(db, tenant_id: str, principal_id: str | None = None, *, lock: bool = False) -> list:
+    """The organisation's TENANT_OWNER assignments in force (one principal's, if given)."""
+    q = select(RoleAssignment).where(RoleAssignment.tenant_id == tenant_id, RoleAssignment.role_code == ORG_ADMIN_ROLE,
+                                     RoleAssignment.scope_type == "TENANT", RoleAssignment.status == "ACTIVE")
+    if principal_id is not None:
+        q = q.where(RoleAssignment.principal_id == principal_id)
+    if lock:
+        q = q.with_for_update()
+    return [a for a in db.execute(q.order_by(RoleAssignment.record_seq)).scalars() if is_current(a)]
+
+
+def _keep_an_admin(db, t: Tenant, leaving: str) -> None:
+    """SA1 BE-01: "Refuse to leave an active organisation with no admin unless a replacement is named". A replacement
+    is named by appointing it first (POST .../admins); no other replacement mechanism is defined. An admin counts while
+    the assignment is in force and the account is ACTIVE (BE-02). Called under the organisation's admin lock, so two
+    concurrent removals cannot each count the other as the one who stays."""
+    if t.status != "ACTIVE":
+        return
+    holders = {a.principal_id for a in _admin_assignments(db, t.tenant_id)} - {leaving}
+    staying = db.execute(select(Actor.actor_id).where(Actor.tenant_id == t.tenant_id, Actor.actor_id.in_(holders),
+                                                      Actor.status == ACCOUNT_ACTIVE)).first() if holders else None
+    if staying is None:
+        raise HTTPException(409, LAST_ADMIN)
+
+
+def _lock_admins(ctx: Ctx, tenant_id: str) -> Tenant:
+    t = _load(ctx, tenant_id)
+    xact_lock(ctx.db, "organisation-admins", tenant_id)  # every change that can remove an admin takes this first
+    return t
+
+
+def _org_admin_account(ctx: Ctx, principal_id: str) -> tuple[Actor, Tenant]:
+    """The Organisation Admin `principal_id` names (it holds TENANT_OWNER in force), row-locked, with its organisation
+    scope stamped. Any other organisation member answers 404 like an unknown ID: the Super Admin manages admins, not
+    an organisation's people (INV-14)."""
+    db = ctx.db
+    with capability(db, "auth"):  # which organisation the principal belongs to (ZA-IAM-001 §22 lookup path)
+        found = db.execute(select(Actor.tenant_id).where(Actor.actor_id == principal_id)).first()
+    if found is None:
+        raise HTTPException(404, "principal not found")
+    if found.tenant_id is None:
+        # Isolated (SA5 BE-02): a tenant-less staff row is not writable by any runtime context under the 0007 policies,
+        # and no Data Architect decision defines the policy that would allow it.
+        raise HTTPException(409, STAFF_ACCOUNTS_UNAVAILABLE)
+    t = _lock_admins(ctx, found.tenant_id)
+    p = db.get(Actor, principal_id, with_for_update=True)
+    if p is None or p.tenant_id != t.tenant_id or not _admin_assignments(db, t.tenant_id, principal_id):
+        raise HTTPException(404, "principal not found")
+    return p, t
+
+
+@router.post("/principals/{principal_id}/deactivate")
+def deactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+    """SA5 BE-02: deactivate an Organisation Admin's account. Its sessions are revoked at once; it is refused at sign-in
+    and on every request until reactivated. Its admin assignment stays (removing the role is BE-01). Refused if it is
+    the last active admin of an ACTIVE organisation. Audited under the organisation as account.deactivated."""
+    p, t = _org_admin_account(ctx, principal_id)
+    if p.status == ACCOUNT_ACTIVE:
+        _keep_an_admin(ctx.db, t, p.actor_id)
+    set_account_status(ctx.db, p, ACCOUNT_DEACTIVATED, actor=ctx.actor, tenant_id=t.tenant_id, reason=body.reason,
+                       authority=list(ctx.authority))
+    ctx.db.commit()
+    return _detail(ctx, t)
+
+
+@router.post("/principals/{principal_id}/reactivate")
+def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+    """SA5 BE-02: reactivate a deactivated Organisation Admin's account (status only; no session is restored). Audited
+    under the organisation as account.reactivated."""
+    p, t = _org_admin_account(ctx, principal_id)
+    set_account_status(ctx.db, p, ACCOUNT_ACTIVE, actor=ctx.actor, tenant_id=t.tenant_id, reason=body.reason,
+                       authority=list(ctx.authority))
+    ctx.db.commit()
+    return _detail(ctx, t)
+
+
+# SA1 BE-01 permission: "manage_organisations + step-up".
+REVOKE_ORG_ADMIN = Requirement(("manage_organisations",), human=True, platform=True)
+
+
+def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -> dict:
+    """SA5 BE-01: revoke an Organisation Admin's TENANT_OWNER assignment with a mandatory reason, end that person's
+    sessions, and refuse to leave an ACTIVE organisation with no active admin (appoint the replacement first). Audited
+    as role.revoked (per assignment, with its history event) and organisation.admin_revoked. The caller commits.
+
+    NOT MOUNTED as a route. SA1 BE-01 requires "manage_organisations + step-up"; no step-up exists (BE-07, which is not
+    in the approved SA5 scope), and the requirement is not bypassed. POST /platform/organisations/{tenant_id}/admins/
+    {actor_id}/revoke {reason} is added once a step-up check can guard it. The authorization decision is made here as
+    well, so this cannot be called around it."""
+    ctx.check(REVOKE_ORG_ADMIN)
+    reason = (reason or "").strip()
+    if not 3 <= len(reason) <= 500:
+        raise HTTPException(422, "A reason of 3 to 500 characters is required")
+    db = ctx.db
+    t = _lock_admins(ctx, tenant_id)
+    p = db.get(Actor, principal_id, with_for_update=True)
+    held = _admin_assignments(db, tenant_id, principal_id, lock=True) if p is not None else []
+    if p is None or p.tenant_id != tenant_id or not held:
+        raise HTTPException(404, "Organisation Admin not found")
+    _keep_an_admin(db, t, p.actor_id)
+    for a in held:
+        close_assignment(db, a, actor=ctx.actor, reason=reason, authority=list(ctx.authority))
+    sync_role_cache(db, p)
+    revoked = end_sessions(db, p.actor_id)
+    audit(db, action="organisation.admin_revoked", object_type="Actor", object_id=p.actor_id, actor=ctx.actor,
+          tenant_id=tenant_id, prior=ORG_ADMIN_ROLE, new="REVOKED",
+          reason=f"{reason} ({revoked} session(s) revoked)"[:2000])
+    return {"principal_id": p.actor_id, "revoked_assignments": [a.assignment_id for a in held],
+            "sessions_revoked": revoked}

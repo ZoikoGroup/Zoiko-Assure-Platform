@@ -23,7 +23,8 @@ from ..engines import corrections, release_verification
 from ..models import (ApplicabilityEvaluation, AuditEvent, ContentRelease, ControlDefinition, FactDefinition,
                       FrameworkMapping, Instrument, ObligationDefinition, Provision, RegulatorySource,
                       RequirementVersion, SetVersion)
-from ..platform import audit, canonical_json, current_watermark, emit, next_record_seq, sha256_hex, to_dict
+from ..platform import (audit, canonical_json, current_watermark, emit, next_record_seq, sha256_hex, to_dict,
+                        utc_instants)
 from ..security import CONTENT_READERS, DOSSIER_READ, Ctx, authorize
 
 router = APIRouter(prefix="/catalog")
@@ -172,8 +173,8 @@ def source_versions(source_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))
                     "fingerprint_changed": prev is not None and prev.fingerprint != v.fingerprint,
                     "requirement_versions": counts.get(v.source_id, 0)})
         prev = v
-    return {"source_identity": {"authority": s.authority, "jurisdiction": s.jurisdiction, "locator": s.locator},
-            "snapshots": out}
+    return utc_instants({"source_identity": {"authority": s.authority, "jurisdiction": s.jurisdiction,
+                                             "locator": s.locator}, "snapshots": out})
 
 
 @router.get("/sources/{source_id}/diff")
@@ -207,7 +208,7 @@ def source_diff(source_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
                             "provision_count": counts.get(rv.requirement_version_id, 0)})
     del held
     out["requirements"] = [grouped[k] for k in sorted(grouped)]
-    return out
+    return utc_instants(out)
 
 
 @router.get("/sources/{source_id}/trace")
@@ -463,7 +464,8 @@ def regulatory_change_inbox(lifecycle: LIFECYCLES | None = None,
     items = cat.change_inbox_items(db, rows, pinned)
     nxt = (pagination.encode_cursor(scope=scope, query=fp, position=[rows[-1].record_seq, rows[-1].source_id],
                                     watermark=pinned) if more else None)
-    return pagination.page(items, next_cursor=nxt, limit=limit, watermark={"cell_id": CELL_ID, "record_seq": pinned})
+    return pagination.page(utc_instants(items), next_cursor=nxt, limit=limit,
+                           watermark={"cell_id": CELL_ID, "record_seq": pinned})
 
 
 class ProvisionEdit(BaseModel):
@@ -551,7 +553,7 @@ def requirement_history(rv_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))
                       AuditEvent.tenant_id.is_(None), AuditEvent.object_type.in_(HISTORY_OBJECTS),
                       AuditEvent.object_id.in_(sorted(object_ids) or ["-"]))
                       .order_by(AuditEvent.record_seq, AuditEvent.id)).scalars()]
-    return {"requirement_key": rv.requirement_key, "versions": out, "events": events}
+    return utc_instants({"requirement_key": rv.requirement_key, "versions": out, "events": events})
 
 
 @router.get("/requirements/{rv_id}/trace")
@@ -614,7 +616,7 @@ def odef_trace(odef_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
     o = ctx.db.get(ObligationDefinition, odef_id)
     if o is None:
         raise HTTPException(404, "obligation definition not found")
-    return cat.trace_obligation_definition(ctx.db, o)
+    return utc_instants(cat.trace_obligation_definition(ctx.db, o))
 
 
 class LinkIn(BaseModel):
@@ -795,7 +797,7 @@ def release_impact(release_id: str, as_of_record_seq: int | None = Query(default
                                       "message": "The release was not yet known at that record sequence."})
         out["tenant_impact"] = corrections.tenant_impact(ctx.db, tenant_id=ctx.actor.tenant_id, release=r,
                                                          as_of_seq=seq)
-    return out
+    return utc_instants(out)
 
 
 @router.get("/releases/{release_id}/verify")
@@ -816,7 +818,7 @@ def verify_release(release_id: str, response: Response, ctx: Ctx = Depends(autho
     recorded = release_verification.record(ctx.db, report, actor=ctx.actor)
     ctx.db.commit()
     response.headers["Za-Verification-Recorded"] = "true" if recorded else "false"
-    return report
+    return utc_instants(report)
 
 
 @router.get("/coverage")

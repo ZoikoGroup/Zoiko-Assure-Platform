@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -157,7 +157,8 @@ def _evaluate(sid, at=None) -> dict:
 
 
 def _attest(lineage, revision_id=None, key=None):
-    body = {"decision": "ADOPT", "authority_basis": "Board delegation OCV"}
+    """An attestation pinned with the current revision (or `revision_id`) and the evaluation it rests on."""
+    body = {"decision": "ADOPT", "authority_basis": "Board delegation OCV", **attest_pins(S["client"], H(CCO), lineage)}
     if revision_id:
         body["revision_id"] = revision_id
     headers = H(CCO) | ({"Idempotency-Key": key} if key else {})
@@ -228,6 +229,8 @@ def test_a_closure_dated_before_the_obligation_starts_is_refused_and_writes_noth
     r = _attest(x["lineage"], flagged.revision_id)
     assert _refused(r, x), r.text
     assert _ts(r.json()["detail"]["closing_valid_from"]) < x["start"]
+    # ZA-API-001 §03 (TASK-033): both instants of the refusal are UTC instants written with "Z"
+    assert all(r.json()["detail"][k].endswith("Z") for k in ("obligation_valid_from", "closing_valid_from")), r.text
     assert db_fingerprint() == before
     assert [(o.lifecycle, o.record_to_seq) for o in _obligations(x["sid"])] == [("ADOPTED", None)]
     cur = _current_determination(x["lineage"])

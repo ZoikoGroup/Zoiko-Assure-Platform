@@ -24,7 +24,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"CVI-{TAG}-REG"
@@ -129,7 +129,7 @@ def _adopt(client, name, odef, tenant=TA, actor=CCO) -> dict:
     assert ev.status_code == 200, ev.text
     lineage = ev.json()["current_determination"]["lineage_id"]
     a = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(actor),
-                    json={"decision": "ADOPT", "authority_basis": "Board CVI"})
+                    json={"decision": "ADOPT", "authority_basis": "Board CVI", **attest_pins(client, H(actor), lineage)})
     assert a.status_code == 200, a.text
     return {"sid": sid, "evaluation": ev.json(), "obligation": a.json()["obligation"]}
 

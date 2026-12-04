@@ -237,9 +237,11 @@ def test_state_and_fields_are_those_of_the_original_derivation(client, org, monk
 
 
 def _jsonable(o):
-    """The value as the response encoder renders it (datetimes as the API writes them)."""
+    """The value as the response encoder renders it (datetimes as the API writes them: UTC instants with "Z", ZA-API-001
+    §03, app.platform.utc_instants since TASK-033)."""
     from fastapi.encoders import jsonable_encoder
-    return jsonable_encoder(o)
+    from app.platform import utc_instants
+    return jsonable_encoder(utc_instants(o))
 
 
 def test_output_is_deterministic_at_one_watermark_and_reads_write_nothing(client, org, monkeypatch):

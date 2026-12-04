@@ -330,12 +330,12 @@ jobs:
           --label "Backend suite on PostgreSQL 17"
           --no-skips
           --require test_rls=5
-          --require test_pg_bootstrap=3
+          --require test_pg_bootstrap=8
           --require test_migrations=16
           --require test_immutability=7
           --require test_snapshot_determinism=4
           --require test_rule_integrity=19
-          --require test_tenant_security=28
+          --require test_tenant_security=49
           --require test_auth_session_security=10
           --require test_role_registry=16
           --require test_your_access=8
@@ -354,7 +354,7 @@ jobs:
           --require test_obligation_definition_authoring=12
           --require test_backend_remediation=56
           --require test_control_mappings=31
-          --require test_redis_cache=32
+          --require test_redis_cache=66
           --require test_issue_remediation=13
           --require test_control_issues=10
           --require test_mapping_traceability=18
@@ -401,7 +401,7 @@ jobs:
           --require test_inline_set_literal_validation=46
           --require test_rule_runtime_invariant_validation=29
           --require test_evaluator_build_replay_governance=8
-          --require test_decision_table_semantic_duplicates=43
+          --require test_decision_table_semantic_duplicates=50
           --require test_raw_ast_decision_table_duplicates=47
           --require test_decimal_canonicalization_guard=33
           --require test_date_timestamp_input_integrity=17
@@ -457,6 +457,32 @@ jobs:
           --require test_control_state_provenance=12
           --require test_dossier_control_resolution=9
           --require test_applicability_evaluator_purity=37
+          --require test_fact_temporal_lineage=29
+          --require test_fact_profile_perspective=15
+          --require test_exception_time_bounds=11
+          --require test_instant_utc_storage=41
+          --require test_utc_instant_serialization=40
+          --require test_compensation_expression_temporal=20
+          --require test_requirement_verification_concurrency=14
+          --require test_correction_impact_knowledge_order=7
+          --require test_rule_draft_put_and_test_consistency=36
+          --require test_extraction_without_proposals=12
+          --require test_exception_reason_validation=25
+          --require test_occurrence_closure_serialisation=15
+          --require test_compensation_chain_composition=34
+          --require test_correction_lifecycle_integrity=8
+          --require test_regulatory_seed_remediation=14
+          --require test_engines=27
+          --require test_risk_acceptance_statement=27
+          --require test_rule_peer_approval_human=16
+          --require test_rule_draft_optimistic_revision=25
+          --require test_rule_diff_deterministic_order=8
+          --require test_ast_node_id_identity=33
+          --require test_attestation_mandatory_pins=12
+          --require test_rule_diff_sides=22
+          --require test_platform_email_uniqueness=12
+          --require test_account_email_unique_index=11
+          --require test_account_lifecycle=34
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"

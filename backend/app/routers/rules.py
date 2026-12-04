@@ -1,10 +1,12 @@
 """Rule authoring, validation, golden vectors, shadow impact and signed release (ZA-RUL-001 §§10-17)."""
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 
@@ -111,11 +113,53 @@ def list_drafts(ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS))):
     return out
 
 
+# ZA-API-001 §09 optimistic concurrency for the mutable rule draft (RUL §17 "PUT /rule-drafts/{id} Edit draft using
+# optimistic revision"): "Response includes ETag; update requires If-Match. Stale revision -> 412 precondition_failed."
+# "ETags are opaque quoted values derived from the server resource revision/representation ... Weak ETags are not used for
+# concurrency-sensitive mutations." If-Match is evaluated as RFC 9110 §13.1.1 defines it. A request without If-Match is
+# answered as before: the frontend's edits send none yet, so the header is not required here (TASK-051).
+_ETAG = r'(W/)?("[\x21\x23-\x7e\x80-\xff]*")'
+_ETAG_LIST = re.compile(rf"[ \t]*(?:{_ETAG}[ \t]*)?(?:,[ \t]*(?:{_ETAG}[ \t]*)?)*")
+IfMatch = Annotated[str | None, Header(alias="If-Match")]
+
+
+def _etag(d: RuleDraft) -> str:
+    """The draft's current strong entity-tag: its identity and revision (every content edit is a new revision)."""
+    return f'"{d.draft_id}.{d.revision}"'
+
+
+def _answer_etag(response: Response | None, d: RuleDraft) -> None:
+    """Sets the ETag on the HTTP response. The handlers take `response` after `ctx` and default it to None, so the
+    in-process calls the race tests make (handler(draft_id, body, ctx)) keep working; they have no response to set."""
+    if response is not None:
+        response.headers["ETag"] = _etag(d)
+
+
+def _if_match_holds(value: str, current: str) -> bool:
+    """RFC 9110 §13.1.1: "*" holds for an existing draft; a list of entity-tags holds if one matches the current one under
+    the strong comparison (a weak tag never does); any other value holds false."""
+    if value.strip(" \t") == "*":
+        return True
+    if not _ETAG_LIST.fullmatch(value):
+        return False
+    return any(not weak and tag == current for weak, tag in re.findall(_ETAG, value))
+
+
+def _precondition_failed(d: RuleDraft) -> JSONResponse:
+    """ZA-API-001 §09 "Conflict detail" (RFC 9457 problem details). Its request_id is not given: no request identifier
+    exists in this API yet (X-Assure-Request-Id, §04, is not implemented), and none is invented here."""
+    etag = _etag(d)
+    return JSONResponse(status_code=412, media_type="application/problem+json", headers={"ETag": etag}, content={
+        "type": "https://api.zoikoassure.com/problems/precondition-failed", "title": "Resource revision changed",
+        "status": 412, "code": "precondition_failed", "resource_id": d.draft_id, "current_etag": etag})
+
+
 @router.get("/drafts/{draft_id}")
-def get_draft(draft_id: str, ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS))):
+def get_draft(draft_id: str, ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS)), response: Response = None):
     d = ctx.db.get(RuleDraft, draft_id)
     if not d:
         raise HTTPException(404)
+    _answer_etag(response, d)
     x = to_dict(d)
     x["obligation_definition"] = ctx.db.get(ObligationDefinition, d.obligation_definition_id).key
     x["shadow_report"] = _shadow_for(ctx.actor.tenant_id, d.shadow_report)  # cross-organisation counts (API-001 §17)
@@ -123,39 +167,65 @@ def get_draft(draft_id: str, ctx: Ctx = Depends(authorize(*READ, *CONTENT_READER
     return x
 
 
-@router.post("/drafts")
-def create_draft(body: DraftIn, ctx: Ctx = Depends(authorize("content_author", platform=True))):
+def _refuse_draft_content(ctx: Ctx, body: DraftIn) -> None:
+    """The refusals every write of a draft's content makes, creation and edit alike, before anything is written: the
+    obligation definition must exist (404, never a database integrity error surfacing as a 500), and FIRST_MATCH table
+    semantics are prohibited (RUL-REQ-012; the compiler refuses them too, RUL_PROHIBITED_CONSTRUCT)."""
     if not ctx.db.get(ObligationDefinition, body.obligation_definition_id):
         raise HTTPException(404, "obligation definition")
     if body.decision_table and body.decision_table.get("table_mode") == "FIRST_MATCH":
         raise HTTPException(422, "FIRST_MATCH is prohibited (RUL-REQ-012)")
-    d = RuleDraft(**body.model_dump(), author_id=ctx.actor.actor_id)
-    cur = ctx.db.execute(select(RuleVersion).where(RuleVersion.obligation_definition_id == body.obligation_definition_id)
+
+
+def _supersedes_for(ctx: Ctx, odef_id: str) -> str | None:
+    """The RuleVersion a draft for this obligation definition supersedes: the definition's highest version, or none.
+    Creation records it; an edit that moves the draft to another definition records it again the same way, so the draft
+    never names a version of the definition it left (the rule page diffs the draft against this version)."""
+    cur = ctx.db.execute(select(RuleVersion).where(RuleVersion.obligation_definition_id == odef_id)
                          .order_by(RuleVersion.version.desc())).scalars().first()
-    d.supersedes_rule_version_id = cur.rule_version_id if cur else None
+    return cur.rule_version_id if cur else None
+
+
+@router.post("/drafts")
+def create_draft(body: DraftIn, ctx: Ctx = Depends(authorize("content_author", platform=True)),
+                 response: Response = None):
+    _refuse_draft_content(ctx, body)
+    d = RuleDraft(**body.model_dump(), author_id=ctx.actor.actor_id)
+    d.supersedes_rule_version_id = _supersedes_for(ctx, body.obligation_definition_id)
     ctx.db.add(d)
     ctx.db.flush()
     emit(ctx.db, event_type="rule.draft_created", aggregate_type="RuleDraft", aggregate_id=d.draft_id,
          payload={"obligation_definition_id": d.obligation_definition_id, "author": ctx.actor.actor_id})
     ctx.db.commit()
+    _answer_etag(response, d)
     return to_dict(d)
 
 
 @router.put("/drafts/{draft_id}")
-def update_draft(draft_id: str, body: DraftIn, ctx: Ctx = Depends(authorize("content_author", platform=True))):
+def update_draft(draft_id: str, body: DraftIn, ctx: Ctx = Depends(authorize("content_author", platform=True)),
+                 response: Response = None, if_match: IfMatch = None):
     # Locked like the approvals: an edit and an approval are ordered, so the review reset below always sees, and clears,
     # an approval committed just before it (unlocked, the reset could miss it and leave an approval of older content).
     d = _locked_draft(ctx, draft_id)
     if d.status in ("PUBLISHED", "RELEASE_READY"):
         raise HTTPException(409, "Frozen artifact; create a new draft")
+    # The precondition, read under the row lock (a concurrent edit with the same tag waits, then sees the new revision):
+    # after the checks that need no request content, just before the content is processed (RFC 9110 §13.2.1).
+    if if_match is not None and not _if_match_holds(if_match, _etag(d)):
+        return _precondition_failed(d)  # nothing written; the transaction ends with the request
+    _refuse_draft_content(ctx, body)  # the same refusals as creation, before the draft is changed
+    retargeted = body.obligation_definition_id != d.obligation_definition_id
     for k, v in body.model_dump().items():
         setattr(d, k, v)
+    if retargeted:  # derived as creation derives it; an edit within the same definition keeps the recorded version
+        d.supersedes_rule_version_id = _supersedes_for(ctx, d.obligation_definition_id)
     d.revision += 1
     d.status = "DRAFT"  # any edit invalidates prior review/test approvals
     d.peer_reviewer_id = d.legal_reviewer_id = None
     d.validation_report = d.vector_report = d.shadow_report = None
     d.updated_at = utcnow()
     ctx.db.commit()
+    _answer_etag(response, d)
     return to_dict(d)
 
 
@@ -181,13 +251,21 @@ def validate(draft_id: str, ctx: Ctx = Depends(authorize("content_author", platf
 
 @router.post("/drafts/{draft_id}/test")
 def test_vectors(draft_id: str, ctx: Ctx = Depends(authorize("content_author", platform=True))):
-    d = ctx.db.get(RuleDraft, draft_id)
-    if d is None:
-        raise HTTPException(404, "rule draft not found")
+    # Locked like edits, validation and review (RUL §17 "Results linked to draft revision"): the revision tested is the
+    # revision the report is stored on. An edit committed first is tested; an edit that comes later waits, then clears
+    # the report with the other reviews (RUL §10 "edits create new draft revision and invalidate approvals/tests").
+    # RUL §10: PUBLISHED is immutable and RELEASE_READY frozen; as validate, a test of either reports on the content as
+    # it stands today and stores nothing.
+    d = _locked_draft(ctx, draft_id)
     rep = _validate(ctx, d, mappings=False)
     if not rep["ok"]:
         raise HTTPException(422, {"error": "RUL_SCHEMA_INVALID", "validation": rep})
     vr = rules.run_golden_vectors(rep["compiled_ast"], d.golden_vectors, appl.load_fact_defs(ctx.db), appl.load_sets(ctx.db))
+    # RUL §17 /test: "Results linked to draft revision/evaluator build". The report names its evaluator_build; it also
+    # names the revision it ran on, under the name the sandbox uses (draft_revision), whether stored or only returned.
+    vr = {**vr, "draft_revision": d.revision}
+    if d.status in ("PUBLISHED", "RELEASE_READY"):
+        return vr
     d.vector_report = vr
     ctx.db.commit()
     return vr
@@ -258,6 +336,9 @@ def submit_review(draft_id: str, ctx: Ctx = Depends(authorize("content_author", 
         ctx.db.commit()
         raise _validation_refusal(rep, "review")
     vr = rules.run_golden_vectors(rep["compiled_ast"], d.golden_vectors, appl.load_fact_defs(ctx.db), appl.load_sets(ctx.db))
+    # The stored report names the revision it ran on, as /test's does (draft_revision): the draft row is locked and re-read
+    # above, so this is the revision of exactly the content just evaluated. The refusal below returns the same report.
+    vr = {**vr, "draft_revision": d.revision}
     d.vector_report = vr
     if not vr["all_passed"] or vr["missing_mandatory_classes"]:
         ctx.db.commit()
@@ -300,7 +381,10 @@ def _validation_refusal(rep: dict, stage: str) -> HTTPException:
 
 
 @router.post("/drafts/{draft_id}/peer-approve")
-def peer_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_peer_review", platform=True))):
+def peer_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_peer_review", human=True, platform=True))):
+    # A named HUMAN reviewer, as legal approval and publication require (RUL-REQ-021 and the §10 role table: the AI
+    # Assistant may not approve). AGENT actors were already refused by every route guard; human=True also refuses the
+    # other non-human principal types (SERVICE, SIGNED_CONTENT, EXTERNAL_AUDITOR) that could hold the role.
     d = _locked_draft(ctx, draft_id)
     if d.status != "IN_REVIEW":
         raise HTTPException(409, "Draft not in review")
@@ -693,54 +777,136 @@ def version(rv_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, *CONTENT_REA
     return to_dict(r)
 
 
+def _kids(n: dict, key: str):
+    """A node's `children` / `args` when they are a list. The diff reads any stored draft, and validation (which refuses
+    anything else, RUL_SCHEMA_INVALID) may not have run: another value holds no nodes, as a child that is not a dict is
+    no node."""
+    kids = n.get(key)
+    return kids if isinstance(kids, list) else ()
+
+
 def _index(n, out):
     if isinstance(n, dict) and "node_id" in n:
-        out[n["node_id"]] = {k: v for k, v in n.items() if k not in ("children", "args", "child")}
+        try:
+            out[n["node_id"]] = {k: v for k, v in n.items() if k not in ("children", "args", "child")}
+        except TypeError:  # an unhashable node_id identifies nothing: treated as a node without one
+            return out
         for k in ("children", "args"):
-            for c in n.get(k, []) or []:
+            for c in _kids(n, k):
                 _index(c, out)
         if n.get("child"):
             _index(n["child"], out)
     return out
 
 
+# WF-RUL-03 "Before / after": each compared side as stored, in the representation GET /rules/versions/{id} and
+# GET /rules/drafts/{id} already return (to_dict), limited to identity, valid time and, for a RuleVersion (which stores
+# them at publication), the executable hash and the schema, operator-set and set versions it was released under. A draft
+# stores none of these (its hash is computed by validation, its versions are fixed at publication), so none is reported
+# for it: which hash and versions stand for a draft is an open decision and is not inferred here.
+_VERSION_SIDE = ("rule_version_id", "obligation_definition_id", "version", "valid_from", "valid_to", "ast_hash",
+                 "rule_schema_version", "operator_set_version", "set_refs")
+_DRAFT_SIDE = ("draft_id", "obligation_definition_id", "revision", "valid_from", "valid_to")
+
+
 @router.get("/diff")
 def diff(a: str, b: str, ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS))):
-    """Semantic diff by stable node id between RuleVersions or drafts (WF-RUL-03)."""
+    """Semantic diff by stable node id between RuleVersions or drafts (WF-RUL-03); `a` is the before side, `b` the after.
+    The existing sections are unchanged. Added: `before` / `after` (each side as stored, see _VERSION_SIDE) and
+    `source_mapping_changes` (per source mapping, see _source_mapping_diff). No change class is computed: none is
+    derivable from the diff without an owner decision."""
     def load(x):
         rv = ctx.db.get(RuleVersion, x)
         if rv:
-            return rv.canonical_ast, rv.source_mappings, rv.required_facts
+            row = to_dict(rv)
+            return rv.canonical_ast, rv.source_mappings, rv.required_facts, {k: row[k] for k in _VERSION_SIDE}
         d = ctx.db.get(RuleDraft, x)
         if d:
             ast, _ = _compiled(d)
-            return ast, d.source_mappings, sorted(_req(ast))
+            row = to_dict(d)
+            return ast, d.source_mappings, sorted(_req(ast), key=_node_order), {k: row[k] for k in _DRAFT_SIDE}
         raise HTTPException(404, x)
     def _req(n):
+        # A stored draft may not have passed validation: a FACT_REF without a fact, or with an unhashable one, names no
+        # fact; facts of mixed types are ordered as node IDs are (_node_order: the same string order for valid rules).
         s = set()
         if isinstance(n, dict):
-            if n.get("node_type") == "FACT_REF":
-                s.add(n["fact"])
+            if n.get("node_type") == "FACT_REF" and "fact" in n:
+                try:
+                    s.add(n["fact"])
+                except TypeError:
+                    pass
             for k in ("children", "args"):
-                for c in n.get(k, []) or []:
+                for c in _kids(n, k):
                     s |= _req(c)
             if n.get("child"):
                 s |= _req(n["child"])
         return s
-    def executable(node):
-        """The node as a release carries it: the unchanged canonicalizer the executable hash applies (§11 stage 7,
-        §12). A draft holds the authored spelling and a RuleVersion the canonical one ("50000000.00" / "5E+7"), so
-        comparing them as stored reported a change the hash does not see; RUL §12: "Pretty-printed authoring JSON is
-        not the signed authority", §14: EDITORIAL_METADATA only "if executable artifact/hash unaffected". A node the
-        canonicalizer cannot read (an invalid draft literal) is compared as written. Output stays as stored."""
+    (aa, asm, areq, aside), (ba, bsm, breq, bside) = load(a), load(b)
+    return {**_ast_node_diff(aa, ba), "facts_added": sorted(set(breq) - set(areq), key=_node_order),
+            "facts_removed": sorted(set(areq) - set(breq), key=_node_order), "source_mappings_changed": asm != bsm,
+            "before": aside, "after": bside, "source_mapping_changes": _source_mapping_diff(asm, bsm)}
+
+
+def _source_mapping_index(mappings) -> dict | None:
+    """Source mappings by source_mapping_id, under the identity validation enforces (catalog.
+    draft_source_mapping_problems: every record a dict with an ID, no ID twice). A side that does not meet it (a draft
+    not yet validated) has no per-mapping identity: None."""
+    if not isinstance(mappings, list):
+        return None
+    out: dict = {}
+    for m in mappings:
+        mid = m.get("source_mapping_id") if isinstance(m, dict) else None
         try:
-            return rules.canonicalize(node)
-        except (ArithmeticError, ValueError, TypeError, KeyError):
-            return node
-    (aa, asm, areq), (ba, bsm, breq) = load(a), load(b)
-    ia, ib = _index(aa, {}), _index(ba, {})
-    changed = [{"node_id": k, "before": ia[k], "after": ib[k]} for k in ia.keys() & ib.keys()
-               if executable(ia[k]) != executable(ib[k])]
-    return {"added": [ib[k] for k in ib.keys() - ia.keys()], "removed": [ia[k] for k in ia.keys() - ib.keys()],
-            "changed": changed, "facts_added": sorted(set(breq) - set(areq)), "facts_removed": sorted(set(areq) - set(breq)),
-            "source_mappings_changed": asm != bsm}
+            if not mid or mid in out:
+                return None
+        except TypeError:  # an unhashable ID identifies nothing
+            return None
+        out[mid] = m
+    return out
+
+
+def _source_mapping_diff(a_mappings, b_mappings) -> dict | None:
+    """The source-mapping section by mapping, in the AST section's form: mappings added, removed, and changed (same
+    source_mapping_id, any difference in the stored record: the comparison source_mappings_changed already makes, without
+    its dependence on list order), each list in source_mapping_id order (_node_order). None when either side has no
+    per-mapping identity; source_mappings_changed still reports whether the stored lists differ."""
+    ia, ib = _source_mapping_index(a_mappings), _source_mapping_index(b_mappings)
+    if ia is None or ib is None:
+        return None
+    return {"added": [ib[k] for k in sorted(ib.keys() - ia.keys(), key=_node_order)],
+            "removed": [ia[k] for k in sorted(ia.keys() - ib.keys(), key=_node_order)],
+            "changed": [{"source_mapping_id": k, "before": ia[k], "after": ib[k]}
+                        for k in sorted(ia.keys() & ib.keys(), key=_node_order) if ia[k] != ib[k]]}
+
+
+def _executable_form(node):
+    """The node as a release carries it: the unchanged canonicalizer the executable hash applies (§11 stage 7, §12). A
+    draft holds the authored spelling and a RuleVersion the canonical one ("50000000.00" / "5E+7"), so comparing them as
+    stored reported a change the hash does not see; RUL §12: "Pretty-printed authoring JSON is not the signed authority",
+    §14: EDITORIAL_METADATA only "if executable artifact/hash unaffected". A node the canonicalizer cannot read (an
+    invalid draft literal) is compared as written. Output stays as stored."""
+    try:
+        return rules.canonicalize(node)
+    except (ArithmeticError, ValueError, TypeError, KeyError):
+        return node
+
+
+def _ast_node_diff(a_ast, b_ast) -> dict:
+    """The AST section of the semantic diff, ZA-RUL-001 §14: "Added/removed/changed nodes by stable node ID". Each list
+    is in node_id order, the identity the section is defined by. Built from set operations alone, the lists came out in
+    string-hash order, which Python randomises per process: the same two rules diffed by two server processes (or one
+    process after a restart) listed the same nodes in different orders. Membership and comparison are unchanged."""
+    ia, ib = _index(a_ast, {}), _index(b_ast, {})
+    return {"added": [ib[k] for k in sorted(ib.keys() - ia.keys(), key=_node_order)],
+            "removed": [ia[k] for k in sorted(ia.keys() - ib.keys(), key=_node_order)],
+            "changed": [{"node_id": k, "before": ia[k], "after": ib[k]}
+                        for k in sorted(ia.keys() & ib.keys(), key=_node_order)
+                        if _executable_form(ia[k]) != _executable_form(ib[k])]}
+
+
+def _node_order(node_id) -> tuple:
+    """String node IDs in string order (validation accepts only strings, ZA-RUL-001 §04). A draft that has not passed
+    validation may still hold another type, and the diff reads any draft: such IDs follow the strings, ordered by type
+    and spelling, so they neither break the sort nor make it depend on hashing."""
+    return (0, node_id, "") if isinstance(node_id, str) else (1, type(node_id).__name__, repr(node_id))

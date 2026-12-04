@@ -27,7 +27,7 @@ from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from .db import SessionLocal, capability, get_db, set_principal, set_system_scope
-from .models import Actor, AuthCredential, AuthSession, RoleAssignment
+from .models import ACCOUNT_ACTIVE, Actor, AuthCredential, AuthSession, RoleAssignment
 from .platform import audit, ensure_utc
 
 log = logging.getLogger(__name__)
@@ -260,7 +260,7 @@ def get_ctx(request: Request, authorization: str | None = Header(default=None),
             db.info["revalidate_session"] = True  # this request's writes commit only while its session is live
         else:
             actor = db.get(Actor, x_actor_id)
-            if actor is None:
+            if actor is None or actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: a deactivated account is refused
                 raise HTTPException(401, "Unknown actor")
             set_principal(db, actor.tenant_id, actor.actor_id)  # PostgreSQL RLS: this request sees only its tenant
         if not tenant_active(db, actor):

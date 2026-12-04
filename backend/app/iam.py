@@ -33,7 +33,9 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from .models import Actor, LegalEntity, RoleAssignment, RoleAssignmentEvent
+from .db import capability
+from .models import (ACCOUNT_DEACTIVATED, Actor, AuthCredential, AuthSession, LegalEntity, RoleAssignment,
+                     RoleAssignmentEvent)
 from .platform import audit, ensure_utc, next_record_seq
 
 TENANT, LEGAL_ENTITY, PLATFORM = "TENANT", "LEGAL_ENTITY", "PLATFORM"
@@ -293,21 +295,84 @@ def revoke_role(ctx, assignment_id: str, reason: str) -> RoleAssignment:
     if a.status != ACTIVE:
         raise HTTPException(409, f"Role assignment is already {a.status}.")
     principal = _target(ctx, a.principal_id)
-    now, seq = _now(), next_record_seq(ctx.db)
-    prior_end = ensure_utc(a.valid_to)
-    a.status, a.revoked_at, a.revoked_by, a.revoke_reason, a.revoked_record_seq = (
-        REVOKED, now, ctx.actor.actor_id, reason.strip(), seq)
-    if prior_end is None or prior_end > now:  # closure: never later than the revocation, never before the start
-        a.valid_to = max(now, ensure_utc(a.valid_from))
-    ctx.db.flush()
-    _record(ctx.db, a, REVOKED_EVENT, actor_id=ctx.actor.actor_id, reason=a.revoke_reason, authority=authority,
-            record_seq=seq)
-    audit(ctx.db, action="role.revoked", object_type="RoleAssignment", object_id=a.assignment_id, actor=ctx.actor,
-          tenant_id=ctx.tenant, prior=ACTIVE, new=REVOKED, record_seq=seq,
-          reason=(f"{a.role_code} for {a.principal_id} at {a.scope_type} {a.scope_id}; grantor authority "
-                  f"{','.join(authority)}; policy {AUTHZ_POLICY_VERSION}; {a.revoke_reason}")[:2000])
+    close_assignment(ctx.db, a, actor=ctx.actor, reason=reason, authority=authority)
     _sync_role_cache(ctx.db, principal)
     return a
+
+
+def close_assignment(db: Session, a: RoleAssignment, *, actor: Actor, reason: str, authority: list[str]) -> None:
+    """Close an ACTIVE assignment now (IAM §22: revocation is a closure; the row and its history remain): the closure
+    columns, a REVOKED event and a ``role.revoked`` audit record under the assignment's organisation. The caller has
+    authorised the revocation, locked the row and refreshes the principal's role cache afterwards."""
+    now, seq = _now(), next_record_seq(db)
+    prior_end = ensure_utc(a.valid_to)
+    a.status, a.revoked_at, a.revoked_by, a.revoke_reason, a.revoked_record_seq = (
+        REVOKED, now, actor.actor_id, reason.strip(), seq)
+    if prior_end is None or prior_end > now:  # closure: never later than the revocation, never before the start
+        a.valid_to = max(now, ensure_utc(a.valid_from))
+    db.flush()
+    _record(db, a, REVOKED_EVENT, actor_id=actor.actor_id, reason=a.revoke_reason, authority=authority, record_seq=seq)
+    audit(db, action="role.revoked", object_type="RoleAssignment", object_id=a.assignment_id, actor=actor,
+          tenant_id=a.tenant_id, prior=ACTIVE, new=REVOKED, record_seq=seq,
+          reason=(f"{a.role_code} for {a.principal_id} at {a.scope_type} {a.scope_id}; grantor authority "
+                  f"{','.join(authority)}; policy {AUTHZ_POLICY_VERSION}; {a.revoke_reason}")[:2000])
+
+
+def sync_role_cache(db: Session, principal: Actor) -> None:
+    """Public form of the org_actor.roles cache refresh, for revocations made outside this module (SA5 BE-01)."""
+    _sync_role_cache(db, principal)
+
+
+# ---------------------------------------------------------------- accounts (SA5 BE-02)
+def end_sessions(db: Session, principal_id: str) -> int:
+    """Revoke every session of the principal that is not revoked yet, now; returns how many. A request still in flight
+    on one of them cannot commit afterwards (app/security.py ``_revalidate_session``)."""
+    now, n = _now(), 0
+    with capability(db, "auth"):  # the identity tables are reachable only under this capability (migration 0007)
+        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == principal_id,
+                                                      AuthSession.revoked_at.is_(None))).scalars():
+            s.revoked_at, n = now, n + 1
+        db.flush()
+    return n
+
+
+def set_account_status(db: Session, principal: Actor, status: str, *, actor: Actor, tenant_id: str | None, reason: str,
+                       authority: list[str]) -> int:
+    """Deactivate or reactivate `principal` (SA1 BE-02), already authorised, scoped and row-locked by the caller.
+
+    Deactivation revokes every session at once; sign-in and every request refuse the account from then on (app/auth.py,
+    app/security.py). Reactivation restores the status only: no session comes back, and role assignments are untouched
+    either way (deactivation never closed them). Audited as ``account.deactivated`` / ``account.reactivated`` under the
+    principal's organisation. Returns the number of sessions revoked."""
+    prior = principal.status
+    if prior == status:
+        raise HTTPException(409, f"Account is already {status}")
+    with capability(db, "auth"):  # sign-in locks this row before it reads the status, so the two serialise
+        db.get(AuthCredential, principal.actor_id, with_for_update=True)
+    principal.status = status
+    db.flush()
+    revoked = end_sessions(db, principal.actor_id) if status == ACCOUNT_DEACTIVATED else 0
+    audit(db, action="account.deactivated" if status == ACCOUNT_DEACTIVATED else "account.reactivated",
+          object_type="Actor", object_id=principal.actor_id, actor=actor, tenant_id=tenant_id, prior=prior, new=status,
+          reason=(reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else "")
+                  + (f"; authority {','.join(authority)}" if authority else ""))[:2000])
+    return revoked
+
+
+def account_target(ctx, principal_id: str) -> Actor:
+    """The principal of the caller's organisation whose account a security administrator deactivates or reactivates
+    (SA1 BE-02 "a tenant equivalent for security admins"), row-locked. Never the caller itself, and never a principal
+    holding a role in force that the caller could not revoke (ASSIGNABILITY): an Organisation Admin's account is the
+    Zoiko Super Admin's to manage, and a security admin's the Organisation Admin's. 404 outside the organisation."""
+    if principal_id == ctx.actor.actor_id:
+        raise ctx.deny("SELF_DEACTIVATION", "A principal cannot deactivate or reactivate its own account.")
+    p = _target(ctx, principal_id)
+    for a in active_assignments(ctx.db, p):
+        rule = ASSIGNABILITY.get(a.role_code)
+        if rule is None or not _grantor_holds(ctx, rule):
+            raise ctx.deny("ACCOUNT_NOT_MANAGEABLE", f"Principal {p.actor_id} holds {a.role_code}, which this actor "
+                                                     "cannot revoke, so it cannot change that account's status.")
+    return p
 
 
 def assignments_of_tenant(db: Session, tenant_id: str, principal_id: str | None = None,

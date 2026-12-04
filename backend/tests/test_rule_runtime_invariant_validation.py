@@ -257,7 +257,7 @@ def _table(cols, rows, mode="ANY_MATCH", vectors=TYPE_VECTORS):
                  vectors=vectors)
 
 
-EU_COL = {"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"}
+EU_COL = {"column_id": "c_eu", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"}
 STRUCTURES = {
     # defect 1: a value as the rule root validated, then every evaluation raised RUL_UNKNOWN_NODE
     "root_is_a_value": (_value_root, "RUL_TYPE_MISMATCH"),
@@ -279,12 +279,12 @@ STRUCTURES = {
     # defect 5: an authored condition the compiler silently left out of the AST
     "table_cell_for_undeclared_column": (lambda: _table([EU_COL], [("r1", {"c_eu": True, "c_tpye": "CREDIT_INSTITUTION"})]),
                                          "RUL_SCHEMA_INVALID"),
-    "table_duplicate_column_id": (lambda: _table([{"column_id": "c", "fact": EU, "value_type": "BOOLEAN"},
-                                                  {"column_id": "c", "fact": TYPE, "value_type": "ENUM"}],
+    "table_duplicate_column_id": (lambda: _table([{"column_id": "c", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"},
+                                                  {"column_id": "c", "fact": TYPE, "operator": "EQ", "value_type": "ENUM"}],
                                                  [("r1", {"c": "CREDIT_INSTITUTION"})]), "RUL_SCHEMA_INVALID"),
     # defect 4: SINGLE_MATCH rows "proved" exclusive by different spellings of one instant
     "single_match_rows_equal_by_value": (lambda: _table(
-        [{"column_id": "c_ts", "fact": TS, "value_type": "TIMESTAMP"}],
+        [{"column_id": "c_ts", "fact": TS, "operator": "EQ", "value_type": "TIMESTAMP"}],
         [("r1", {"c_ts": REPORTED}), ("r2", {"c_ts": "2026-06-01T01:00:00+01:00"})],
         mode="SINGLE_MATCH_VALIDATED", vectors=TS_VECTORS), "RUL_DECISION_OVERLAP"),
 }
@@ -345,9 +345,9 @@ def test_single_match_with_a_matching_row_and_an_unknown_row_is_an_invariant_bre
     assert e.value.code == "RUNTIME_RULE_INVARIANT_BREACH" and e.value.node_id == "s_root"
     proven, issues = rules.compile_decision_table({
         "table_mode": "SINGLE_MATCH_VALIDATED", "decision_table_id": "dt",
-        "columns": [{"column_id": "c_type", "fact": TYPE, "value_type": "ENUM"},
-                    {"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"},
-                    {"column_id": "c_micro", "fact": MICRO, "value_type": "BOOLEAN"}],
+        "columns": [{"column_id": "c_type", "fact": TYPE, "operator": "EQ", "value_type": "ENUM"},
+                    {"column_id": "c_eu", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"},
+                    {"column_id": "c_micro", "fact": MICRO, "operator": "EQ", "value_type": "BOOLEAN"}],
         "rows": [{"row_id": "r1", "cells": {"c_type": "CREDIT_INSTITUTION", "c_eu": True, "c_micro": "ANY"},
                   "source_mappings": ["s"]},
                  {"row_id": "r2", "cells": {"c_type": "PAYMENT_INSTITUTION", "c_eu": "ANY", "c_micro": True},
@@ -369,7 +369,8 @@ def test_single_match_exclusivity_is_proved_on_values_not_cell_text(value_type, 
 
     def overlaps(a, b):
         _, issues = rules.compile_decision_table({
-            "table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c", "fact": fact, "value_type": value_type}],
+            "table_mode": "SINGLE_MATCH_VALIDATED",
+            "columns": [{"column_id": "c", "fact": fact, "operator": "EQ", "value_type": value_type}],
             "rows": [{"row_id": "r1", "cells": {"c": a}, "source_mappings": ["s"]},
                      {"row_id": "r2", "cells": {"c": b}, "source_mappings": ["s"]}]})
         return "RUL_DECISION_OVERLAP" in {i["code"] for i in issues}

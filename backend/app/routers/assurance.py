@@ -18,7 +18,7 @@ from ..models import (AdoptionAttestation, ApplicabilityDetermination, Applicabi
                       EvidenceArtifact, ExceptionEvent, ExceptionRecord, Issue, IssueEvent, ObligationDefinition,
                       ObligationInstance, ObligationOccurrence, ObligationOccurrenceEvent, RiskAcceptance,
                       SatisfactionExpressionVersion, SourceRun, Subject, TestDefinition, TestRun)
-from ..platform import audit, current_watermark, digest, ensure_utc, next_record_seq, to_dict
+from ..platform import audit, current_watermark, digest, ensure_utc, next_record_seq, to_dict, utc_instants
 from ..security import DOSSIER_READ, Ctx, EntityOf, authorize, entity_of
 from .applicability import Instant
 
@@ -246,7 +246,7 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     provenance = _provenance(ctx, det, as_of_record_seq, o=o)
     history = decision_history.obligation_decision_history(ctx.db, ctx.tenant, lineage, as_of_record_seq)
     issues, unplaced_issues = _issues_as_of(ctx, lineage, as_of_record_seq)
-    return {
+    return utc_instants({  # every instant on the wire as a UTC instant with "Z" (ZA-API-001 §03)
         "obligation": as_known(o),
         "definition": to_dict(od) if od else _missing("obligation_definition_id", o.obligation_definition_id, "key", "title"),
         "subject": to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name"),
@@ -282,7 +282,7 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
             *([f"{unplaced_issues} issue(s) have no recorded history that places them at or before the cutoff and are "
                "not listed: whether they existed then, and in which state, cannot be shown."] if unplaced_issues else [])]
         if as_of_record_seq is not None else [],
-    }
+    })
 
 
 def _issues_as_of(ctx: Ctx, lineage: str, as_of: int | None) -> tuple[list[dict], int]:
@@ -478,7 +478,7 @@ def create_snapshot(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize("
                              period_to=body.period_to, record_cutoff_seq=body.record_cutoff_seq, perspective=persp,
                              actor_id=ctx.actor.actor_id)
     ctx.db.commit()
-    return {**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])}
+    return utc_instants({**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])})
 
 
 @router.post("/obligations/{lineage}/preview")
@@ -488,7 +488,7 @@ def preview(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize(*DOSSIER_
                              period_to=body.period_to, record_cutoff_seq=body.record_cutoff_seq,
                              perspective=body.perspective, actor_id=ctx.actor.actor_id, persist=False)
     ctx.db.rollback()
-    return {**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])}
+    return utc_instants({**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])})
 
 
 class ComparisonSideIn(BaseModel):
@@ -540,9 +540,9 @@ def historical_comparison(lineage: str, body: ComparisonIn,
     (RECORD_SEQ_IN_FUTURE); 404 for an obligation or snapshot that is not this organisation's."""
     from ..engines import assurance_comparison
     try:
-        return assurance_comparison.compare(
+        return utc_instants(assurance_comparison.compare(
             ctx.db, tenant_id=ctx.tenant, obligation_lineage_id=lineage, period_from=body.period_from,
-            period_to=body.period_to, left=body.left.spec(), right=body.right.spec(), actor_id=ctx.actor.actor_id)
+            period_to=body.period_to, left=body.left.spec(), right=body.right.spec(), actor_id=ctx.actor.actor_id))
     finally:
         ctx.db.rollback()  # read-only: nothing the reconstruction derived is kept
 
@@ -572,12 +572,12 @@ def reproduce(snapshot_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, enti
     from .. import codes
     engine_matches = s.rollup_engine_version == codes.ROLLUP_ENGINE_VERSION
     same = ok_digest and r["state"] == s.state
-    return {"snapshot_id": snapshot_id, "original_state": s.state, "reproduced_state": r["state"],
+    return utc_instants({"snapshot_id": snapshot_id, "original_state": s.state, "reproduced_state": r["state"],
             "dependency_digest_match": ok_digest, "reproducible": same and engine_matches,
             "status": "ENGINE_CHANGED" if not engine_matches else "REPRODUCED" if same else "NOT_REPRODUCED",
             "rollup_engine_version": {"recorded": s.rollup_engine_version, "running": codes.ROLLUP_ENGINE_VERSION},
             "record_cutoff_seq": s.record_cutoff_seq, "record_watermark": _snapshot_watermark(s.record_cutoff_seq),
-            "evaluation_instant": r["evaluation_instant"], "history_problems": r["history_problems"]}
+            "evaluation_instant": r["evaluation_instant"], "history_problems": r["history_problems"]})
 
 
 # ------------------------------------------------------------------ occurrences
@@ -666,7 +666,7 @@ def controls(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
             d["current_state"] = {"state": None, "configuration_error": e.detail, "window": "last 24h"}
         out.append(d)
     del refs
-    return out
+    return utc_instants(out)
 
 
 @router.get("/controls/{ci_id}")
@@ -703,7 +703,7 @@ def control_detail(ci_id: str, days: int = 30, ctx: Ctx = Depends(authorize(*DOS
             tests.append(t)
     return {"implementation": to_dict(ci), "definition": to_dict(ctx.db.get(ControlDefinition, ci.control_definition_id)),
             "subject": to_dict(ctx.db.get(Subject, ci.subject_id)), "policies": [to_dict(p) for p in pols], "tests": tests,
-            "evaluation_preview": ce, "window_days": days,
+            "evaluation_preview": utc_instants(ce), "window_days": days,
             "evaluations": [to_dict(e) for e in ctx.db.execute(select(ControlEvaluation).where(
                 ControlEvaluation.tenant_id == ctx.tenant, ControlEvaluation.control_implementation_id == ci_id)
                 .order_by(ControlEvaluation.created_at.desc(), ControlEvaluation.evaluation_id.desc()).limit(20)).scalars()]}
@@ -741,7 +741,7 @@ def control_state(ci_id: str, window_from: Instant | None = None, window_to: Ins
            "record_watermark": {"cell_id": CELL_ID, "record_seq": cutoff,
                                 "perspective": "AS_OF_RECORD_SEQ" if as_of_record_seq is not None else "CURRENT"}}
     ctx.db.rollback()  # read-only: nothing this request derived is kept
-    return out
+    return utc_instants(out)
 
 
 @router.get("/control-evaluations/{control_evaluation_id}")
@@ -791,7 +791,7 @@ def evaluate_control(ci_id: str, body: WindowIn,
     r = asr.evaluate_control(ctx.db, ci, body.window_from, body.window_to, current_watermark(ctx.db)["record_seq"],
                              emit_event=True)
     ctx.db.commit()
-    return r
+    return utc_instants(r)
 
 
 class TestDefIn(BaseModel):
@@ -854,7 +854,7 @@ def create_control(body: ControlIn, ctx: Ctx = Depends(authorize("manage_control
     seq = next_record_seq(ctx.db)
     ci = ControlImplementation(tenant_id=ctx.tenant, entity_id=s.entity_id, subject_id=s.subject_id,
                                control_definition_id=cd.control_definition_id, owner_actor_id=ctx.actor.actor_id,
-                               method=body.method, valid_from=body.valid_from, record_seq=seq)
+                               method=body.method, valid_from=ensure_utc(body.valid_from), record_seq=seq)
     ctx.db.add(ci)
     try:
         ctx.db.flush()
@@ -989,6 +989,11 @@ def create_exception(body: ExceptionIn, ctx: Ctx = Depends(authorize("request_ex
         ctx.scoped(ctx.db.get(ControlImplementation, body.target_id), "control")
     else:
         raise HTTPException(422, "target_type must be OBLIGATION or CONTROL")
+    # ZA-DOM-001 §7.1: an Exception is an "Approved departure with reason, scope, approver and valid period"; a blank or
+    # whitespace-only reason states none. Refused as this router refuses every blank required reason, before anything is
+    # written. The reason is stored as given (whether to trim it is not decided; the issue routes store it trimmed).
+    if not body.reason.strip():
+        raise HTTPException(422, {"error": "REASON_REQUIRED", "message": "A reason is required."})
     x, _ = governance.request_exception(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id,
                                         target_type=body.target_type, target_id=body.target_id,
                                         reason=body.reason, valid_from=body.valid_from, valid_to=body.valid_to)
@@ -1218,7 +1223,15 @@ class RiskIn(BaseModel):
 def accept_risk(body: RiskIn, ctx: Ctx = Depends(authorize("approve_exception", human=True))):
     if body.valid_to is not None and ensure_utc(body.valid_to) <= ensure_utc(body.valid_from):
         raise HTTPException(422, {"error": "RISK_ACCEPTANCE_PERIOD_EMPTY", "message": "valid_to must be later than valid_from"})
-    r = RiskAcceptance(tenant_id=ctx.tenant, approver_id=ctx.actor.actor_id, **body.model_dump())
+    # ZA-GLS-001: a Risk Acceptance is the "explicit acceptance of residual risk by authorized customer authority", and
+    # ZA-DAT-001 records the residual-risk statement on governance.risk_acceptance_revision. A blank or whitespace-only
+    # statement accepts nothing explicitly: refused before anything is written. A stated one is stored exactly as given.
+    if not body.residual_risk_statement.strip():
+        raise HTTPException(422, {"error": "RESIDUAL_RISK_STATEMENT_REQUIRED",
+                                  "message": "A residual risk statement is required."})
+    r = RiskAcceptance(tenant_id=ctx.tenant, approver_id=ctx.actor.actor_id,  # TIM §02: instants stored in UTC
+                       **{**body.model_dump(), "valid_from": ensure_utc(body.valid_from),
+                          "valid_to": ensure_utc(body.valid_to)})
     ctx.db.add(r)
     ctx.db.flush()
     # STA-REQ-024: recorded separately from assurance state, but recorded (audit finding F-13).

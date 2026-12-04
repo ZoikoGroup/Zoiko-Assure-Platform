@@ -308,7 +308,7 @@ def seed(db: Session) -> None:
     ]
     dt_dora = {"decision_table_id": "dt_dora_scope", "table_mode": "ANY_MATCH", "source_mappings": ["srcmap_dora_2"],
                "columns": [{"column_id": "est", "fact": "entity.established_in_eu", "operator": "EQ", "value_type": "BOOLEAN"},
-                           {"column_id": "type", "fact": "entity.financial_entity_type", "operator": "IN"},
+                           {"column_id": "type", "fact": "entity.financial_entity_type", "operator": "IN", "value_type": "ENUM"},
                            {"column_id": "micro", "fact": "entity.microenterprise", "operator": "EQ", "value_type": "BOOLEAN"}],
                "rows": [{"row_id": "R1", "cells": {"est": True, "type": {"set_version_id": "set_dora_financial_entities@1"}, "micro": False},
                          "source_mappings": ["srcmap_dora_6_1"]},
@@ -514,12 +514,17 @@ def seed(db: Session) -> None:
     ev("subj-ai-credit", o_hr, "2027-12-15")   # forecast: future-effective content
     ev("subj-ai-copilot", o_hr, "2027-12-15")  # UNCERTAIN: high-risk basis only has a P5 AI proposal
     gc = _Ctx(db, A["actor-gc"])
-    dora_obl = appl.attest(db, ctx=gc, determination_lineage_id=appl.current_determination(db, t.tenant_id, "subj-entity-eu",
-                           o_dora.obligation_definition_id).lineage_id, decision="ADOPT",
+
+    def reviewed(subject_id, odef):
+        """The exact PROPOSED determination revision being decided and the evaluation it rests on (its own), as an
+        attestation must name them (engines/applicability.attest)."""
+        d = appl.current_determination(db, t.tenant_id, subject_id, odef.obligation_definition_id)
+        return {"determination_lineage_id": d.lineage_id, "expected_revision_id": d.revision_id,
+                "expected_evaluation_id": d.evaluation_id}
+    dora_obl = appl.attest(db, ctx=gc, **reviewed("subj-entity-eu", o_dora), decision="ADOPT",
                            authority_basis="General Counsel mandate; DORA scoping memo 2026-06")["obligation"]
-    tr_obl = appl.attest(db, ctx=_Ctx(db, A["actor-cco"]), determination_lineage_id=appl.current_determination(
-        db, t.tenant_id, "subj-ai-copilot", o_tr.obligation_definition_id).lineage_id, decision="ADOPT",
-        authority_basis="Board delegation CCO-2026-01")["obligation"]
+    tr_obl = appl.attest(db, ctx=_Ctx(db, A["actor-cco"]), **reviewed("subj-ai-copilot", o_tr), decision="ADOPT",
+                         authority_basis="Board delegation CCO-2026-01")["obligation"]
 
     # ---------------------------------------------------------------- connectors + IPE
     full_matrix = {k: "PASS" for k in ("auth_scope", "tenant_isolation", "pagination_snapshot", "population_proof", "schema_mapping",
@@ -661,8 +666,7 @@ def seed(db: Session) -> None:
     run(td_tn, "2026-08-01", "2026-12-31", "PASS", [tn], "assure-native")
 
     # obligation adoption for the incident process
-    appl.attest(db, ctx=gc, determination_lineage_id=appl.current_determination(db, t.tenant_id, "subj-entity-eu",
-                o_inc.obligation_definition_id).lineage_id, decision="ADOPT", authority_basis="General Counsel mandate")
+    appl.attest(db, ctx=gc, **reviewed("subj-entity-eu", o_inc), decision="ADOPT", authority_basis="General Counsel mandate")
 
     # annual review occurrence (fulfilled before due date)
     review = capture("ICT framework annual review record 2026", "HUMAN_UPLOAD", "P4_MANUAL_UNATTESTED", "2026-09-20", "2026-09-21", 365,

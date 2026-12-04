@@ -112,3 +112,18 @@ def to_dict(obj) -> dict:
             v = str(v)
         out[col.key] = v
     return out
+
+
+def utc_instants(obj: Any) -> Any:
+    """``obj`` ready for a JSON response, every datetime in it written as to_dict and canonical_json write one: the UTC
+    instant with "Z" (ZA-API-001 §03 "Canonical timestamps: RFC 3339/ISO 8601 UTC instants with `Z`"; ZA-TIM-001 §02).
+    A naive value is the UTC instant it names (as ensure_utc reads it), never host or session local time, so the wire
+    value depends neither on the database driver nor on the PostgreSQL session TimeZone. Dates (legal dates stay
+    "YYYY-MM-DD"), keys, their order, None and every other value are left as they are."""
+    if isinstance(obj, datetime):
+        return _default(obj)
+    if isinstance(obj, dict):
+        return {k: utc_instants(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [utc_instants(v) for v in obj]
+    return obj

@@ -271,6 +271,15 @@ def create_version(ctx, *, source: RegulatorySource, instrument: Instrument, req
         raise HTTPException(422, "valid_to must be later than valid_from (half-open legal date range).")
     check_identity(db, requirement_key=requirement_key, instrument=instrument, source=source, locator=locator,
                    valid_from=valid_from)
+    if not provisions:
+        # DOM §13 "RequirementVersion 1:N atomic provisions" (as verify and POST /requirements already apply it): a version
+        # without one could never be verified, and its source would be marked REVIEW_REQUIRED (GLS §04 "Human review is
+        # required") with nothing to review. Refused before anything is written (decision of the project head,
+        # 2026-12-01: an extraction proposing nothing creates no version and leaves the source as it was).
+        raise HTTPException(422, {"error": "REQUIREMENT_HAS_NO_PROVISIONS",
+                                  "message": "A requirement version is created with its atomic provisions (DOM §13: "
+                                             "RequirementVersion 1:N ProvisionVersion); none was proposed or given.",
+                                  "source_id": source.source_id})
     seq = next_record_seq(db)
     rv = RequirementVersion(requirement_key=requirement_key, instrument_id=instrument.instrument_id,
                             source_id=source.source_id, title=title, locator=locator, summary=summary,
@@ -307,7 +316,9 @@ def lock_version(db, rv_id: str) -> RequirementVersion:
 
 def verify(ctx, rv_id: str) -> RequirementVersion:
     """Qualified human review: REVIEW_REQUIRED -> VERIFIED for the version and all its provisions (INV-09, FR-REG-002).
-    Row-locked, so concurrent reviews of one version give exactly one transition."""
+    Row-locked, so concurrent reviews of one version give exactly one transition. The provisions are locked too, after
+    the version and before the record sequence (the established order: lock_release_content, revise_provision), and read
+    as locked: the content checked below is the content that becomes VERIFIED, and no edit can change it in between."""
     db = ctx.db
     rv = lock_version(db, rv_id)
     if rv.lifecycle != "REVIEW_REQUIRED":
@@ -319,7 +330,8 @@ def verify(ctx, rv_id: str) -> RequirementVersion:
                                                "fingerprint and authoritative reference (ZA-DAT-001 §05, FR-REG-001).",
                         source_id=rv.source_id)
     provs = db.execute(select(Provision).where(Provision.requirement_version_id == rv_id)
-                       .order_by(Provision.locator, Provision.provision_id)).scalars().all()
+                       .order_by(Provision.locator, Provision.provision_id).with_for_update()
+                       .execution_options(populate_existing=True)).scalars().all()
     if not provs:
         raise _conflict("REQUIREMENT_HAS_NO_PROVISIONS", "A requirement version is verified with its atomic provisions "
                                                          "(DOM §13: RequirementVersion 1:N ProvisionVersion).")
@@ -345,12 +357,23 @@ PROVISION_FIELDS = ("duty_bearer", "modality", "action", "regulated_object", "ti
 
 def revise_provision(ctx, provision_id: str, values: dict, reason: str | None) -> Provision:
     """Edit a provision under review. Each edit is recorded with the prior values of the fields it changed, so the
-    draft's change history is kept (DOM-INV-15); verified and published provisions are never edited in place."""
+    draft's change history is kept (DOM-INV-15); verified and published provisions are never edited in place.
+
+    Locked in the established order (lock_release_content): the requirement version, then the provision, then the record
+    sequence, as verify() takes them. An edit and a verification of the same version are therefore ordered: one commits
+    before the other reads, so a verification never marks VERIFIED content it did not check, an edit never changes
+    content a verification has checked, and the two never wait on each other in a cycle. Both rows are read as locked
+    (populate_existing), never from a copy loaded before the lock."""
     db = ctx.db
-    p = db.execute(select(Provision).where(Provision.provision_id == provision_id).with_for_update()).scalars().first()
+    rv_id = db.execute(select(Provision.requirement_version_id).where(Provision.provision_id == provision_id)).scalar()
+    if rv_id is None:
+        raise HTTPException(404, "provision not found")
+    rv = db.execute(select(RequirementVersion).where(RequirementVersion.requirement_version_id == rv_id)
+                    .with_for_update().execution_options(populate_existing=True)).scalars().first()
+    p = db.execute(select(Provision).where(Provision.provision_id == provision_id).with_for_update()
+                   .execution_options(populate_existing=True)).scalars().first()
     if p is None:
         raise HTTPException(404, "provision not found")
-    rv = db.get(RequirementVersion, p.requirement_version_id)
     if p.lifecycle not in EDITABLE_PROVISION or (rv is not None and rv.lifecycle != "REVIEW_REQUIRED"):
         raise _conflict("PROVISION_NOT_EDITABLE", "Released/verified provisions are immutable; create a new version",
                         lifecycle=p.lifecycle, requirement_lifecycle=rv.lifecycle if rv else None)
@@ -1299,8 +1322,8 @@ def lock_release_content(db, odef: ObligationDefinition, draft: RuleDraft) -> di
     publication supersedes older PUBLISHED versions in publish_bound, after it has taken the record sequence, so it must
     already hold them). Requirement versions first, then provisions, each in ID order: a deterministic order shared by
     every publication, taken after the draft and definition rows and before the rule scope, the decision scopes and the
-    record sequence (the established lock order). Content review (verify: version, then sequence) and provision edits
-    (provision, then sequence) take no lock against this order, so no cycle can form.
+    record sequence (the established lock order). Content review (verify) and provision edits (revise_provision) take the
+    same order (version, then its provisions, then the sequence), so no cycle can form with them.
 
     Effect: a concurrent change to these rows (a supersession by another publication, or any lifecycle change made
     below the API) either commits before this publication reads them, so the validation below sees it, or waits until

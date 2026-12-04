@@ -32,7 +32,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -178,8 +178,20 @@ def _post(lineage, path, body, key=None, actor=CCO):
                             headers={**H(actor), **({"Idempotency-Key": key} if key else {})}, json=body)
 
 
+_SENT_PINS: dict = {}
+
+
 def _attest(lineage, key=None, actor=CCO, **extra):
-    return _post(lineage, "attest", {"decision": "ADOPT", "authority_basis": BASIS, **extra}, key, actor)
+    """An attestation pinned with the revision the actor reads as current and the evaluation it rests on (both required);
+    `extra` may name other pins. A keyed request repeats the pins it was first sent with, as a client retrying the same
+    request does, so a retry after the determination moved on is still the same request."""
+    pins = _SENT_PINS.get((lineage, key)) if key else None
+    if pins is None:
+        pins = {**attest_pins(S["client"], H(actor), lineage), **{k: v for k, v in extra.items()
+                                                                   if k in ("revision_id", "evaluation_id")}}
+        if key:
+            _SENT_PINS[(lineage, key)] = pins
+    return _post(lineage, "attest", {"decision": "ADOPT", "authority_basis": BASIS, **pins, **extra}, key, actor)
 
 
 def _challenge(lineage, key=None, actor=CCO, detail="The entity type is wrong"):
@@ -569,7 +581,8 @@ def _engine_attest(lineage, key, tenant=TA, actor=CCO, basis=BASIS):
     with SessionLocal() as db:
         set_principal(db, tenant, actor)
         r = appl.attest(db, ctx=Ctx(db=db, actor=db.get(Actor, actor)), determination_lineage_id=lineage,
-                        decision="ADOPT", authority_basis=basis, idempotency_key=key)
+                        decision="ADOPT", authority_basis=basis, idempotency_key=key,
+                        **attest_pins_db(db, tenant, lineage))
         db.commit()
         return r["attestation"].attestation_id
 

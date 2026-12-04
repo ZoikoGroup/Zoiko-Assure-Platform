@@ -112,7 +112,8 @@ def record_test_run(db, *, tenant_id: str, actor, body: dict, idempotency_key: s
                 return run, True
     td, ci = _validate(db, tenant_id, body)
     seq = next_record_seq(db)
-    run = TestRun(tenant_id=tenant_id, record_seq=seq, **body)
+    run = TestRun(tenant_id=tenant_id, record_seq=seq,  # TIM §02: instants stored in UTC (as request_hash reads them)
+                  **{**body, **{k: ensure_utc(body[k]) for k in ("occurred_at", "window_from", "window_to")}})
     db.add(run)
     db.flush()
     if idempotency_key is not None:

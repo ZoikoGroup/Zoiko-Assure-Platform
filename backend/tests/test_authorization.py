@@ -123,7 +123,10 @@ CONTENT_AUTHOR_ROUTES = {
     ("POST", "/api/rules/drafts/{draft_id}/shadow")}
 ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/api/platform/organisations/{tenant_id}"),
                          ("POST", "/api/platform/organisations/{tenant_id}/status"),
-                         ("POST", "/api/platform/organisations/{tenant_id}/admins")}
+                         ("POST", "/api/platform/organisations/{tenant_id}/admins"),
+                         # SA5 BE-02: Organisation Admin account status
+                         ("POST", "/api/platform/principals/{principal_id}/deactivate"),
+                         ("POST", "/api/platform/principals/{principal_id}/reactivate")}
 # Stage 4b: the Organisation Admin may delegate admin (appoint a TENANT_SECURITY_ADMIN); which roles it may then
 # actually assign is decided per role in app/iam.py and tested in tests/test_role_registry.py.
 ROLE_REGISTRY_MUTATIONS = {("POST", "/api/role-assignments"), ("POST", "/api/role-assignments/{assignment_id}/revoke")}
@@ -282,7 +285,7 @@ def test_other_organisations_cannot_touch_or_see_these_records(client, actors):
             ("authz-b-cco", "/api/exceptions", {"target_type": "OBLIGATION", "target_id": a["dora"], "reason": "probe",
                                                 "valid_from": "2026-07-01T00:00:00Z", "valid_to": "2026-08-01T00:00:00Z"}),
             ("authz-b-cco", f"/api/applicability/determinations/{a['determination']}/attest",
-             {"decision": "ADOPT", "authority_basis": "probe"}),
+             {"decision": "ADOPT", "authority_basis": "probe", "revision_id": "probe", "evaluation_id": "probe"}),
             ("authz-b-cco", "/api/evidence-conflicts/authz-conflict-a/resolve", {"reason": "probe"}),
             ("authz-b-cco", "/api/packages", {"entity_id": "entity-eu", "period_from": "2026-07-01T00:00:00Z",
                                               "period_to": "2026-10-01T00:00:00Z", "obligation_lineage_ids": [a["dora"]]}),

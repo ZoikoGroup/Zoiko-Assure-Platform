@@ -16,7 +16,7 @@ from ..engines.facts import (assert_fact, assertion_view, display_value, input_b
                              overlapping_current_revisions, resolve_fact)
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, DeterminationChallenge,
                       FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject)
-from ..platform import audit, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict
+from ..platform import audit, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict, utc_instants
 from ..security import DOSSIER_READ, READ, Ctx, authorize, entity_of
 
 router = APIRouter()
@@ -56,7 +56,8 @@ def _fact_row(db, a: FactAssertion, fd: FactDefinition) -> dict:
 def fact_profile(subject_id: str, valid_at: Instant | None = None,
                  known_seq: int | None = Query(default=None, ge=RECORD_SEQ_MIN),
                  ctx: Ctx = Depends(authorize(*READ, entity=SUBJECT))):
-    """Fact profile at an explicit bitemporal coordinate (CURRENT if both omitted; echoed back)."""
+    """Fact profile at an explicit bitemporal coordinate (CURRENT if both omitted; echoed back with its perspective,
+    _profile_perspective)."""
     s = ctx.scoped(ctx.db.get(Subject, subject_id), "subject")
     wm = current_watermark(ctx.db)
     if known_seq is not None and known_seq > wm["record_seq"]:
@@ -64,7 +65,10 @@ def fact_profile(subject_id: str, valid_at: Instant | None = None,
         # every other historical read and as applicability evaluation).
         raise HTTPException(422, {"error": "RECORD_SEQ_IN_FUTURE",
                                   "message": f"known_seq is beyond the current record sequence {wm['record_seq']}"})
-    valid_at = ensure_utc(valid_at) or datetime.now(timezone.utc)
+    # This request's current instant, read once: the default valid time, and what a given valid_at is "past" against.
+    now = datetime.now(timezone.utc)
+    requested_valid_at = ensure_utc(valid_at)
+    valid_at = requested_valid_at or now
     known = known_seq if known_seq is not None else wm["record_seq"]
     # Stable orders (fact key; conflicts by creation, then ID), never physical row order.
     fds = {f.fact_definition_id: f for f in ctx.db.execute(select(FactDefinition).order_by(FactDefinition.key)).scalars()}
@@ -82,9 +86,25 @@ def fact_profile(subject_id: str, valid_at: Instant | None = None,
     conflicts = [to_dict(c) for c in ctx.db.execute(select(FactConflict).where(FactConflict.tenant_id == ctx.tenant,
                                                                                FactConflict.subject_id == subject_id)
                                                     .order_by(FactConflict.created_at, FactConflict.conflict_id)).scalars()]
-    return {"subject": to_dict(s), "perspective": {"valid_at": valid_at, "known_seq": known, "cell_id": wm["cell_id"],
-                                                   "perspective": "CURRENT" if known_seq is None else "CUSTOM_BITEMPORAL"},
-            "facts": rows, "conflicts": conflicts}
+    perspective = _profile_perspective(requested_valid_at, known_seq, now)
+    return utc_instants({"subject": to_dict(s), "perspective": {"valid_at": valid_at, "known_seq": known,
+                                                                "cell_id": wm["cell_id"], "perspective": perspective},
+                         "facts": rows, "conflicts": conflicts})
+
+
+def _profile_perspective(valid_at: datetime | None, known_seq: int | None, now: datetime) -> str:
+    """The temporal perspective of the fact profile's coordinates. ZA-TIM-001 §01: RECONSTRUCTED_NOW is
+    "valid_at = V; known_at = current watermark" for a past valid time V, and "Current means current on both axes";
+    ZA-API-001 §10 "Reconstructed past: Past valid_at, current watermark; response perspective=reconstructed_now".
+    So a valid_at the caller gave, earlier than the request's current instant ``now``, read without a record cutoff
+    (at the current watermark) is RECONSTRUCTED_NOW. Everything else is unchanged: CURRENT without a record cutoff,
+    CUSTOM_BITEMPORAL with one. The labels of a valid_at at or after ``now`` alone and of known_seq alone are open
+    owner decisions (TASK-025)."""
+    if known_seq is not None:
+        return "CUSTOM_BITEMPORAL"
+    if valid_at is not None and valid_at < now:
+        return "RECONSTRUCTED_NOW"
+    return "CURRENT"
 
 
 @router.get("/subjects/{subject_id}/facts/history")
@@ -130,7 +150,7 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                                               valid_to=valid_to, known_seq=known)
     dependents = appl.fact_change_dependents(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, valid_from=valid_from,
                                              valid_to=valid_to, known_seq=known)
-    return {"perspective": {"perspective": "CURRENT", "known_seq": known, "cell_id": wm["cell_id"]},
+    return utc_instants({"perspective": {"perspective": "CURRENT", "known_seq": known, "cell_id": wm["cell_id"]},
             "proposed_change": {"subject_id": s.subject_id, "fact_key": fd.key,
                                 "fact_definition_id": fd.fact_definition_id, "valid_from": valid_from,
                                 "valid_to": valid_to},
@@ -143,7 +163,7 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                        "obligations": sum(d["obligation"] is not None for d in dependents),
                        "assurance_snapshots": sum(len(d["assurance_snapshots"]) for d in dependents)},
             "note": "Dependencies only: nothing was evaluated or written and no outcome is predicted (ZA-APP-001 "
-                    "WF-APP-02: no predicted legal result unless a shadow evaluation is explicitly run)."}
+                    "WF-APP-02: no predicted legal result unless a shadow evaluation is explicitly run)."})
 
 
 # ------------------------------------------------------------------ subject applicability history
@@ -402,8 +422,9 @@ def missing_ref(id_field: str, value: str | None, *fields: str) -> dict:
 
 
 def evaluation_provenance(e: ApplicabilityEvaluation, rule: RuleVersion, trace: dict) -> dict:
-    """The rule trace as this evaluation's provenance: plus whether the rule belongs to the evaluated definition."""
-    return catalog.with_problems(trace, catalog.evaluation_rule_problems(e, rule))
+    """The rule trace as this evaluation's provenance: plus whether the rule belongs to the evaluated definition. Its
+    instants (the content release's published_at) are UTC instants with "Z" on the wire (ZA-API-001 §03)."""
+    return utc_instants(catalog.with_problems(trace, catalog.evaluation_rule_problems(e, rule)))
 
 
 EVALUATE_OPERATION = "POST /applicability/evaluations"
@@ -658,11 +679,13 @@ class AttestIn(BaseModel):
     decision: str  # ADOPT | REJECT
     authority_basis: str = Field(max_length=200)  # column size (API-REQ-033)
     reason: str | None = None
-    # The exact determination revision reviewed and the evaluation it rests on (APP §12 "exact determination revision";
-    # APP §16 "stale/superseded revision cannot be silently attested"). Optional, so existing callers keep working;
-    # when sent, a decision on any other revision or evaluation is refused with 409.
-    revision_id: str | None = Field(default=None, max_length=36)
-    evaluation_id: str | None = Field(default=None, max_length=36)
+    # The exact determination revision reviewed and the evaluation the decision rests on. Both required: APP §12
+    # "Adopt/reject exact determination revision", APP §13 "exact determination revision", ZA-API-001 §14 "target
+    # ETag/revision", and the APP §09 statement names "ApplicabilityEvaluation [ID]". Nothing falls back to the current
+    # state when one is missing; a decision on any other revision or evaluation is refused with 409
+    # (engines/applicability.attest).
+    revision_id: str = Field(min_length=1, max_length=36)
+    evaluation_id: str = Field(min_length=1, max_length=36)
 
 
 @router.post("/applicability/determinations/{lineage_id}/attest")
@@ -958,7 +981,7 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
                               "fact": k, "left": left_rev, "right": right_rev})
         if not diffs:
             diffs.append({"type": "NO_SEMANTIC_CHANGE"})
-    return {"valid_at": valid_at, "left": sides["left"], "right": sides["right"], "differences": diffs}
+    return utc_instants({"valid_at": valid_at, "left": sides["left"], "right": sides["right"], "differences": diffs})
 
 
 def _known_facts(db, tenant_id: str, subject: Subject, keys: list[str], valid_at: datetime,

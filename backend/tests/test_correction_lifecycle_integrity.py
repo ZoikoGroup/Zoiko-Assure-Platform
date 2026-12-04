@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_rule_integrity import _tampered
 
 TAG = secrets.token_hex(3).upper()
@@ -160,7 +160,8 @@ def setup_world(client):
                          json={"subject_id": sid, "obligation_definition_id": S["odef_id"]}).json()
         assert ev["outcome"] == "APPLIES" and ev["rule_version_id"] == S["rv1"]["rule_version_id"], ev
         assert client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board resolution"}).status_code == 200
+                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board resolution", **attest_pins(
+                               client, H(cco), ev["current_determination"]["lineage_id"])}).status_code == 200
         [obl] = [o for o in client.get("/api/obligations", headers=H(cco)).json()
                  if o["obligation_definition_id"] == S["odef_id"]]
         S[f"eval_{k}"], S[f"obl_{k}"] = ev["evaluation_id"], obl
@@ -475,6 +476,9 @@ def test_tenant_isolation_and_authorization(client, setup_world):
 
     # Org B holds potential assurance impact (snapshots and packages); Org A does not
     assert resp_b["tenant_impact"]["potential"]["snapshots"][0]["snapshot_id"] == S["snapshot_B"]
+    # ZA-API-001 §03 (TASK-033): the snapshot's period is written as UTC instants with "Z"
+    assert all(v.endswith("Z") for v in (resp_b["tenant_impact"]["potential"]["snapshots"][0]["period_from"],
+                                         resp_b["tenant_impact"]["potential"]["snapshots"][0]["period_to"])), resp_b
     assert resp_b["tenant_impact"]["potential"]["packages"][0]["package_id"] == S["package_B"]
     assert resp_a["tenant_impact"]["potential"]["snapshots"] == []
     assert resp_a["tenant_impact"]["potential"]["packages"] == []

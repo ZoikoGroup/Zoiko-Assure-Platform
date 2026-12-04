@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer,
-                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index)
+                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, func)
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from . import codes
@@ -161,8 +161,12 @@ class Subject(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED = "ACTIVE", "DEACTIVATED"
+
+
 class Actor(Base):
     __tablename__ = "org_actor"
+    __table_args__ = (CheckConstraint("status IN ('ACTIVE', 'DEACTIVATED')", name="ck_org_actor_status"),)
     actor_id: Mapped[str] = _id()
     tenant_id: Mapped[str | None] = mapped_column(String(36), index=True)  # null = Zoiko content/platform staff
     actor_type: Mapped[str] = mapped_column(String(32))
@@ -171,6 +175,9 @@ class Actor(Base):
     # Cache of the current organisation-/platform-wide roles since migration 0009; authority is iam_role_assignment.
     roles: Mapped[list] = mapped_column(JSON, default=list)
     authority_basis: Mapped[str | None] = mapped_column(String(200))
+    # SA5 BE-02 (migration 0015): a DEACTIVATED account is refused at sign-in and on every request, and its sessions are
+    # revoked when it is deactivated (app/iam.py set_account_status). Its role assignments are left as they are.
+    status: Mapped[str] = mapped_column(String(16), default=ACCOUNT_ACTIVE, server_default=ACCOUNT_ACTIVE)
 
 
 class AuthCredential(Base):
@@ -1319,3 +1326,7 @@ class PolicyDecisionReceipt(Base):
 
 Index("ix_fact_current", FactAssertion.tenant_id, FactAssertion.subject_id,
       FactAssertion.fact_definition_id, FactAssertion.record_to_seq)
+# SA5 BE-03 (migration 0014): one account per email address, compared case-insensitively, across every organisation and
+# the platform. The SA1 audit's DDL as approved on 3 December 2026: a unique index on lower(org_actor.email).
+ACTOR_EMAIL_INDEX = "uq_org_actor_email_lower"
+Index(ACTOR_EMAIL_INDEX, func.lower(Actor.email), unique=True)

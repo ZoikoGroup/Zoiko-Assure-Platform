@@ -53,6 +53,7 @@ def request_exception(
     valid_from: datetime,
     valid_to: datetime,
 ) -> tuple[ExceptionRecord, ExceptionEvent]:
+    valid_from, valid_to = ensure_utc(valid_from), ensure_utc(valid_to)  # TIM §02: stored as UTC instants
     seq = next_record_seq(db)
     x = ExceptionRecord(
         tenant_id=tenant_id,
@@ -156,6 +157,7 @@ def propose_compensation(
     valid_from: datetime,
     valid_to: datetime | None = None,
 ) -> tuple[Compensation, CompensationEvent]:
+    valid_from, valid_to = ensure_utc(valid_from), ensure_utc(valid_to)  # TIM §02: stored as UTC instants
     problems = compensation_problems(db, tenant_id=tenant_id, obligation_lineage_id=obligation_lineage_id,
                                      primary_control_key=primary_control_key,
                                      compensating_expression=compensating_expression, valid_from=valid_from,
@@ -197,12 +199,154 @@ def propose_compensation(
     return c, ev
 
 
-def _current_expression(db: Session, tenant_id: str, lineage_id: str) -> SatisfactionExpressionVersion | None:
-    return db.execute(select(SatisfactionExpressionVersion).where(
-        SatisfactionExpressionVersion.tenant_id == tenant_id,
-        SatisfactionExpressionVersion.obligation_lineage_id == lineage_id)
-        .order_by(SatisfactionExpressionVersion.version.desc(),
-                  SatisfactionExpressionVersion.expression_version_id)).scalars().first()
+def _compensation_base(db: Session, tenant_id: str, lineage_id: str, valid_from: datetime, valid_to: datetime | None
+                       ) -> tuple[SatisfactionExpressionVersion | None, datetime | None, datetime | None,
+                                  tuple[int, str, str] | None]:
+    """The SatisfactionExpressionVersion a compensation over [valid_from, valid_to) wraps, and the valid range of the
+    version its approval writes: (base, start, end, problem), problem None when there is exactly one base.
+
+    The base is the version the evaluator uses over the compensation interval, chosen as it chooses one for a segment
+    (engines/assurance.py compute_snapshot in_force; satisfaction.in_force_at): the interval is cut at every version
+    boundary, as the roll-up cuts segments, and on each piece the highest version in force there is taken. Never the
+    highest version number as such: a version valid only later (or only earlier) is not the expression the compensation
+    changes (ZA-STA-001 §09 primary_scope "Exact control/obligation branch being compensated"; valid_range "compensation
+    cannot apply outside approved interval"; STA-REQ-013).
+      * one version in force over the whole interval: the base;
+      * more than one: they are one expression only when they differ solely by the COMPENSATION nodes earlier approvals
+        wrote (_compensation_chain_head, the project owner's decision of 2026-12-01). The base is then the highest of
+        them, whose COMPENSATION nodes include every other one's; each node stays bounded by its own compensation's
+        interval when evaluated (comp_fn). Anything else, or anything that cannot be verified, is refused with 409
+        COMPENSATED_EXPRESSION_INVALID: one approval writes one new expression version (STA §07), which wraps one base;
+        wrapping one expression over another's period would apply its branches there;
+      * none: 409 NO_EXPRESSION_TO_COMPENSATE.
+    The written version is valid from the later of the compensation start and the start of the base's period in force
+    (never earlier than an expression was valid) until that expression stops being the one in force: the base's own
+    valid_to, or the start of a version outside it that takes over first. It therefore never extends the base, nor
+    displaces a version in force after it. Outside the compensation interval its COMPENSATION node lets the primary
+    result stand (comp_fn), as on the base."""
+    from .satisfaction import in_force_at, versions
+    vs = versions(db, tenant_id, lineage_id)
+    if not vs:
+        return None, None, None, (409, "NO_EXPRESSION_TO_COMPENSATE", "the obligation has no SatisfactionExpressionVersion")
+    start, stop = ensure_utc(valid_from), ensure_utc(valid_to)
+    edges = sorted({ensure_utc(t) for v in vs for t in (v.valid_from, v.valid_to) if t is not None})
+    pieces = [start, *(t for t in edges if start < t and (stop is None or t < stop))]  # half-open [start, stop)
+    seen = [in_force_at(vs, t) for t in pieces]
+    in_force: dict[str, SatisfactionExpressionVersion] = {}
+    for e in seen:
+        if e is not None:
+            in_force.setdefault(e.expression_version_id, e)
+    if not in_force:
+        return None, None, None, (409, "NO_EXPRESSION_TO_COMPENSATE",
+                                  "no SatisfactionExpressionVersion is in force during the compensation interval")
+    if len(in_force) == 1:
+        [base] = in_force.values()
+        rank = {base.expression_version_id: 0}
+    else:
+        held = [e is not None for e in seen]
+        inner = held[held.index(True):len(held) - held[::-1].index(True)]
+        base, rank, why = ((None, None, "no expression is in force over part of the interval between them")
+                           if not all(inner) else _compensation_chain_head(db, tenant_id, lineage_id, list(in_force.values())))
+        if base is not None:
+            order = [rank[e.expression_version_id] for e in seen if e is not None]
+            if any(b < a for a, b in zip(order, order[1:])):
+                base, why = None, "a version with fewer of these compensations is in force after one with more"
+        if base is None:
+            return None, None, None, (409, "COMPENSATED_EXPRESSION_INVALID",
+                                      f"the compensation interval spans expression versions "
+                                      f"{sorted(e.version for e in in_force.values())}, which are not one expression "
+                                      f"differing only by approved compensations ({why}); one approval wraps one "
+                                      "expression, so the interval must lie within one expression's period in force")
+    begin = max(start, min(ensure_utc(e.valid_from) for e in in_force.values()))
+    # Until the chain stops being in force: a version outside it, no version, or a version of it carrying fewer
+    # compensations than the one before (whose period the written version, carrying them all, must not take over).
+    end, prev = None, rank[in_force_at(vs, begin).expression_version_id]
+    for t in edges:
+        if t <= begin:
+            continue
+        e = in_force_at(vs, t)
+        r = rank.get(e.expression_version_id) if e is not None else None
+        if r is None or r < prev:
+            end = t
+            break
+        prev = r
+    return base, begin, end, None
+
+
+_COMPENSATION_NODE_KEYS = frozenset({"node_type", "node_id", "primary", "compensating", "compensation_id"})
+
+
+class _UnrecognisedCompensation(Exception):
+    pass
+
+
+def _without_compensations(node, path: str, found: list):
+    """``node`` with every COMPENSATION node replaced by the primary CONTROL leaf it wraps; the COMPENSATION nodes are
+    appended to ``found`` as (path, node). A COMPENSATION node that is not exactly what an approval writes
+    (_wrap_comp_node: these five keys around a CONTROL primary) raises _UnrecognisedCompensation."""
+    if not isinstance(node, dict):
+        return node
+    if node.get("node_type") == "COMPENSATION":
+        primary = node.get("primary")
+        if set(node) != _COMPENSATION_NODE_KEYS or not isinstance(primary, dict) or primary.get("node_type") != "CONTROL":
+            raise _UnrecognisedCompensation(f"a COMPENSATION node at {path} is not one a compensation approval writes")
+        found.append((path, node))
+        return primary
+    if isinstance(node.get("children"), list):
+        return {**node, "children": [_without_compensations(c, f"{path}.children[{i}]", found)
+                                     for i, c in enumerate(node["children"])]}
+    return node
+
+
+def _compensation_chain_head(db: Session, tenant_id: str, lineage_id: str,
+                             members: list[SatisfactionExpressionVersion]
+                             ) -> tuple[SatisfactionExpressionVersion | None, dict[str, int] | None, str | None]:
+    """Whether versions in force over one compensation interval are one expression for compensation composition (the
+    project owner's decision of 2026-12-01): (the highest of them, each version's place in the chain, None), or (None,
+    None, why not). Fails closed: every condition is verified, and anything not verified refuses.
+      * each version still hashes to its recorded hash (STA-REQ-019/021) and is a structurally valid expression;
+      * with every COMPENSATION node replaced by the primary leaf it wraps they are identical (so the same control set,
+        node types, thresholds and metadata: only compensations differ, and different control sets are never merged);
+      * every COMPENSATION node is exactly the node an approval of this obligation wrote (_wrap_comp_node): its
+        compensation is this organisation's, of this obligation, approved (APPROVED, or REVOKED after approval), and the
+        node names its primary control, its compensating expression and its compensation_id;
+      * their COMPENSATION nodes form one chain, each version's strictly inside the next, ending in the highest version
+        number: that version already carries every other one's compensations, so wrapping it drops none. Two versions
+        with the same nodes (no compensation between them) or with nodes neither has of the other are not one chain."""
+    from ..models import Compensation
+    from .assurance import expression_problems
+    from .satisfaction import hash_intact
+    plain: dict[str, object] = {}
+    nodes: dict[str, frozenset] = {}
+    for v in members:
+        if not hash_intact(v):
+            return None, None, f"version {v.version} no longer matches its recorded hash"
+        if expression_problems(v.ast):
+            return None, None, f"version {v.version} is not a valid expression"
+        found: list = []
+        try:
+            plain[v.expression_version_id] = _without_compensations(v.ast, "$", found)
+        except _UnrecognisedCompensation as e:
+            return None, None, f"version {v.version}: {e}"
+        for path, n in found:
+            cid = n["compensation_id"]
+            c = db.get(Compensation, cid) if isinstance(cid, str) else None
+            if (c is None or c.tenant_id != tenant_id or c.obligation_lineage_id != lineage_id
+                    or c.status not in ("APPROVED", "REVOKED")
+                    or n["primary"].get("control_key") != c.primary_control_key
+                    or n != {"node_type": "COMPENSATION", "node_id": f"compensation_{cid[:8]}", "primary": n["primary"],
+                             "compensating": c.compensating_expression, "compensation_id": cid}):
+                return None, None, (f"version {v.version} has a COMPENSATION node at {path} that no approved "
+                                    "compensation of this obligation wrote")
+        nodes[v.expression_version_id] = frozenset((path, digest(n)) for path, n in found)
+    first = plain[members[0].expression_version_id]
+    if any(p != first for p in plain.values()):
+        return None, None, "they differ in more than COMPENSATION nodes"
+    head = max(members, key=lambda v: v.version)
+    chain = sorted(nodes.values(), key=len)
+    if any(not a < b for a, b in zip(chain, chain[1:])) or nodes[head.expression_version_id] != chain[-1]:
+        return None, None, "their COMPENSATION nodes are not one chain of compensations ending in the highest version"
+    return head, {vid: len(found) for vid, found in nodes.items()}, None
 
 
 def _wrappable(node: dict, key: str) -> bool:
@@ -249,21 +393,23 @@ def compensation_problems(db: Session, *, tenant_id: str, obligation_lineage_id:
         out.append((422, "UNKNOWN_CONTROL_DEFINITION", f"unknown control definition key(s): {sorted(set(named) - known)}"))
     if valid_to is not None and ensure_utc(valid_to) <= ensure_utc(valid_from):
         out.append((422, "COMPENSATION_PERIOD_EMPTY", "valid_to must be later than valid_from (half-open, non-empty)"))
-    cur = _current_expression(db, tenant_id, obligation_lineage_id)
+    # The version the approval wraps (_compensation_base, the one selection both use): the expression in force over the
+    # compensation interval, never merely the highest version number.
+    base, _, _, problem = _compensation_base(db, tenant_id, obligation_lineage_id, valid_from, valid_to)
     from .satisfaction import hash_intact
-    if cur is None:
-        out.append((409, "NO_EXPRESSION_TO_COMPENSATE", "the obligation has no SatisfactionExpressionVersion"))
-    elif not hash_intact(cur):
-        # Approval copies the current AST into version N+1 under a freshly computed hash; an AST altered in place after
+    if problem is not None:
+        out.append(problem)
+    elif not hash_intact(base):
+        # Approval copies the base AST into a new version under a freshly computed hash; an AST altered in place after
         # release would be re-released as if it had been reviewed (STA-REQ-019/021; STA §19 "Released/adopted version
         # immutable"). The evaluator refuses such a version (SATISFACTION_EXPRESSION_HASH_MISMATCH); so does this.
         out.append((409, "SATISFACTION_EXPRESSION_HASH_MISMATCH",
-                    f"the obligation's current SatisfactionExpressionVersion (version {cur.version}) no longer matches "
-                    "its recorded hash"))
-    elif not _wrappable(cur.ast, primary_control_key):
+                    f"the SatisfactionExpressionVersion in force over the compensation interval (version {base.version}) "
+                    "no longer matches its recorded hash"))
+    elif not _wrappable(base.ast, primary_control_key):
         out.append((409, "PRIMARY_CONTROL_NOT_IN_EXPRESSION",
-                    f"{primary_control_key} is not a compensable CONTROL leaf of the obligation's current expression "
-                    f"(version {cur.version})"))
+                    f"{primary_control_key} is not a compensable CONTROL leaf of the expression version in force over "
+                    f"the compensation interval (version {base.version})"))
     return out
 
 
@@ -303,7 +449,7 @@ def decide_compensation(
     c = db.execute(select(Compensation).where(Compensation.compensation_id == comp_id)
                    .execution_options(populate_existing=True)).scalars().first()
     prior = c.status
-    new_ast = cur = None
+    new_ast = base = begin = end = None
     if decision == "APPROVE":
         if prior != "PENDING_APPROVAL":
             raise HTTPException(409, "not pending")
@@ -314,26 +460,30 @@ def decide_compensation(
                                       compensating_expression=c.compensating_expression, valid_from=c.valid_from,
                                       valid_to=c.valid_to))
         from .assurance import expression_problems
-        cur = _current_expression(db, tenant_id, c.obligation_lineage_id)
-        new_ast = _wrap_comp_node(copy.deepcopy(cur.ast), c.primary_control_key, c)
+        # The base the validation above checked (same selection, same locked transaction): the version in force over
+        # the compensation interval, and the valid range the compensated version takes over from it.
+        base, begin, end, _ = _compensation_base(db, tenant_id, c.obligation_lineage_id, c.valid_from, c.valid_to)
+        new_ast = _wrap_comp_node(copy.deepcopy(base.ast), c.primary_control_key, c)
         problems = expression_problems(new_ast)
-        if problems or new_ast == cur.ast:
+        if problems or new_ast == base.ast:
             raise HTTPException(409, {"error": "COMPENSATED_EXPRESSION_INVALID",
                                       "message": "; ".join(problems) or "approval would not change the expression"})
     seq = next_record_seq(db)
     if decision == "APPROVE":
         c.status = "APPROVED"
         c.approved_by = actor_id
-        if cur:
+        if base:
+            from .satisfaction import versions
             db.add(SatisfactionExpressionVersion(
                 tenant_id=tenant_id,
                 obligation_lineage_id=c.obligation_lineage_id,
-                version=cur.version + 1,
+                # Numbered after every existing version (the base may be an earlier one): version order is unchanged.
+                version=max(v.version for v in versions(db, tenant_id, c.obligation_lineage_id)) + 1,
                 ast=new_ast,
                 ast_hash=digest(new_ast),
                 rationale=f"Compensation {comp_id}: {c.equivalence_rationale}",
-                valid_from=c.valid_from,
-                valid_to=None,
+                valid_from=begin,
+                valid_to=end,
                 record_seq=seq,
             ))
         nxt = "APPROVED"
@@ -1204,9 +1354,16 @@ def schedule_occurrence(
       * 409 OBLIGATION_CLOSED: the obligation's current revision is CLOSED and the occurrence would fall due at or after
         the end of its validity (DOM §6.3 CLOSED: "Duty ended and no future occurrence remains"). An occurrence that
         fell due while the duty applied can still be recorded."""
+    window_from, due_at = ensure_utc(window_from), ensure_utc(due_at)  # TIM §02: stored as UTC instants
     if ensure_utc(due_at) <= ensure_utc(window_from):
         raise HTTPException(422, {"error": "OCCURRENCE_WINDOW_EMPTY",
                                   "message": "due_at must be later than window_from (a non-empty required window)"})
+    obl = _current_obligation(db, tenant_id, obligation_lineage_id)
+    # Serialised with the attestation that closes this obligation: the same decision-scope lock, taken before the record
+    # sequence (the global lock order, engines/applicability.lock_decisions), then the current revision read again. A
+    # closure that committed first is seen here and refused as below, never scheduled against a stale ADOPTED read.
+    from .applicability import lock_decision
+    lock_decision(db, tenant_id, obl.subject_id, obl.obligation_definition_id)
     obl = _current_obligation(db, tenant_id, obligation_lineage_id)
     if obl.lifecycle == "CLOSED" and obl.valid_to is not None and ensure_utc(due_at) >= ensure_utc(obl.valid_to):
         raise HTTPException(409, {"error": "OBLIGATION_CLOSED",
@@ -1282,6 +1439,7 @@ def fulfil_occurrence(
                                                  "cross-entity proof needs a governed shared-evidence reference "
                                                  "(ZA-TEN-001 §14)."})
     seq = next_record_seq(db)
+    fulfilled_at = ensure_utc(fulfilled_at)  # TIM §02: stored as a UTC instant
     is_late = ensure_utc(fulfilled_at) > ensure_utc(o.due_at)
     o.fulfilled_at = fulfilled_at
     o.evidence_ids = evidence_ids

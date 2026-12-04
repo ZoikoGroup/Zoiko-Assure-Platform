@@ -92,6 +92,44 @@ def shadow_impact_of(odef_id: str, ast: dict) -> dict:
                                       candidate_required=required)
 
 
+def attest_pins(client, headers, lineage_id) -> dict:
+    """The exact determination revision an attestation of `lineage_id` decides and the evaluation it rests on, read as an
+    API client reads them (POST /applicability/determinations/{lineage}/attest requires both): the current revision from
+    GET /applicability/determinations and its own evaluation; for an ADOPTED revision flagged for review, the evaluation
+    with the newest knowledge of its subject and obligation definition (GET /applicability/evaluations; highest record
+    cutoff, then latest recorded, as engines/applicability.latest_evaluation orders them). For tests whose subject is
+    not the pins: a test of the pins names them itself. A duplicate current revision planted below the API is listed
+    twice; the first is named and the server refuses the ambiguity itself."""
+    dets = client.get("/api/applicability/determinations", headers=headers)
+    assert dets.status_code == 200, dets.text
+    current = [d for d in dets.json() if d["lineage_id"] == lineage_id]
+    assert current, f"no current determination revision of {lineage_id} is visible to the caller"
+    cur = current[0]
+    evaluation_id = cur["evaluation_id"]
+    if cur["state"] == "ADOPTED" and cur["needs_review"]:
+        evs = client.get("/api/applicability/evaluations", headers=headers, params={"subject_id": cur["subject_id"]})
+        assert evs.status_code == 200, evs.text
+        evaluation_id = max((e for e in evs.json() if e["obligation_definition_id"] == cur["obligation_definition_id"]),
+                            key=lambda e: (e["record_cutoff_seq"], e["record_seq"]))["evaluation_id"]
+    return {"revision_id": cur["revision_id"], "evaluation_id": evaluation_id}
+
+
+def attest_pins_db(db, tenant_id, lineage_id) -> dict:
+    """attest_pins for tests that call engines.applicability.attest directly: its expected_revision_id and
+    expected_evaluation_id for the current revision of `lineage_id`, read in `db`."""
+    from sqlalchemy import select
+    from app.engines import applicability as appl
+    from app.models import ApplicabilityDetermination
+    cur = db.execute(select(ApplicabilityDetermination).where(
+        ApplicabilityDetermination.tenant_id == tenant_id, ApplicabilityDetermination.lineage_id == lineage_id,
+        ApplicabilityDetermination.record_to_seq.is_(None)).order_by(ApplicabilityDetermination.revision_id)).scalars().first()
+    assert cur is not None, f"no current determination revision of {lineage_id}"
+    evaluation_id = cur.evaluation_id
+    if cur.state == "ADOPTED" and cur.needs_review:
+        evaluation_id = appl.latest_evaluation(db, tenant_id, cur.subject_id, cur.obligation_definition_id).evaluation_id
+    return {"expected_revision_id": cur.revision_id, "expected_evaluation_id": evaluation_id}
+
+
 def add_principal(db, **fields):
     """A test principal whose roles (fields["roles"]) are granted the way the application grants them since Stage 4b:
     recorded organisation-/platform-wide assignments in the role registry, not the org_actor.roles cache."""

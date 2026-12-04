@@ -18,7 +18,7 @@ from ..db import CELL_ID
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       ContentRelease, FactDefinition, FactRequest, Issue, ObligationDefinition, ObligationInstance,
                       RuleVersion, SatisfactionExpressionVersion, SetVersion, Subject, new_id)
-from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex
+from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex, utc_instants
 from . import idempotency, rules, selection
 from .facts import display_value, overlaps, resolve_fact, visible_at
 from .locks import xact_lock
@@ -599,18 +599,27 @@ def as_committed(response: dict) -> dict:
 
 
 def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, authority_basis: str,
-           reason: str | None = None, expected_revision_id: str | None = None,
-           expected_evaluation_id: str | None = None, idempotency_key: str | None = None) -> dict:
+           expected_revision_id: str, expected_evaluation_id: str, reason: str | None = None,
+           idempotency_key: str | None = None) -> dict:
     """Customer adoption / rejection (FR-APP-004, INV-01, DOM-INV-03/04) of the exact current determination revision.
 
-    `expected_revision_id` / `expected_evaluation_id`: the revision the attestor reviewed and the evaluation it is based
-    on. When given, a decision on anything else is refused (409) instead of being applied to a newer state: APP §12
-    "Adopt/reject exact determination revision"; APP §16 "stale/superseded revision cannot be silently attested".
+    `expected_revision_id` / `expected_evaluation_id` (both required): the determination revision the attestor reviewed
+    and the evaluation the decision rests on. APP §12 "Adopt/reject exact determination revision"; APP §13 "exact
+    determination revision"; APP §16 "stale/superseded revision cannot be silently attested"; the APP §09 statement
+    names the evaluation. A missing or blank pin is refused (422) and never replaced by the current state; a decision on
+    any other revision or evaluation is refused (409) instead of being applied to a newer state. The evaluation a
+    revision rests on is its own, except for an ADOPTED revision flagged for review, which is re-decided on the latest
+    evaluation of its subject and obligation definition (the one that flagged it, or a newer one).
 
     `idempotency_key` (optional; engines/idempotency.py, ZA-API-001 §08): a retry of a committed attestation with the same
     key and request returns that attestation's result and writes nothing; the key with another request is 409."""
     ctx.require_human("Determination adoption")
     ctx.require("attest")
+    missing = [name for name, pin in (("revision_id", expected_revision_id), ("evaluation_id", expected_evaluation_id))
+               if not isinstance(pin, str) or not pin.strip()]
+    if missing:  # before the idempotency lookup and any read: such a request names nothing to attest
+        raise HTTPException(422, f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} required (APP §12/§13: "
+                                 f"the exact determination revision and the evaluation the decision rests on)")
     request = {"determination_lineage_id": determination_lineage_id, "decision": decision,
                "authority_basis": (authority_basis or "").strip(), "reason": (reason or "").strip() or None,
                "revision_id": expected_revision_id, "evaluation_id": expected_evaluation_id}
@@ -654,7 +663,7 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
     state = "ADOPTED_REVIEW" if cur.state == "ADOPTED" else cur.state
     if state not in ATTESTABLE[decision]:
         raise _transition_refused(state, decision)
-    if expected_revision_id is not None and expected_revision_id != cur.revision_id:
+    if expected_revision_id != cur.revision_id:
         raise HTTPException(409, {"error": "STALE_DETERMINATION_REVISION", "current_revision_id": cur.revision_id,
                                   "message": "The determination changed after it was reviewed; review the current "
                                              "revision before attesting."})
@@ -666,7 +675,7 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
         # stale-revision protection: the backing evaluation must be the latest for this subject/definition
         if latest and latest.evaluation_id != ev.evaluation_id:
             raise HTTPException(409, "A newer evaluation exists; re-review before attesting")
-    if expected_evaluation_id is not None and expected_evaluation_id != ev.evaluation_id:
+    if expected_evaluation_id != ev.evaluation_id:
         raise HTTPException(409, {"error": "STALE_EVALUATION", "evaluation_id": ev.evaluation_id,
                                   "message": "The decision would rest on a different evaluation than the one reviewed."})
     if ev.outcome == "UNCERTAIN":
@@ -736,8 +745,8 @@ def _close_obligation(db, tenant_id, subject_id, odef_id, seq, at, *, closing_de
         # rewritten either way.
         raise HTTPException(409, {
             "error": "CLOSURE_PRECEDES_OBLIGATION_START", "obligation_revision_id": cur.revision_id,
-            "obligation_valid_from": ensure_utc(cur.valid_from).isoformat(),
-            "closing_valid_from": ensure_utc(at).isoformat(),
+            "obligation_valid_from": utc_instants(cur.valid_from),  # UTC instants with "Z" (ZA-API-001 §03)
+            "closing_valid_from": utc_instants(at),
             "message": "This determination would close the obligation at or before the date it starts. How such a "
                        "closure is recorded is not yet decided (ZA-APP-001 §11 C step 6), so it was not recorded."})
     cur.record_to_seq = seq
