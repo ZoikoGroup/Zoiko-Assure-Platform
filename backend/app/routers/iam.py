@@ -9,10 +9,10 @@ permission, so no platform role can reach an organisation's role registry.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 
 from .. import iam
@@ -40,11 +40,13 @@ class AssignIn(BaseModel):
     scope_id: str | None = Field(default=None, max_length=36)  # the legal entity for LEGAL_ENTITY scope
     valid_from: datetime | None = None
     valid_to: datetime | None = None
-    reason: str = Field(min_length=3, max_length=500)
+    # Trimmed before the length check (TASK-059): a blank reason was recorded as '' in the append-only role events.
+    # This field only: the principal, role and scope identifiers keep their exact contract.
+    reason: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(min_length=3, max_length=500)
 
 
 class RevokeIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)  # as AssignIn.reason (TASK-059)
     reason: str = Field(min_length=3, max_length=500)
 
 

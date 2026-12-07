@@ -16,7 +16,8 @@ Choices made where SA1 is silent, each pinned so a decision changes a test, not 
 characters on every status change; a deactivated account gets the generic sign-in failure; nobody changes their own
 account's status; the tenant route reaches only accounts whose every role the caller could revoke; the zero-admin rule
 counts ACTIVE accounts only and covers deactivation too; tenant-less staff accounts are refused (no runtime policy can
-update their rows). BE-01 has no route: its step-up requirement (BE-07) does not exist, so it is tested at the service.
+update their rows). BE-01 is tested here at the service, under a session that has stepped up; its route and the step-up
+itself (app/step_up.py, migration 0016) are tested in test_step_up_webauthn.py.
 """
 from __future__ import annotations
 
@@ -51,7 +52,16 @@ def root(client):
         bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
     r = client.post("/api/auth/login", json={"email": email, "password": pw})
     assert r.status_code == 200, r.text
+    _SESSIONS[r.json()["actor"]["actor_id"]] = _session(r.json()["actor"]["actor_id"], stepped_up=True)
     return {"id": r.json()["actor"]["actor_id"], "headers": {"Authorization": f"Bearer {r.json()['token']}"}}
+
+
+@pytest.fixture(autouse=True)
+def step_up_validity(monkeypatch):
+    """BE-01 is tested here at the service, under one session that stepped up when the module started; how long a
+    step-up stays valid is tested in test_step_up_webauthn.py, so it does not expire while this module runs."""
+    from app import security
+    monkeypatch.setattr(security, "STEP_UP_MAX_AGE_SECONDS", 24 * 3600)
 
 
 @pytest.fixture
@@ -477,15 +487,34 @@ def test_two_deactivations_cannot_leave_an_active_organisation_without_an_admin(
 
 
 # ==================================================================================== BE-01: revocation (service level)
-def _ctx(actor_id: str):
-    """The request context get_ctx builds for `actor_id`, for the BE-01 service that has no route yet."""
+_SESSIONS: dict[str, str] = {}  # actor -> a session that stepped up (the module's Super Admin)
+
+
+def _session(actor_id: str, *, stepped_up: bool) -> str:
+    """A session row for `actor_id`, as sign-in and (if `stepped_up`) a WebAuthn step-up leave it."""
+    from datetime import datetime, timedelta, timezone
+    from app.db import AdminSession
+    from app.models import AuthSession
+    now = datetime.now(timezone.utc)
+    with AdminSession() as admin:
+        sess = AuthSession(actor_id=actor_id, token_hash=secrets.token_hex(32), expires_at=now + timedelta(hours=12),
+                           step_up_at=now if stepped_up else None)
+        admin.add(sess)
+        admin.commit()
+        return sess.session_id
+
+
+def _ctx(actor_id: str, *, session_id: str | None = None):
+    """The request context get_ctx builds for `actor_id`: under `session_id`, or the stepped-up session made for the
+    module's Super Admin, or (anyone else) no session, as the development identity header gives."""
     from app.db import SessionLocal, capability, set_principal
     from app.models import Actor
     from app.security import Ctx
+    sid = session_id or _SESSIONS.get(actor_id)
     db = SessionLocal()
     with capability(db, "auth"):
         actor = db.get(Actor, actor_id)
-    set_principal(db, actor.tenant_id, actor.actor_id)
+    set_principal(db, actor.tenant_id, actor.actor_id, sid)
     return Ctx(db=db, actor=actor, route="TEST platform.revoke_org_admin")
 
 
@@ -528,7 +557,8 @@ def test_revocation_closes_the_role_ends_sessions_and_is_audited(client, root):
     assert reason.startswith("TENANT_OWNER for ") and reason.endswith("; Left the company")
     [(actor, tenant, prior, new, reason)] = _audit("organisation.admin_revoked", b["id"])
     assert (actor, tenant, prior, new, reason) == (root["id"], org["tenant_id"], "TENANT_OWNER", "REVOKED",
-                                                   "Left the company (1 session(s) revoked)")
+                                                   f"Left the company (1 session(s) revoked); session "
+                                                   f"{_SESSIONS[root['id']]}")  # BE-01 F1 (D5): the session acting
     assert client.get("/api/auth/session", headers=tok).status_code == 401 and _live(b["id"]) == 0
     admins = client.get(f"/api/platform/organisations/{org['tenant_id']}", headers=root["headers"]).json()["admins"]
     assert [x["actor_id"] for x in admins] == [org["admins"][0]["id"]]
@@ -621,12 +651,20 @@ def test_concurrent_revocations_keep_one_admin(client, root, monkeypatch, pg):
     assert [x.status for x in _owner_assignments(b)] == ["ACTIVE"]
 
 
-def test_revocation_has_no_route_until_step_up_exists(client, root):
-    from fastapi.routing import APIRoute
-    from app.main import ROUTERS
-    paths = [r.path for router in ROUTERS for r in router.routes if isinstance(r, APIRoute)]
-    assert not [p for p in paths if p.startswith("/platform/") and p.endswith("/revoke")]
+def test_the_service_refuses_without_a_step_up_and_writes_nothing(client, root):
+    """SA1 BE-01 "manage_organisations + step-up": the service makes the decision too, so it cannot be called around
+    its route. The route and the step-up itself are tested in test_step_up_webauthn.py."""
+    from app.routers.platform import REVOKE_ORG_ADMIN, revoke_org_admin
+    assert REVOKE_ORG_ADMIN.step_up and REVOKE_ORG_ADMIN.permissions == ("manage_organisations",)
     org = _org(client, root, admins=2)
-    r = client.post(f"/api/platform/organisations/{org['tenant_id']}/admins/{org['admins'][1]['id']}/revoke",
-                    headers=root["headers"], json={"reason": "Left the company"})
-    assert r.status_code in (404, 405)
+    b = org["admins"][1]
+    _token(client, b)
+    ctx = _ctx(root["id"], session_id=_session(root["id"], stepped_up=False))
+    try:
+        before, refused = db_fingerprint(), denials(root["id"])
+        status, detail = _code(lambda: revoke_org_admin(ctx, org["tenant_id"], b["id"], "Left the company"))
+    finally:
+        ctx.db.close()
+    assert (status, detail["error"]) == (403, "STEP_UP_REQUIRED")
+    assert db_fingerprint() == before and denials(root["id"]) == refused + 1
+    assert [a.status for a in _owner_assignments(b["id"])] == ["ACTIVE"] and _live(b["id"]) == 1

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth
+from . import auth, step_up, webauthn_config
 from .db import check_database
 from .limits import BodyLimit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
@@ -19,6 +19,10 @@ from .security import assign_operation_ids, dev_header_violation, unguarded_oper
 # Roadmap 4d (I-08): the development identity header never runs outside an explicit development or test environment.
 if _dev_header := dev_header_violation():
     raise RuntimeError(_dev_header)
+# SA5 BE-01: a WebAuthn relying party no browser can use, or a deployed environment left on the development defaults,
+# stops the API here (app/webauthn_config.py; docs/ci-cd.md, "WebAuthn step-up configuration").
+if _webauthn := webauthn_config.problems():
+    raise RuntimeError("Refusing to start: WebAuthn step-up configuration: " + "; ".join(_webauthn))
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -71,7 +75,7 @@ app.add_middleware(BodyLimit, paths={"/api/packages/verify-upload": evidence.ver
 app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("ZA_CORS", "http://localhost:5173").split(","),
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-ROUTERS = (auth.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
+ROUTERS = (auth.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
            integration.router, ai.router, dashboard.router, platform.router, iam_routes.router)
 assign_operation_ids(ROUTERS)  # API-REQ-031: one stable operationId per operation, before the routes are mounted
 for r in ROUTERS:

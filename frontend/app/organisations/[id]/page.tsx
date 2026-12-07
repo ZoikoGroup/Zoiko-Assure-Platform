@@ -2,18 +2,20 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { CirclePause, CirclePlay, Pencil, UserPlus, UserRound } from "lucide-react";
+import { CirclePause, CirclePlay, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { isStepUpRequired } from "@/lib/webauthn";
+import { StepUpPanel } from "@/components/StepUp";
 import { isAcknowledged } from "@/lib/appointmentSafeguard";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import {
-  HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, nameApplied, namesActors, staffNames, statusApplied, targetStatus,
-  type HistoryKind,
+  HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, holdsAdmin, lastActiveAdmin, nameApplied, namesActors, staffNames,
+  statusApplied, targetStatus, type HistoryKind,
 } from "@/lib/platformAdmin";
 import {
   Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Select, Skeleton, StateBadge, TextInput, Textarea, Timeline,
@@ -21,7 +23,7 @@ import {
 import { ClassificationBadge } from "@/components/platformQueue";
 import {
   AppointmentAcknowledgement, OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
-  outcomeUnknown, unconfirmedReason, type AdminEvent, type RegistryRecord,
+  outcomeUnknown, unconfirmedReason, type AdminEvent, type RegistryAdmin, type RegistryRecord,
 } from "@/components/PlatformAdmin";
 import { PlatformOnly } from "@/components/PlatformOnly";
 import { useRegistrySnapshot } from "@/components/RegistrySnapshot";
@@ -51,6 +53,9 @@ function OrganisationRecord() {
   // What the last rename, suspension or reactivation did, once its dialog has closed. Opening another dialog clears it.
   const [notice, setNotice] = useState<string | null>(null);
   const openDialog = (d: Dialog) => { setNotice(null); setDialog(d); };
+  // The Organisation Admin being removed (SA5 BE-01), while its dialog is open.
+  const [removing, setRemoving] = useState<RegistryAdmin | null>(null);
+  const openRemove = (a: RegistryAdmin) => { setNotice(null); setDialog(null); setRemoving(a); };
   const close = () => setDialog(null);
   // A change's own returned record (or the record read again to confirm one) also updates the shared registry snapshot
   // (SA4 · FE-04), so the other Super Admin screens show it without reading the registry again.
@@ -149,10 +154,13 @@ function OrganisationRecord() {
                   {o.admins.map((a) => (
                     <li key={a.actor_id} className="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
                       <UserRound size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="break-words type-secondary font-medium text-fg">{a.display_name}</p>
                         <p className="break-all type-code text-fg-muted">{a.email ?? "No email recorded"}</p>
+                        {a.status === "DEACTIVATED" && <p className="mt-0.5 type-caption text-fg-muted">Account deactivated: cannot sign in.</p>}
                       </div>
+                      <Button variant="secondary" size="sm" icon={UserMinus} onClick={() => openRemove(a)}
+                        aria-label={`Remove ${a.display_name}'s Organisation Admin role`}>Remove</Button>
                     </li>
                   ))}
                 </ul>
@@ -170,6 +178,7 @@ function OrganisationRecord() {
       {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
       {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
       {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => { org.reload(); registry.invalidate(); }} />}
+      {o && removing && <RemoveAdmin org={o} admin={removing} onClose={() => setRemoving(null)} onSaved={saved} onDone={setNotice} />}
     </div>
   );
 }
@@ -195,6 +204,7 @@ const EVENT_LABEL: Record<string, string> = {
   "organisation.created": "Organisation created",
   "organisation.updated": "Organisation details updated",
   "organisation.admin_appointed": "Organisation Admin appointed",
+  "organisation.admin_revoked": "Organisation Admin removed",
   "account.bootstrap_created": "Account created at start-up",
 };
 function eventTitle(e: AdminEvent): string {
@@ -532,6 +542,151 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
           <AppointmentAcknowledgement organisation={org.legal_name} email={email} ackFor={ackFor} onAck={setAckFor} disabled={a.busy} />
         </form>
       )}
+    </Modal>
+  );
+}
+
+/** Remove an Organisation Admin's role (SA5 BE-01: POST /platform/organisations/{id}/admins/{actor_id}/revoke {reason}).
+ *  The person keeps their account; their TENANT_OWNER role ends and so do their sessions.
+ *
+ *  The server needs a security-key confirmation from the last few minutes (a step-up, app/step_up.py). When it answers
+ *  403 STEP_UP_REQUIRED, the confirmation is asked for inside this dialog (components/StepUp.tsx); once it is given the
+ *  removal is sent again with the same reason, with no further click.
+ *
+ *  When the record shows the person is the only active Organisation Admin of an active organisation, the removal cannot be
+ *  sent: the server would refuse it (409), and only after asking for the security key, since the step-up is checked
+ *  first. The dialog says so and asks for the replacement to be appointed first.
+ *
+ *  As with the other changes, nothing closes the dialog while a request or a key prompt is under way, and a second submit
+ *  is ignored (refs: the shared dialog keeps the close it was given when it opened). The endpoint takes no idempotency
+ *  key, so an answer that may hide a removal (no answer, a server fault) and a 404 (the person no longer holds the role)
+ *  are followed by one fresh read of the record: if it no longer lists the person, the removal is taken as made. Sending
+ *  again is safe: a role no longer held is refused (404) and nothing is removed twice. A 409 is the server refusing to
+ *  leave an active organisation without an active Organisation Admin (the page's record was out of date); nothing was
+ *  changed, and the record is read again once so the page shows why. */
+function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }) {
+  const { org, onClose, onSaved, onDone } = props;
+  const registry = useRegistrySnapshot();
+  const [reason, setReason] = useState("");
+  const [phase, setPhase] = useState<"idle" | "sending" | "checking">("idle");
+  const [problem, setProblem] = useState<ChangeProblem | null>(null);
+  // The server asked for a security-key confirmation; `askedAgain`: it asked again just after one was given here.
+  const [stepUp, setStepUp] = useState(false);
+  const [askedAgain, setAskedAgain] = useState(false);
+  const confirmed = useRef(false);
+  const busy = useRef(false);
+  const keyBusy = useRef(false);
+  const [keyPrompt, setKeyPrompt] = useState(false);
+  const onKeyBusy = useCallback((b: boolean) => { keyBusy.current = b; setKeyPrompt(b); }, []);
+  const sentReason = useRef("");
+  const formId = useId();
+  const name = admin.display_name;
+  const trimmed = reason.trim();
+  const valid = trimmed.length >= 3 && trimmed.length <= 500;
+  const lastAdmin = lastActiveAdmin(org, admin.actor_id);
+  const close = () => { if (!busy.current && !keyBusy.current) onClose(); };
+
+  const send = (why: string) => {
+    if (busy.current) return;
+    busy.current = true;
+    sentReason.current = why;
+    setPhase("sending");
+    setProblem(null);
+    void (async () => {
+      try {
+        const { revocation, ...record } = await api<RegistryRecord & { revocation: { sessions_revoked: number } }>(
+          `/platform/organisations/${encodeURIComponent(org.tenant_id)}/admins/${encodeURIComponent(admin.actor_id)}/revoke`,
+          { method: "POST", json: { reason: why } });
+        onSaved(record);  // the server's own record, so the page is current without a second read
+        const n = revocation?.sessions_revoked ?? 0;
+        onDone(`${name} no longer holds the Organisation Admin role in ${record.legal_name}. ${n === 0 ? "They had no active session." : `${n} active session${n === 1 ? " was" : "s were"} ended.`} Their account remains. The removal and your reason are recorded in the organisation's audit trail.`);
+        onClose();
+      } catch (err) {
+        if (isStepUpRequired(err)) {
+          setAskedAgain(confirmed.current);
+          setStepUp(true);
+          return;
+        }
+        const outcome = changeOutcome(err);
+        const unknown = outcome === "unknown";
+        // A 403, 422 …: refused, and nothing here is in doubt. No answer, a server fault, a 404 (no longer an admin) or a
+        // 409 (the last active admin): the record is read again once.
+        if (outcome === "refused" && !isNotFound(err)) { setProblem({ kind: "refused", error: err }); return; }
+        setPhase("checking");
+        const kind = unknown ? "unconfirmed" : "refused";
+        try {
+          const now = await api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { fresh: true });
+          onSaved(now);
+          if (!holdsAdmin(now, admin.actor_id)) {
+            onDone(unknown
+              ? `The connection failed before the server answered, but the record read again shows ${name} no longer holds the Organisation Admin role in ${now.legal_name}. The removal is recorded in the organisation's audit trail.`
+              : `${name} no longer held the Organisation Admin role: an earlier attempt or another Super Admin had removed it. The page now shows the current record; nothing more was changed.`);
+            onClose();
+            return;
+          }
+          setProblem({ kind, error: err });
+        } catch (again) {
+          registry.invalidate();  // whether it was removed is unknown: the next screen that needs the registry reads it again
+          setProblem({ kind, error: err, recheckError: again });
+        }
+      } finally {
+        busy.current = false;
+        setPhase("idle");
+      }
+    })();
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!valid || stepUp || lastAdmin) return;
+    confirmed.current = false;
+    send(trimmed);
+  };
+  const onConfirmed = () => {
+    onKeyBusy(false);  // the key prompt has answered; the panel goes away as the removal is sent again
+    confirmed.current = true;
+    setStepUp(false);
+    send(sentReason.current);
+  };
+  const working = phase !== "idle";
+  const locked = working || keyPrompt;
+  return (
+    <Modal open onClose={close} title="Remove Organisation Admin" size="md" footer={<>
+      <Button variant="secondary" onClick={close} disabled={locked}>Cancel</Button>
+      <Button type="submit" form={formId} variant="danger" disabled={!valid || stepUp || keyPrompt || lastAdmin} loading={working}>
+        {phase === "checking" ? "Checking the record…" : working ? "Removing…" : "Remove admin role"}
+      </Button>
+    </>}>
+      <form id={formId} onSubmit={submit} className="space-y-4">
+        {problem && <ChangeProblemAlert problem={problem} />}
+        {lastAdmin && (
+          <Alert tone="warning" title={`${name} is this organisation's only active Organisation Admin`}>
+            An active organisation must keep at least one active Organisation Admin, so {name} cannot be removed yet.
+            Appoint the replacement first, then remove {name}.
+          </Alert>
+        )}
+        <Alert tone="critical" title={`Removing ${name} as Organisation Admin of ${org.legal_name}`}>
+          <ul className="mt-1 list-disc space-y-1 pl-5">
+            <li>Their Organisation Admin role (TENANT_OWNER) ends now, and every active session of theirs is ended.</li>
+            <li>Their account is not deleted, and the organisation&apos;s records are not changed.</li>
+            <li>The removal and your reason are recorded in the organisation&apos;s audit trail.</li>
+            <li>You confirm it with your security key.</li>
+          </ul>
+        </Alert>
+        <Field label="Reason" required hint="Recorded in the audit trail. 3 to 500 characters.">
+          <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} disabled={locked || stepUp} />
+        </Field>
+        {stepUp && (
+          <>
+            {askedAgain && (
+              <Alert tone="warning" live="assertive">
+                The server asked for the confirmation again: it may have lapsed before the removal reached it. Confirm once more.
+              </Alert>
+            )}
+            <StepUpPanel action={`remove ${name}'s Organisation Admin role`} onConfirmed={onConfirmed} onBusy={onKeyBusy} />
+          </>
+        )}
+      </form>
     </Modal>
   );
 }

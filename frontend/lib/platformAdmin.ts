@@ -55,6 +55,7 @@ export type HistoryKind = "status" | "admin" | "renamed" | "created" | "bootstra
 const KIND_BY_ACTION: Record<string, HistoryKind> = {
   "organisation.status_changed": "status",
   "organisation.admin_appointed": "admin",
+  "organisation.admin_revoked": "admin",
   "organisation.updated": "renamed",
   "organisation.created": "created",
   "account.bootstrap_created": "bootstrap",
@@ -63,7 +64,7 @@ const KIND_BY_ACTION: Record<string, HistoryKind> = {
 export const HISTORY_KINDS: readonly HistoryKind[] = ["status", "admin", "renamed", "created", "bootstrap", "other"];
 export const HISTORY_KIND_LABEL: Record<HistoryKind, string> = {
   status: "Suspensions and reactivations",
-  admin: "Organisation Admin appointments",
+  admin: "Organisation Admin appointments and removals",
   renamed: "Name changes",
   created: "Creation",
   bootstrap: "Accounts created at start-up",
@@ -117,6 +118,17 @@ export function changeOutcome(e: unknown): ChangeOutcome {
   if (typeof status !== "number") return "refused";
   if (status === 0 || status >= 500) return "unknown";
   return status === 409 ? "stale" : "refused";
+}
+
+/** Whether an organisation's record still lists `actorId` among its Organisation Admins (SA5 BE-01: a removal is made
+ *  once it no longer does). */
+export const holdsAdmin = (record: { admins: readonly { actor_id: string }[] }, actorId: string) => record.admins.some((a) => a.actor_id === actorId);
+
+/** Whether removing `actorId` would leave an ACTIVE organisation without an active Organisation Admin, which the server
+ *  refuses (routers/platform.py `_keep_an_admin`: 409; appoint the replacement first). An admin whose account status is
+ *  not given counts as active, so the server stays the judge whenever the record is silent. */
+export function lastActiveAdmin(org: { status: string; admins: readonly { actor_id: string; status?: string }[] }, actorId: string): boolean {
+  return org.status === "ACTIVE" && !org.admins.some((a) => a.actor_id !== actorId && (a.status ?? "ACTIVE") === "ACTIVE");
 }
 
 /** Whether a record read again shows the change as made. */

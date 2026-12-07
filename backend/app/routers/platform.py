@@ -13,10 +13,10 @@ organisation's own audit trail shows what the platform did. There is no endpoint
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -144,34 +144,37 @@ def _appoint_admin(ctx: Ctx, tenant_id: str, display_name: str, email: str) -> s
     return temp
 
 
+# Names and reasons are trimmed before their length check, as AccountStatusIn is (TASK-059): whitespace alone is not a
+# name or a reason, and was stored as ''. EntitySpec trims legal_name only, so country and registration_ref keep their
+# exact contract; email and status are not changed by a model-wide trim.
 class EntitySpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    legal_name: str = Field(min_length=2, max_length=200)
+    legal_name: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(min_length=2, max_length=200)
     country: str = Field(min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$")
     registration_ref: str | None = Field(default=None, max_length=100)
 
 
 class AdminSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     display_name: str = Field(min_length=2, max_length=120)
     email: EmailStr
 
 
 class OrganisationIn(BaseModel):
     # No role, cell, tier or tenant id fields: the server assigns them (TEN-REQ-005, WF-IAM-01).
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     legal_name: str = Field(min_length=2, max_length=200)
     entity: EntitySpec
     admin: AdminSpec
 
 
 class OrganisationEdit(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     legal_name: str = Field(min_length=2, max_length=200)
 
 
 class StatusIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     status: Literal["ACTIVE", "SUSPENDED"]
     reason: str = Field(min_length=3, max_length=500)
 
@@ -267,9 +270,15 @@ def edit_organisation(tenant_id: str, body: OrganisationEdit, ctx: Ctx = Depends
 @router.post("/organisations/{tenant_id}/status")
 def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
     db = ctx.db
-    t = _load(ctx, tenant_id)
+    # ZA-BE02-ZA1, Option A (project-lead authorisation under the SA5 approval, 4 December 2026): an organisation is
+    # reactivated only while it has an active Organisation Admin. Decided under the organisation's admin lock, which
+    # every removal of an admin also takes, so a reactivation and a removal run one after the other and each sees the
+    # other's result. A refusal writes nothing: no status change, no audit record.
+    t = _lock_admins(ctx, tenant_id) if body.status == "ACTIVE" else _load(ctx, tenant_id)
     if body.status == t.status:
         raise HTTPException(409, f"Organisation is already {t.status}")
+    if body.status == "ACTIVE" and not _has_active_admin(db, t.tenant_id):
+        raise HTTPException(409, NO_ACTIVE_ADMIN)
     prior, t.status = t.status, body.status
     revoked = 0
     if body.status == "SUSPENDED":  # end every live session of this organisation's people now
@@ -304,6 +313,8 @@ def appoint_admin(tenant_id: str, body: AdminSpec, ctx: Ctx = Depends(SUPER_ADMI
 STAFF_ACCOUNTS_UNAVAILABLE = ("Zoiko platform staff accounts cannot be deactivated or reactivated yet; only "
                               "Organisation Admin accounts can")
 LAST_ADMIN = ("An active organisation must keep at least one active Organisation Admin; appoint a replacement first")
+NO_ACTIVE_ADMIN = ("An organisation cannot be reactivated without an active Organisation Admin; appoint one or "
+                   "reactivate a former admin first")
 
 
 class AccountStatusIn(BaseModel):
@@ -323,23 +334,33 @@ def _admin_assignments(db, tenant_id: str, principal_id: str | None = None, *, l
     return [a for a in db.execute(q.order_by(RoleAssignment.record_seq)).scalars() if is_current(a)]
 
 
+def _has_active_admin(db, tenant_id: str, leaving: str | None = None) -> bool:
+    """Whether the organisation has an Organisation Admin other than `leaving`: an admin assignment in force and an
+    ACTIVE account (BE-02)."""
+    holders = {a.principal_id for a in _admin_assignments(db, tenant_id)} - {leaving}
+    return bool(holders) and db.execute(select(Actor.actor_id).where(
+        Actor.tenant_id == tenant_id, Actor.actor_id.in_(holders), Actor.status == ACCOUNT_ACTIVE)).first() is not None
+
+
 def _keep_an_admin(db, t: Tenant, leaving: str) -> None:
     """SA1 BE-01: "Refuse to leave an active organisation with no admin unless a replacement is named". A replacement
     is named by appointing it first (POST .../admins); no other replacement mechanism is defined. An admin counts while
     the assignment is in force and the account is ACTIVE (BE-02). Called under the organisation's admin lock, so two
-    concurrent removals cannot each count the other as the one who stays."""
+    concurrent removals cannot each count the other as the one who stays. A suspended organisation may lose its last
+    admin; it is then not reactivated until it has one again (ZA-BE02-ZA1, set_status)."""
     if t.status != "ACTIVE":
         return
-    holders = {a.principal_id for a in _admin_assignments(db, t.tenant_id)} - {leaving}
-    staying = db.execute(select(Actor.actor_id).where(Actor.tenant_id == t.tenant_id, Actor.actor_id.in_(holders),
-                                                      Actor.status == ACCOUNT_ACTIVE)).first() if holders else None
-    if staying is None:
+    if not _has_active_admin(db, t.tenant_id, leaving):
         raise HTTPException(409, LAST_ADMIN)
 
 
 def _lock_admins(ctx: Ctx, tenant_id: str) -> Tenant:
     t = _load(ctx, tenant_id)
-    xact_lock(ctx.db, "organisation-admins", tenant_id)  # every change that can remove an admin takes this first
+    # Every change that can remove an admin, and every reactivation (ZA-BE02-ZA1), takes this first.
+    xact_lock(ctx.db, "organisation-admins", tenant_id)
+    # Read again under the lock: a caller that waited sees the status the previous holder committed, not the one it read
+    # before waiting (READ COMMITTED: a new statement sees committed rows).
+    ctx.db.refresh(t)
     return t
 
 
@@ -388,8 +409,10 @@ def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = De
     return _detail(ctx, t)
 
 
-# SA1 BE-01 permission: "manage_organisations + step-up".
-REVOKE_ORG_ADMIN = Requirement(("manage_organisations",), human=True, platform=True)
+# SA1 BE-01 permission: "manage_organisations + step-up". The step-up is a WebAuthn step-up of the caller's own session
+# within STEP_UP_MAX_AGE_SECONDS (app/step_up.py, migration 0016).
+SUPER_ADMIN_STEPPED_UP = authorize("manage_organisations", human=True, platform=True, step_up=True)
+REVOKE_ORG_ADMIN: Requirement = SUPER_ADMIN_STEPPED_UP.za_requirement
 
 
 def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -> dict:
@@ -397,10 +420,8 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
     sessions, and refuse to leave an ACTIVE organisation with no active admin (appoint the replacement first). Audited
     as role.revoked (per assignment, with its history event) and organisation.admin_revoked. The caller commits.
 
-    NOT MOUNTED as a route. SA1 BE-01 requires "manage_organisations + step-up"; no step-up exists (BE-07, which is not
-    in the approved SA5 scope), and the requirement is not bypassed. POST /platform/organisations/{tenant_id}/admins/
-    {actor_id}/revoke {reason} is added once a step-up check can guard it. The authorization decision is made here as
-    well, so this cannot be called around it."""
+    The authorization decision, step-up included, is made here as well as by the route guard, so this cannot be called
+    around it."""
     ctx.check(REVOKE_ORG_ADMIN)
     reason = (reason or "").strip()
     if not 3 <= len(reason) <= 500:
@@ -418,6 +439,19 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
     revoked = end_sessions(db, p.actor_id)
     audit(db, action="organisation.admin_revoked", object_type="Actor", object_id=p.actor_id, actor=ctx.actor,
           tenant_id=tenant_id, prior=ORG_ADMIN_ROLE, new="REVOKED",
-          reason=f"{reason} ({revoked} session(s) revoked)"[:2000])
+          reason=f"{reason} ({revoked} session(s) revoked); session {db.info.get('auth_session_id')}"[:2000])
     return {"principal_id": p.actor_id, "revoked_assignments": [a.assignment_id for a in held],
             "sessions_revoked": revoked}
+
+
+@router.post("/organisations/{tenant_id}/admins/{actor_id}/revoke")
+def revoke_organisation_admin(tenant_id: str, actor_id: str, body: AccountStatusIn,
+                              ctx: Ctx = Depends(SUPER_ADMIN_STEPPED_UP)):
+    """SA5 BE-01: revoke an Organisation Admin (SA1: POST /platform/organisations/{id}/admins/{actor_id}/revoke
+    {reason}). Needs a WebAuthn step-up within the last few minutes (403 STEP_UP_REQUIRED otherwise). Returns the
+    organisation as GET /platform/organisations/{id} does, with `revocation`: what was revoked."""
+    out = revoke_org_admin(ctx, tenant_id, actor_id, body.reason)
+    ctx.db.commit()
+    view = _detail(ctx, _load(ctx, tenant_id))
+    view["revocation"] = out
+    return view

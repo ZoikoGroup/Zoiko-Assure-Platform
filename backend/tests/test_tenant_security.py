@@ -24,7 +24,8 @@ from conftest import stamp, add_principal
 TENANT, OTHER = "tenant-zoiko-group", "tenant-t2-pg-other"
 PLATFORM_ACTOR = "t2-pg-platform-probe"
 PLATFORM_LOGS = ("platform_audit_event", "platform_outbox_event")
-IDENTITY = ("auth_session", "auth_credential")
+IDENTITY = ("auth_session", "auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge",  # + 0016
+            "auth_enrolment_code", "auth_recovery_request")  # + 0017 (BE-01 F1)
 ROLE_REGISTRY = ("iam_role_assignment", "iam_role_assignment_event")  # migration 0009
 # Global tables with no tenant (migration 0012): every runtime context reads the registry; only a verified platform
 # principal writes it or reads and writes its history.
@@ -336,6 +337,9 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
                                      ("platform_actors", "SELECT"), ("identity_lookup", "SELECT")}
     assert by_table["auth_session"] == {("auth_access", "ALL"), ("migrator_all", "ALL"), ("session_self", "SELECT"),
                                         ("session_self_lock", "UPDATE")}
+    for t in ("auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge", "auth_enrolment_code",
+              "auth_recovery_request"):  # `auth` capability only
+        assert by_table[t] == {("auth_access", "ALL"), ("migrator_all", "ALL")}, t
 
 
 # ------------------------------------------------------------------------------------------------ tenant context lifecycle
@@ -485,7 +489,8 @@ def test_dat13_roles_memberships_and_ownership(pg):
             "JOIN pg_roles r ON r.oid = a.grantee WHERE c.relnamespace = 'public'::regnamespace "
             "AND r.rolname IN ('assure_outbox_publisher', 'assure_analytics_ro', 'assure_breakglass_admin')")).all())
         ro_on_identity = c.execute(text(
-            "SELECT count(*) FROM unnest(ARRAY['auth_session', 'auth_credential', 'assure_context_key']) t "
+            "SELECT count(*) FROM unnest(ARRAY['auth_session', 'auth_credential', 'auth_webauthn_credential', "
+            "'auth_webauthn_challenge', 'auth_enrolment_code', 'auth_recovery_request', 'assure_context_key']) t "
             "WHERE has_table_privilege('assure_app_ro', t, 'SELECT')")).scalar()
     assert set(attrs) == set(DAT13_ROLES) and all(v == (False,) * 6 for v in attrs.values())  # NOLOGIN, no attributes
     assert ("assure_table_owner", "assure_migrator", True, True) in members

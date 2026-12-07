@@ -79,6 +79,19 @@ GUARDED = {  # columns a legitimate code path still writes in place; everything 
 }
 PROTECTED = IMMUTABLE | APPEND_ONLY | set(GUARDED)
 NO_RUNTIME_ACCESS = {"assure_context_key"}  # migration 0007: the context key pads; owner-only, no runtime privilege
+# Tables whose runtime writes are narrowed by column-level grants alone, with no guard trigger (their rows are not
+# records under DAT-REQ-011/039): the UPDATE columns granted, and whether DELETE is granted. Migration 0016 (SA5 BE-01,
+# SA1 BE-07 step-up; ZA-IAM-001 IAM-REQ-006): an enrolled security key's identifier, public key and owner never change
+# and the key is never deleted at runtime (only its signature counter and last use move); a challenge is spent once
+# (used_at) and spent challenges are cleared. Migration 0017 (BE-01 F1 enrolment security): a key can be revoked
+# (revoked_at, never cleared by the API); an enrolment code is used once (used_*) and never re-armed, revoked or deleted
+# at runtime (the operator command revokes); a recovery request records its decision only and is never deleted.
+COLUMN_GRANTED = {
+    "auth_webauthn_credential": ({"sign_count", "last_used_at", "revoked_at"}, False),
+    "auth_webauthn_challenge": ({"used_at"}, True),
+    "auth_enrolment_code": ({"used_at", "used_session_id", "used_credential_id"}, False),
+    "auth_recovery_request": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason"}, False),
+}
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {
     "evidence_source_run": ("lifecycle = 'COMPLETED', completed_at = now(), evidence_ids = CAST('[\"za-probe\"]' AS json)",
@@ -174,6 +187,11 @@ def _policy_mismatches(conn, schema: str) -> list[str]:
                 out.append(f"{t}: runtime role UPDATE columns {upd_cols}, DELETE {dele}; expected only {sorted(GUARDED[t])}")
             if guards.get("assure_forbid_mutation_except") != GUARDED[t]:
                 out.append(f"{t}: column guard trigger missing or wrong columns ({triggers or 'no triggers'})")
+        elif t in COLUMN_GRANTED:
+            cols, may_delete = COLUMN_GRANTED[t]
+            if upd or set(upd_cols) != cols or dele != may_delete:
+                out.append(f"{t}: runtime role UPDATE {upd} (columns {upd_cols}), DELETE {dele}; expected UPDATE on "
+                           f"{sorted(cols)} only and DELETE {may_delete}")
         elif not (upd and dele):
             out.append(f"{t}: unclassified table without UPDATE/DELETE; add it to the reviewed classification")
     return out

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, USERS_TABS, changeOutcome, filterHistory,
-  historyCounts, historyKind, matchesAdminSearch, nameApplied, namesActors, readRegistryFilters, readUsersTab, registryQuery, staffNames,
+  historyCounts, historyKind, holdsAdmin, lastActiveAdmin, matchesAdminSearch, nameApplied, namesActors, readRegistryFilters, readUsersTab, registryQuery, staffNames,
   statusApplied, targetStatus, withRegistryFilters,
 } from "./platformAdmin.ts";
 
@@ -56,11 +56,18 @@ test("the registry filters are the list route's own: status and a 1-100 characte
 
 test("every registry route is the Super Admin's only (manage_organisations, a human platform principal)", () => {
   assert.match(PLATFORM, /^SUPER_ADMIN_ONLY = authorize\("manage_organisations", human=True, platform=True\)$/m);
-  const routes = [...PLATFORM.matchAll(/^@router\.(get|post|patch)\("([^"]+)"/gm)].map((m) => `${m[1].toUpperCase()} ${m[2]}`);
-  assert.deepEqual(routes, ["GET /organisations", "GET /organisations/{tenant_id}", "POST /organisations", "PATCH /organisations/{tenant_id}",
-    "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/admins"]);
-  for (const m of PLATFORM.matchAll(/^def (\w+)\(([^)]*)\):/gm)) {
-    if (/ctx: Ctx/.test(m[2])) assert.match(m[2], /Depends\(SUPER_ADMIN_ONLY\)/, `${m[1]} is behind SUPER_ADMIN_ONLY`);
+  assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
+  const routes = [...PLATFORM.matchAll(/^@router\.(get|post|patch)\("([^"]+)"/gm)].map((m) => [`${m[1].toUpperCase()} ${m[2]}`, m[0]]);
+  assert.deepEqual(routes.map(([r]) => r), ["GET /organisations", "GET /organisations/{tenant_id}", "POST /organisations",
+    "PATCH /organisations/{tenant_id}", "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/admins",
+    "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate",
+    "POST /organisations/{tenant_id}/admins/{actor_id}/revoke"]);
+  // Removing an Organisation Admin (SA5 BE-01) also needs a security-key step-up within the last few minutes.
+  const STEPPED_UP = new Set(["POST /organisations/{tenant_id}/admins/{actor_id}/revoke"]);
+  for (const [route, decorator] of routes) {
+    const guard = block(PLATFORM, decorator).match(/ctx: Ctx = Depends\((\w+)\)/);
+    assert.ok(guard, `${route} takes the request's Ctx`);
+    assert.equal(guard[1], STEPPED_UP.has(route) ? "SUPER_ADMIN_STEPPED_UP" : "SUPER_ADMIN_ONLY", route);
   }
   // The role holds that one permission, so nothing else on the platform is served to it.
   assert.match(SECURITY, /"SUPER_ADMIN": \{"manage_organisations"\}/);
@@ -193,4 +200,35 @@ test("the Organisation Admins search matches organisation names, IDs and admins'
   for (const t of ["", "  ", "acme", "BANK", "t-12", "priya", "ACME.EXAMPLE", "no email"]) assert.equal(matchesAdminSearch(org, t), true, t);
   for (const t of ["zoiko", "bob@", "t-999"]) assert.equal(matchesAdminSearch(org, t), false, t);
   assert.equal(matchesAdminSearch({ ...org, admins: [] }, "priya"), false);
+});
+
+test("removing an Organisation Admin: the record shows it as made once it no longer lists them (SA5 BE-01)", () => {
+  const org = { status: "ACTIVE", admins: [{ actor_id: "a1" }, { actor_id: "a2" }] };
+  assert.equal(holdsAdmin(org, "a1"), true);
+  assert.equal(holdsAdmin({ admins: [{ actor_id: "a2" }] }, "a1"), false);
+  assert.equal(holdsAdmin({ admins: [] }, "a1"), false);
+  // The revoke route answers with the organisation's record, as GET /platform/organisations/{id} does, plus what it did.
+  const revoke = block(PLATFORM, '@router.post("/organisations/{tenant_id}/admins/{actor_id}/revoke")');
+  assert.match(revoke, /view = _detail\(ctx, _load\(ctx, tenant_id\)\)\n\s+view\["revocation"\] = out\n\s+return view/);
+  const service = block(PLATFORM, "def revoke_org_admin(");
+  assert.match(service, /"sessions_revoked": revoked/);
+  assert.match(service, /if not 3 <= len\(reason\) <= 500:/, "a reason of 3 to 500 characters, as the dialog asks");
+  assert.match(service, /raise HTTPException\(404, "Organisation Admin not found"\)/, "a role no longer held is refused, so a retry removes nothing twice");
+  assert.match(service, /action="organisation\.admin_revoked"/);
+  assert.equal(historyKind("organisation.admin_revoked"), "admin");
+});
+
+test("the last active Organisation Admin of an active organisation: the server's rule, and the page's warning", () => {
+  const keep = block(PLATFORM, "def _keep_an_admin(");
+  assert.match(keep, /if t\.status != "ACTIVE":\n\s+return/, "only an ACTIVE organisation must keep one");
+  assert.match(keep, /raise HTTPException\(409, LAST_ADMIN\)/);
+  assert.match(block(PLATFORM, "def _has_active_admin("), /Actor\.status == ACCOUNT_ACTIVE/, "only an ACTIVE account counts");
+  assert.match(PLATFORM, /"status": a\.status\}/, "the record gives each admin's account status");
+  const org = (status, ...admins) => ({ status, admins: admins.map(([actor_id, s]) => ({ actor_id, status: s })) });
+  assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "ACTIVE"]), "a1"), true);
+  assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "ACTIVE"], ["a2", "ACTIVE"]), "a1"), false);
+  assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "ACTIVE"], ["a2", "DEACTIVATED"]), "a1"), true, "a deactivated admin does not count");
+  assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "DEACTIVATED"], ["a2", "ACTIVE"]), "a1"), false);
+  assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "ACTIVE"], ["a2", undefined]), "a1"), false, "no status given: the server judges");
+  assert.equal(lastActiveAdmin(org("SUSPENDED", ["a1", "ACTIVE"]), "a1"), false, "a suspended organisation may lose its last admin");
 });

@@ -59,9 +59,29 @@ export function authHeaders(): Record<string, string> {
 
 /** A 401 means the session a request was sent with is over, so the app signs out (lib/actor.tsx). Only while that is
  *  still the stored session: a late 401 for a session that has since been replaced (a newer sign-in or sign-out, here or
- *  in another tab) must not end the newer one. `sentWith` is the token the request carried; the event carries nothing. */
+ *  in another tab) must not end the newer one. `sentWith` is the token the request carried; the event carries nothing.
+ *  Nor while that session is being replaced (replaceSession). */
 function unauthorized(status: number, sentWith: string | null) {
-  if (status === 401 && typeof window !== "undefined" && getToken() === sentWith) window.dispatchEvent(new Event("za-unauthorized"));
+  if (status === 401 && typeof window !== "undefined" && getToken() === sentWith && sentWith !== replacing) {
+    window.dispatchEvent(new Event("za-unauthorized"));
+  }
+}
+
+/** The session a security-key step-up is replacing, while its answer is awaited (replaceSession). */
+let replacing: string | null = null;
+
+/** Sends a request that replaces the current session with a new one for the same account (POST /auth/step-up), then
+ *  `adopt`s the new token. The server ends the old session the moment it issues the new one, so a 401 that another
+ *  request gets for the old token in between is that replacement, not the session ending, and does not sign out. */
+export async function replaceSession<T extends { token: string }>(send: () => Promise<T>, adopt: (r: T) => void): Promise<T> {
+  replacing = getToken();
+  try {
+    const r = await send();
+    adopt(r);
+    return r;
+  } finally {
+    replacing = null;
+  }
 }
 
 type Raw = { ok: boolean; status: number; text: string; headers: Headers };

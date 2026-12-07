@@ -127,6 +127,19 @@ ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/ap
                          # SA5 BE-02: Organisation Admin account status
                          ("POST", "/api/platform/principals/{principal_id}/deactivate"),
                          ("POST", "/api/platform/principals/{principal_id}/reactivate")}
+# SA1 BE-07 slice (app/step_up.py): any HUMAN platform principal enrols a security key and steps up, on its own identity
+# only. The BE-01 revocation is not here: through the development identity header there is no session to step up, so
+# even the Super Admin is refused it (403 STEP_UP_REQUIRED, recorded).
+STEP_UP_SELF_SERVICE = {("POST", "/api/auth/webauthn/registration/options"), ("POST", "/api/auth/webauthn/registration"),
+                        ("POST", "/api/auth/step-up/options"), ("POST", "/api/auth/step-up"),
+                        # BE-01 F1 (migration 0017): revoking one's own key with another, and asking for recovery
+                        ("POST", "/api/auth/webauthn/credentials/{key_id}/revocation/options"),
+                        ("POST", "/api/auth/webauthn/credentials/{key_id}/revoke"),
+                        ("POST", "/api/auth/webauthn/recovery-requests")}
+# BE-01 F1 (D6): another Super Admin decides a recovery request (manage_organisations; never the requester).
+RECOVERY_APPROVAL = {("POST", "/api/auth/webauthn/recovery-requests/{request_id}/approval/options"),
+                     ("POST", "/api/auth/webauthn/recovery-requests/{request_id}/approve"),
+                     ("POST", "/api/auth/webauthn/recovery-requests/{request_id}/reject")}
 # Stage 4b: the Organisation Admin may delegate admin (appoint a TENANT_SECURITY_ADMIN); which roles it may then
 # actually assign is decided per role in app/iam.py and tested in tests/test_role_registry.py.
 ROLE_REGISTRY_MUTATIONS = {("POST", "/api/role-assignments"), ("POST", "/api/role-assignments/{assignment_id}/revoke")}
@@ -140,8 +153,8 @@ ALLOWED = {
     "authz-owner": READ_ONLY_CHECKS | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS,  # Organisation Admin
     "actor-admin": READ_ONLY_CHECKS | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},  # tenant PLATFORM_ADMIN
-    "actor-content-analyst": CONTENT_AUTHOR_ROUTES,
-    "authz-super": ORGANISATION_REGISTRY,
+    "actor-content-analyst": CONTENT_AUTHOR_ROUTES | STEP_UP_SELF_SERVICE,
+    "authz-super": ORGANISATION_REGISTRY | STEP_UP_SELF_SERVICE | RECOVERY_APPROVAL,
 }
 
 

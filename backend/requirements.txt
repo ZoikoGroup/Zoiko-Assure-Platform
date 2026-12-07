@@ -11,3 +11,4 @@ alembic
 pydantic-settings
 email-validator
 redis>=5.0,<9
+webauthn>=3.0.1,<4

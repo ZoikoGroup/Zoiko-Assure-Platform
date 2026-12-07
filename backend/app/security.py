@@ -18,7 +18,7 @@ import logging
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from fastapi import Depends, Header, HTTPException, Request
@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from .db import SessionLocal, capability, get_db, set_principal, set_system_scope
 from .models import ACCOUNT_ACTIVE, Actor, AuthCredential, AuthSession, RoleAssignment
 from .platform import audit, ensure_utc
+from .webauthn_config import step_up_max_age_seconds
 
 log = logging.getLogger(__name__)
 
@@ -88,11 +89,33 @@ PLATFORM_READERS = ("manage_organisations", "certify_connectors")
 @dataclass(frozen=True)
 class Requirement:
     """What a protected action needs: one of `permissions`, a named HUMAN if `human`, a Zoiko platform principal
-    (tenant_id NULL) if `platform`. `self_service`: any signed-in principal acting on its own identity only."""
+    (tenant_id NULL) if `platform`. `self_service`: any signed-in principal acting on its own identity only.
+    `step_up`: also a WebAuthn step-up of the request's own session within STEP_UP_MAX_AGE_SECONDS (SA1 BE-07)."""
     permissions: tuple[str, ...]
     human: bool = False
     platform: bool = False
     self_service: bool = False
+    step_up: bool = False
+
+
+# SA1 BE-07 "every platform write requires step-up within N minutes" (N is not set by SA1 or ZA-IAM-001, which asks for
+# "short validity", §05). Five minutes, pending ratification. Read from ZA_STEP_UP_MAX_AGE_SECONDS: anything but a whole
+# number of seconds, 1 or more, stops the API here with that variable named (app/webauthn_config.py).
+STEP_UP_MAX_AGE_SECONDS = step_up_max_age_seconds()
+
+
+def step_up_fresh_until(db: Session) -> datetime | None:
+    """Until when the request's own session counts as stepped up, or None (no step-up, or no session: the development
+    identity header has none). The session row is readable without the `auth` capability (0007 ``session_self``)."""
+    sid = db.info.get("auth_session_id")
+    if sid is None:
+        return None
+    at = db.execute(select(AuthSession.step_up_at).where(AuthSession.session_id == sid)).scalar()
+    return None if at is None else ensure_utc(at) + timedelta(seconds=STEP_UP_MAX_AGE_SECONDS)
+
+
+STEP_UP_REQUIRED = {"error": "STEP_UP_REQUIRED",
+                    "message": "Confirm it is you with your security key (POST /api/auth/step-up), then try again."}
 
 
 @dataclass(frozen=True)
@@ -193,9 +216,16 @@ class Ctx:
         if not conferring:
             needed = " or ".join(f"'{p}'" for p in req.permissions)
             raise self.deny("MISSING_PERMISSION", f"Actor {self.actor.display_name} lacks permission {needed}.")
+        if req.step_up:
+            # Checked only once the principal holds the permission, so the refusal reveals nothing to anyone else.
+            until = step_up_fresh_until(self.db)
+            if until is None or until <= datetime.now(timezone.utc):
+                raise self.deny("STEP_UP_REQUIRED", f"Actor {self.actor.display_name} has no step-up within the last "
+                                f"{STEP_UP_MAX_AGE_SECONDS} seconds on this session.", public=STEP_UP_REQUIRED)
         self.authority = tuple(dict.fromkeys(self.authority + tuple(conferring)))
 
-    def deny(self, reason_code: str, message: str, *, status: int = 403, public: str | None = None) -> HTTPException:
+    def deny(self, reason_code: str, message: str, *, status: int = 403,
+             public: str | dict | None = None) -> HTTPException:
         """Record ZA-IAM-001 §21 ``authorization.denied`` and return the refusal to raise (IAM-REQ-037, SEC-REQ-031).
         `status`/`public`: what the caller sees when the denial must not reveal that the resource exists (404).
 
@@ -321,16 +351,18 @@ def _revalidate_authority(db: Session) -> None:
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
-def authorize(*permissions: str, human: bool = False, platform: bool = False, entity: EntityOf | None = None):
+def authorize(*permissions: str, human: bool = False, platform: bool = False, entity: EntityOf | None = None,
+              step_up: bool = False):
     """Route guard for every protected endpoint, reads included: `ctx: Ctx = Depends(authorize("perm"))`.
 
     It runs before the request body is validated, so an unauthorised caller gets 403 whatever it sends and nothing is
     written. `entity`: how the route's resource resolves to a legal entity, so that entity-scoped roles can reach it.
+    `step_up`: the action also needs a recent WebAuthn step-up of the caller's session (Requirement.step_up).
     Deny by default: `unguarded_operations` lists any route without a guard that is not explicitly public, and the API
     refuses to start while one exists (app/main.py)."""
     if not permissions:
         raise ValueError("authorize() needs at least one permission")
-    req = Requirement(tuple(permissions), human, platform)
+    req = Requirement(tuple(permissions), human, platform, step_up=step_up)
 
     def guard(request: Request, ctx: Ctx = Depends(get_ctx)) -> Ctx:
         ctx.check(req, entity, {**request.query_params, **request.path_params})
@@ -343,9 +375,10 @@ def authorize(*permissions: str, human: bool = False, platform: bool = False, en
     return guard
 
 
-def authenticated():
-    """Guard for self-service routes that act only on the caller's own identity (e.g. ``GET /me``)."""
-    req = Requirement((), self_service=True)
+def authenticated(*, human: bool = False, platform: bool = False):
+    """Guard for self-service routes that act only on the caller's own identity (e.g. ``GET /me``). `human`/`platform`
+    narrow who may use the route, as for `authorize` (e.g. WebAuthn enrolment: HUMAN platform principals only)."""
+    req = Requirement((), human=human, platform=platform, self_service=True)
 
     def guard(ctx: Ctx = Depends(get_ctx)) -> Ctx:
         ctx.check(req)

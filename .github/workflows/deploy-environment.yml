@@ -1,10 +1,10 @@
 # Deploys one CI-verified release to one GitHub Environment. Called by deploy.yml for `staging`, then `production`.
 # Documented in docs/ci-cd.md.
 #
-# Order: validate configuration -> verify release bundle -> build frontend for this environment -> back up the
-# database -> apply approved migrations -> deploy backend -> verify backend -> deploy frontend -> verify frontend and
-# frontend->backend -> record the result. Any failure stops the job before the next step, so a release is never
-# exposed after a failed backup, migration or health check.
+# Order: validate configuration -> verify release bundle -> build frontend for this environment -> validate the
+# WebAuthn step-up configuration -> back up the database -> apply approved migrations -> deploy backend -> verify
+# backend -> deploy frontend -> verify frontend and frontend->backend -> record the result. Any failure stops the job
+# before the next step, so a release is never exposed after a failed backup, migration or health check.
 #
 # Migrations run here, as their own step, with `python -m app.migrate` from the release bundle
 # (docs/database-migrations.md); the API never creates or alters its schema. Fails closed today: steps marked
@@ -135,6 +135,32 @@ jobs:
             -r "$RUNNER_TEMP/release/backend-requirements.lock.txt"
           "$RUNNER_TEMP/migrate-venv/bin/python" -m pip check
 
+      # SA5 BE-01: the release's own check (app/webauthn_config.py), the one the API runs at start-up, for this
+      # environment. Deployed environments must set ZA_WEBAUTHN_RP_ID and ZA_WEBAUTHN_ORIGINS, and the frontend origin
+      # must be one of the accepted origins (docs/ci-cd.md, "WebAuthn step-up configuration"). Runs before the backup
+      # and the migrations, so a refused configuration changes nothing.
+      - name: Validate WebAuthn step-up configuration
+        id: webauthn
+        working-directory: ${{ runner.temp }}/backend-release/backend
+        env:
+          ZA_WEBAUTHN_RP_ID: ${{ vars.ZA_WEBAUTHN_RP_ID }}
+          ZA_WEBAUTHN_ORIGINS: ${{ vars.ZA_WEBAUTHN_ORIGINS }}
+          ZA_WEBAUTHN_RP_NAME: ${{ vars.ZA_WEBAUTHN_RP_NAME }}
+          ZA_STEP_UP_MAX_AGE_SECONDS: ${{ vars.ZA_STEP_UP_MAX_AGE_SECONDS }}
+        run: |
+          # A variable the environment does not define arrives as an empty string; the backend is then started without
+          # it, so it is checked as unset.
+          for v in ZA_WEBAUTHN_RP_ID ZA_WEBAUTHN_ORIGINS ZA_WEBAUTHN_RP_NAME ZA_STEP_UP_MAX_AGE_SECONDS; do
+            [ -n "${!v}" ] || unset "$v"
+          done
+          if ! report=$("$RUNNER_TEMP/migrate-venv/bin/python" -m app.webauthn_config --frontend-url "$ZA_FRONTEND_URL"); then
+            while IFS= read -r line; do
+              echo "::error title=WebAuthn configuration ($ZA_ENVIRONMENT)::$line"
+            done <<< "$report"
+            exit 1
+          fi
+          echo "$report"
+
       - name: Back up the database before migrating
         id: backup
         run: |
@@ -175,7 +201,9 @@ jobs:
         run: |
           # Target-specific. Deploy the backend from backend-src.tar.gz + backend-requirements.lock.txt in the
           # release bundle with: DATABASE_URL from secrets.ZA_DATABASE_URL (runtime role), ZA_CORS, ZA_CELL_ID,
-          # ZA_DEMO_MODE=0, persistent ZA_DATA_DIR storage, and without ZA_DEV_IDENTITY_HEADER. Deploy to an inactive
+          # ZA_DEMO_MODE=0, ZA_ENVIRONMENT, the WebAuthn variables checked above (ZA_WEBAUTHN_RP_ID,
+          # ZA_WEBAUTHN_ORIGINS, and ZA_WEBAUTHN_RP_NAME / ZA_STEP_UP_MAX_AGE_SECONDS where set),
+          # persistent ZA_DATA_DIR storage, and without ZA_DEV_IDENTITY_HEADER. Deploy to an inactive
           # slot / new revision and keep it out of traffic until the verification below passes.
           # The API refuses to start unless the schema is at this release's head revision, and never changes it. It
           # still needs DATABASE_ADMIN_URL at start-up (read-only schema and role checks, one-time account bootstrap);
@@ -211,6 +239,7 @@ jobs:
         if: ${{ always() }}
         env:
           CONFIG: ${{ steps.config.outcome }}
+          WEBAUTHN: ${{ steps.webauthn.outcome }}
           BACKUP: ${{ steps.backup.outcome }}
           MIGRATE: ${{ steps.migrate.outcome }}
           DEPLOY_BACKEND: ${{ steps.deploy_backend.outcome }}
@@ -223,12 +252,13 @@ jobs:
           cp "$RUNNER_TEMP"/verify-*.json "$RUNNER_TEMP/record/" 2> /dev/null || true
           jq -n --arg env "$ZA_ENVIRONMENT" --arg sha "$RELEASE_SHA" --arg run "$GITHUB_RUN_ID" \
                 --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg status "$JOB_STATUS" \
-                --arg config "$CONFIG" --arg backup "$BACKUP" --arg migrate "$MIGRATE" \
+                --arg config "$CONFIG" --arg webauthn "$WEBAUTHN" --arg backup "$BACKUP" --arg migrate "$MIGRATE" \
                 --arg deploy_backend "$DEPLOY_BACKEND" \
                 --arg verify_backend "$VERIFY_BACKEND" --arg deploy_frontend "$DEPLOY_FRONTEND" \
                 --arg verify_frontend "$VERIFY_FRONTEND" \
                 '{environment: $env, commit: $sha, deploy_run_id: $run, recorded_at: $at, result: $status,
-                  steps: {validate_configuration: $config, backup: $backup, migrations: $migrate,
+                  steps: {validate_configuration: $config, validate_webauthn: $webauthn, backup: $backup,
+                          migrations: $migrate,
                           deploy_backend: $deploy_backend,
                           verify_backend: $verify_backend, deploy_frontend: $deploy_frontend,
                           verify_frontend: $verify_frontend}}' > "$RUNNER_TEMP/record/deployment.json"

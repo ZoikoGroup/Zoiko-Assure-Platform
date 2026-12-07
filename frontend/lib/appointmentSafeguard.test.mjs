@@ -3,7 +3,7 @@
 // types (Node 22.18 or later). From frontend/:
 //     node --test lib/appointmentSafeguard.test.mjs
 // Each statement the dialogs make is checked against the backend source it describes, so a backend change that makes
-// one untrue (for example an endpoint that removes an Organisation Admin, SA1 BE-01) fails here. The dialogs' wiring is
+// one untrue (as the endpoint that removes an Organisation Admin, SA1 BE-01, did) fails here. The dialogs' wiring is
 // read from their source (.tsx cannot run here); their behaviour is covered in the browser. Nothing is written.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -33,7 +33,8 @@ test("four statements, each naming the organisation where it applies", () => {
   assert.match(facts[0], /^The person you appoint can read all of Acme Bank plc's regulatory records/);
   assert.match(facts[1], /recorded in Acme Bank plc's own audit trail/);
   assert.match(facts[2], /appointing an email address you control, or signing in with that password yourself, is not permitted/);
-  assert.match(facts[3], /cannot currently be removed/);
+  assert.match(facts[3], /^Only a Super Admin can later remove an Organisation Admin \(confirmed with a security key\) or deactivate their account/);
+  assert.match(facts[3], /only active Organisation Admin: their replacement must be appointed first\./);
 });
 
 test("access: an Organisation Admin holds read, manage_tenant and delegate_admin (security.py TENANT_OWNER)", () => {
@@ -60,23 +61,36 @@ test("password: both appointment routes return the temporary password to the Sup
   assert.match(facts[2], /^You will see their temporary password once\./);
 });
 
-test("removal: no API can revoke an Organisation Admin today, so the statement that it cannot be removed holds", () => {
-  // The organisation's role registry manages only the roles in ASSIGNABILITY, and TENANT_OWNER is not one of them ...
+test("removal: only a Super Admin removes an Organisation Admin or deactivates their account, never the last active one", () => {
+  // The organisation's own role registry manages only the roles in ASSIGNABILITY, and TENANT_OWNER is not one of them,
+  // so nobody in the organisation can revoke the role ...
   const assignability = IAM.slice(IAM.indexOf("ASSIGNABILITY: dict"), IAM.indexOf("def _now"));
   assert.doesNotMatch(assignability, /"TENANT_OWNER"/);
   assert.match(IAM, /rule = ASSIGNABILITY\.get\(a\.role_code\)\n\s+if rule is None:\n\s+raise ctx\.deny\("ROLE_NOT_REVOCABLE"/);
-  // ... and the platform registry has no route that removes an admin or disables an account.
+  // ... or deactivate the account: the organisation's own deactivation refuses anyone holding a role the caller could not
+  // revoke (SA5 BE-02).
+  for (const route of ['@router.post("/principals/{principal_id}/deactivate")', '@router.post("/principals/{principal_id}/reactivate")']) {
+    assert.match(IAM_ROUTES.slice(IAM_ROUTES.indexOf(route), IAM_ROUTES.indexOf("\n\n\n", IAM_ROUTES.indexOf(route))), /p = iam\.account_target\(ctx, principal_id\)/, route);
+  }
+  assert.match(IAM, /rule = ASSIGNABILITY\.get\(a\.role_code\)\n\s+if rule is None or not _grantor_holds\(ctx, rule\):\n\s+raise ctx\.deny\("ACCOUNT_NOT_MANAGEABLE"/);
+  // The platform registry removes the role (SA5 BE-01, only after a security-key step-up) and deactivates the account (BE-02).
   const routes = [...PLATFORM.matchAll(/@router\.(get|post|patch|put|delete)\("([^"]+)"/g)].map((m) => `${m[1].toUpperCase()} ${m[2]}`);
   assert.deepEqual(routes.sort(), ["GET /organisations", "GET /organisations/{tenant_id}", "PATCH /organisations/{tenant_id}",
-    "POST /organisations", "POST /organisations/{tenant_id}/admins", "POST /organisations/{tenant_id}/status"]);
-  assert.doesNotMatch(IAM_ROUTES, /deactivate|disable/i);
-  // Suspension is what ends their access (sessions revoked, sign-in refused while suspended).
+    "POST /organisations", "POST /organisations/{tenant_id}/admins", "POST /organisations/{tenant_id}/admins/{actor_id}/revoke",
+    "POST /organisations/{tenant_id}/status", "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate"]);
+  assert.match(PLATFORM, /def revoke_organisation_admin\([^)]*ctx: Ctx = Depends\(SUPER_ADMIN_STEPPED_UP\)\)/);
+  assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
+  // Neither leaves an ACTIVE organisation with no active Organisation Admin: the replacement is appointed first.
+  assert.match(PLATFORM, /def revoke_org_admin\([\s\S]*?\n    _keep_an_admin\(db, t, p\.actor_id\)\n/);
+  assert.match(PLATFORM, /def deactivate_principal\([\s\S]*?if p\.status == ACCOUNT_ACTIVE:\n\s+_keep_an_admin\(ctx\.db, t, p\.actor_id\)/);
+  assert.match(PLATFORM, /if t\.status != "ACTIVE":\n\s+return\n\s+if not _has_active_admin\(db, t\.tenant_id, leaving\):\n\s+raise HTTPException\(409, LAST_ADMIN\)/);
+  // Suspension also ends their access (sessions revoked, sign-in refused while suspended).
   assert.match(PLATFORM, /if body\.status == "SUSPENDED":  # end every live session of this organisation's people now/);
 });
 
 test("the acknowledgement is not sent: the API refuses unknown fields, and the dialogs' requests are unchanged", () => {
   for (const model of ["class OrganisationIn(BaseModel):", "class AdminSpec(BaseModel):"]) {
-    assert.match(PLATFORM.slice(PLATFORM.indexOf(model)), /^class \w+\(BaseModel\):\n(?:\s+#[^\n]*\n)?\s+model_config = ConfigDict\(extra="forbid"\)/, model);
+    assert.match(PLATFORM.slice(PLATFORM.indexOf(model)), /^class \w+\(BaseModel\):\n(?:\s+#[^\n]*\n)?\s+model_config = ConfigDict\(extra="forbid"(?:, \w+=\w+)*\)/, model);
   }
   assert.match(ADMIN, /api\("\/platform\/organisations", \{ method: "POST", json: \{\n\s+legal_name: f\.legal_name\.trim\(\),\n\s+entity: \{ legal_name: f\.entity_name\.trim\(\), country: f\.country\.trim\(\)\.toUpperCase\(\), registration_ref: f\.registration_ref\.trim\(\) \|\| null \},\n\s+admin: \{ display_name: f\.admin_name\.trim\(\), email: f\.admin_email\.trim\(\) \},\n\s+\} \}\)/);
   assert.match(RECORD, /\/admins`, \{ method: "POST", json: \{ display_name: name\.trim\(\), email: email\.trim\(\) \} \}\)/);
