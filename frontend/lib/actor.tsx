@@ -54,6 +54,10 @@ type AuthCtx = {
   /** Re-reads the account, roles and permissions from the session check. Only a 401 signs out; any other failure keeps
    *  the current identity and throws ApiError (status 0 = unreachable or timed out). */
   reloadAccess: () => Promise<void>;
+  /** Takes over the session that replaced this one for the same account: a security-key step-up (POST /auth/step-up)
+   *  ends the session it was made in and answers with a new token (ZA-IAM-001 §03, new session ID after step-up). The
+   *  account is unchanged, so nothing is read again; other tabs follow the stored token as they do after a sign-in. */
+  adoptSession: (token: string, expiresAt: string | null) => void;
 };
 
 /** How long a session check waits for the server to answer before reporting that it could not confirm the session. */
@@ -66,7 +70,7 @@ const LOGOUT_TIMEOUT_MS = 5_000;
 const Ctx = createContext<AuthCtx>({
   me: null, ready: false, actorId: "", sessionExpiresAt: null, sessionProblem: null,
   login: async () => { throw new ApiError(0, "No auth provider"); },
-  logout: async () => {}, refresh: async () => {}, reloadAccess: async () => {},
+  logout: async () => {}, refresh: async () => {}, reloadAccess: async () => {}, adoptSession: () => {},
 });
 
 /** A session expiry as an unambiguous UTC instant. The backend keeps every time in UTC and reads one without an offset
@@ -225,6 +229,13 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     return body.actor as Me;
   };
 
+  const adoptSession = useCallback((token: string, expiresAt: string | null) => {
+    epoch.current++;  // a check still in flight is about the session just replaced
+    setToken(token);
+    held.current = token;
+    setSessionExpiresAt(utcInstant(expiresAt));
+  }, []);
+
   /* Signing out ends the session on the server, waiting at most LOGOUT_TIMEOUT_MS so that a server that does not answer
      cannot keep anyone signed in on this device, then ends it here and opens sign-in. If another tab has meanwhile signed
      in, that newer session is left alone (this tab follows it). A second click joins the sign-out already under way. */
@@ -250,7 +261,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   }, [router, signedOut]);
 
   return (
-    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, logout, refresh: loadSession, reloadAccess }}>
+    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, logout, refresh: loadSession, reloadAccess, adoptSession }}>
       {children}
     </Ctx.Provider>
   );

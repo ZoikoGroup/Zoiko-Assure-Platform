@@ -41,8 +41,8 @@ export type RegistryEntity = {
   entity_id: string; legal_name: string; country: string; registration_ref: string | null; home_cell_id: string; status: string;
   region: string | null;
 };
-/** A current Organisation Admin (role TENANT_OWNER). */
-export type RegistryAdmin = { actor_id: string; display_name: string; email: string | null };
+/** A current Organisation Admin (role TENANT_OWNER). `status`: the account's (SA5 BE-02: ACTIVE or DEACTIVATED). */
+export type RegistryAdmin = { actor_id: string; display_name: string; email: string | null; status?: string };
 export type RegistryOrg = {
   tenant_id: string; legal_name: string; status: string; contracting_region: string; isolation_tier: string; created_at: string;
   entities: RegistryEntity[]; cells: string[]; admins: RegistryAdmin[];

@@ -203,6 +203,98 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(TS)
     revoked_at: Mapped[datetime | None] = mapped_column(TS)
     user_agent: Mapped[str | None] = mapped_column(String(300))
+    # SA5 BE-01 / SA1 BE-07 (migration 0016): when this session passed a WebAuthn step-up (ZA-IAM-001 IAM-REQ-006). A
+    # step-up always starts a new session (§03: new session ID after step-up), so it is set only when the row is created.
+    step_up_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+# ---------------------------------------------------------------- WebAuthn step-up (SA1 BE-07 minimal slice; 0016)
+WEBAUTHN_PURPOSES = ("REGISTER", "STEP_UP")
+
+
+class AuthWebauthnCredential(Base):
+    """A platform principal's WebAuthn authenticator (security key or passkey), used for privileged step-up
+    (ZA-IAM-001 IAM-REQ-006, IAM-ADR-05). Only the public key is held; the private key never leaves the authenticator.
+    An identity table: reachable only under the signed `auth` capability (migration 0016, as 0007 for auth_session)."""
+    __tablename__ = "auth_webauthn_credential"
+    id: Mapped[str] = _id()
+    credential_id: Mapped[str] = mapped_column(String(1400), unique=True, index=True)  # base64url, as issued
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    public_key: Mapped[bytes] = mapped_column(LargeBinary)  # COSE_Key
+    sign_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    label: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(TS)
+    # Set by the key-revocation and recovery routes (app/step_up.py, migration 0017); never cleared.
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthWebauthnChallenge(Base):
+    """A single-use WebAuthn challenge, bound to the principal and the session that asked for it, with a short life.
+    ADD_KEY, REVOKE_KEY and APPROVE_RECOVERY challenges authorise one operation with an enrolled key; ``subject_id``
+    names what that operation acts on (migration 0017)."""
+    __tablename__ = "auth_webauthn_challenge"
+    __table_args__ = (CheckConstraint("purpose IN ('REGISTER', 'STEP_UP', 'ADD_KEY', 'REVOKE_KEY', 'APPROVE_RECOVERY')",
+                                      name="ck_auth_webauthn_challenge_purpose"),)
+    challenge_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    purpose: Mapped[str] = mapped_column(String(16))
+    challenge: Mapped[str] = mapped_column(String(128))  # base64url
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+    subject_id: Mapped[str | None] = mapped_column(String(36))
+
+
+class AuthEnrolmentCode(Base):
+    """A single-use code that authorises enrolling a security key without one already enrolled (BE-01 F1, migration
+    0017): FIRST_KEY codes come from the operator command (app/enrolment.py), RECOVERY codes from an independent
+    approver (or, in an emergency, the operator command under dual control). Only the SHA-256 of the code is held."""
+    __tablename__ = "auth_enrolment_code"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('FIRST_KEY', 'RECOVERY')", name="ck_auth_enrolment_code_purpose"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_enrolment_code_expiry"),
+        CheckConstraint("(used_at IS NULL) = (used_session_id IS NULL AND used_credential_id IS NULL)",
+                        name="ck_auth_enrolment_code_use"),
+    )
+    code_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    purpose: Mapped[str] = mapped_column(String(16))
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    issued_by: Mapped[str] = mapped_column(String(300))
+    issuer_actor_id: Mapped[str | None] = mapped_column(String(36))
+    request_id: Mapped[str | None] = mapped_column(String(36))
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+    used_session_id: Mapped[str | None] = mapped_column(String(36))
+    used_credential_id: Mapped[str | None] = mapped_column(String(36))
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthRecoveryRequest(Base):
+    """A platform principal's request to replace lost security keys, and the independent decision on it (BE-01 F1,
+    migration 0017). The decider can never be the requester (ZA-IAM-001 §18)."""
+    __tablename__ = "auth_recovery_request"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'APPROVED', 'REJECTED')", name="ck_auth_recovery_request_status"),
+        CheckConstraint("(status = 'PENDING') = (decided_at IS NULL)", name="ck_auth_recovery_request_decided"),
+        CheckConstraint("decided_by IS NULL OR decided_by <> actor_id", name="ck_auth_recovery_request_independent"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_recovery_request_expiry"),
+    )
+    request_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    decided_by: Mapped[str | None] = mapped_column(String(36))
+    decided_at: Mapped[datetime | None] = mapped_column(TS)
+    decided_session_id: Mapped[str | None] = mapped_column(String(36))
+    decision_reason: Mapped[str | None] = mapped_column(Text)
 
 
 # ---------------------------------------------------------------- IAM role registry (ZA-IAM-001 §02, §22; 0009)

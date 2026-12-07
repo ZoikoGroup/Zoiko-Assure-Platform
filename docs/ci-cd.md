@@ -152,16 +152,17 @@ Never uploaded: `.env` files, keys, databases, `backend/var/`, credentials, loca
 3. Verify the release bundle checksums and commit.
 4. Build the frontend for this environment. `NEXT_PUBLIC_API_URL` is compiled into the bundle, so each environment builds its own frontend from the same commit and lockfile.
 5. Prepare the migration tool from the release bundle (`backend-src.tar.gz` and the dependency lock, in a fresh virtualenv).
-6. Back up the database. Target-specific; currently **DEPLOYMENT TARGET REQUIRED**. Migrations never run without it.
-7. Apply approved migrations. Only this step receives `ZA_MIGRATION_DATABASE_URL`. It runs:
+6. Validate the WebAuthn step-up configuration with the release's own check, `python -m app.webauthn_config` ([WebAuthn step-up configuration](#webauthn-step-up-configuration)). A refused configuration stops the deployment before anything is changed.
+7. Back up the database. Target-specific; currently **DEPLOYMENT TARGET REQUIRED**. Migrations never run without it.
+8. Apply approved migrations. Only this step receives `ZA_MIGRATION_DATABASE_URL`. It runs:
    - `python -m app.migrate status`: exit 2 (a refused state) stops the deployment, with nothing changed
    - `upgrade`: one transaction under the migration lock
    - `check`: read-only verification
-8. Deploy the backend. Currently **DEPLOYMENT TARGET REQUIRED**. The API refuses to start unless the schema is at the release's head revision, and never changes it.
-9. Verify the backend.
-10. Deploy the frontend. Currently **DEPLOYMENT TARGET REQUIRED**.
-11. Verify the frontend, and the frontend → backend path.
-12. Record the result: the job summary, the `deployment-record` artifact, and the environment's deployment history.
+9. Deploy the backend. Currently **DEPLOYMENT TARGET REQUIRED**. The API refuses to start unless the schema is at the release's head revision, and never changes it.
+10. Verify the backend.
+11. Deploy the frontend. Currently **DEPLOYMENT TARGET REQUIRED**.
+12. Verify the frontend, and the frontend → backend path.
+13. Record the result: the job summary, the `deployment-record` artifact, and the environment's deployment history.
 
 **Production gating.** Production runs only after staging has deployed and verified, and only after a reviewer approves the `production` environment.
 
@@ -249,10 +250,111 @@ These are names only. Set values per environment, never in the repository, in wo
 | `ZA_CORS` | allowed browser origins; must include `ZA_FRONTEND_URL` |
 | `ZA_CELL_ID` | cell identifier |
 | `ZA_DEMO_MODE` | must be `0` |
+| `ZA_WEBAUTHN_RP_ID` | the domain security keys are registered to ([WebAuthn step-up configuration](#webauthn-step-up-configuration)) |
+| `ZA_WEBAUTHN_ORIGINS` | origins whose security-key answers the API accepts; must include `ZA_FRONTEND_URL` |
 
-Optional backend runtime settings: `ZA_TSA_URL`, `ZA_SESSION_HOURS`, and `ZA_DATA_DIR` on persistent storage (it holds encrypted evidence objects and keys).
+Optional backend runtime settings: `ZA_TSA_URL`, `ZA_SESSION_HOURS`, `ZA_WEBAUTHN_RP_NAME`, `ZA_STEP_UP_MAX_AGE_SECONDS`, and `ZA_DATA_DIR` on persistent storage (it holds encrypted evidence objects and keys).
 
 **Never set in staging or production:** `ZA_DEV_IDENTITY_HEADER`, `ZA_DEMO_PASSWORD`, or `ZA_DEMO_MODE=1`. The post-deploy checks fail if the dev identity header or demo mode is active.
+
+### WebAuthn step-up configuration
+
+Removing an Organisation Admin (SA5 BE-01) needs a step-up: the Super Admin confirms with a security key registered to their account (`backend/app/step_up.py`). Four variables configure it.
+
+`backend/app/webauthn_config.py` reads and checks them in two places:
+- when the API starts;
+- in the deploy step **Validate WebAuthn step-up configuration**, before the backup and the migrations.
+
+A refused configuration stops the start-up or the deployment, and the message names the variable.
+
+| Variable | What it controls | Required | Default when unset | Production format |
+|---|---|---|---|---|
+| `ZA_WEBAUTHN_RP_ID` | The relying-party ID: the domain every security key is registered to. The browser hashes it into each signed answer, and the API checks that hash. | In staging and production | The host of the first accepted origin, else `localhost` | A lower-case domain name with no scheme, port or path, e.g. `assure.example` |
+| `ZA_WEBAUTHN_ORIGINS` | The browser origins whose answers the API accepts. Each answer records the page's origin, which must match one of these exactly. | In staging and production | `ZA_CORS`, else `http://localhost:5173` | Comma-separated `https://host[:port]` origins: lower case, no path, no default port. Must include `ZA_FRONTEND_URL`. |
+| `ZA_WEBAUTHN_RP_NAME` | The service name the browser shows in its security-key prompt. Display only. | No | `Zoiko Assure` | Any non-blank text |
+| `ZA_STEP_UP_MAX_AGE_SECONDS` | How long a session counts as stepped up after a confirmation. | No | `300` (five minutes) | A whole number of seconds, 1 or more |
+
+**How the RP ID, the browser's host name and the origins relate**
+- A page can use security keys only for an RP ID equal to its own host name, or to a parent domain of it. A page on `https://app.assure.example` can use `app.assure.example` or `assure.example`, but not `other.example`.
+- So every origin in `ZA_WEBAUTHN_ORIGINS` must have a host equal to the RP ID, or ending in `.` followed by the RP ID. The check refuses any other origin.
+- Browsers allow WebAuthn over `http` only on `localhost`. Every other origin must use `https`.
+- An IP address cannot be an RP ID.
+- Keys are bound to the RP ID. Changing it later makes every registered key unusable at once, and each account then needs the emergency recovery procedure below. Choose it once per environment.
+
+**Development (localhost)**
+- Leave all four variables unset. The RP ID is then `localhost` and the accepted origins are the API's `ZA_CORS` (default `http://localhost:5173`), as before.
+- Open the frontend at `http://localhost:<port>`, not `http://127.0.0.1:<port>`: a page on an IP address cannot use the `localhost` RP ID.
+- While `ZA_ENVIRONMENT` is unset, `development` or `test`, these defaults are not checked. Any WebAuthn variable you do set is checked.
+
+**Staging and production**
+- Set `ZA_WEBAUTHN_RP_ID` and `ZA_WEBAUTHN_ORIGINS` as Environment variables. Where `ZA_ENVIRONMENT` names any other environment, nothing is derived from `ZA_CORS`. Without both variables, or with a `localhost` RP ID, the API refuses to start and the deploy step fails.
+- `ZA_WEBAUTHN_ORIGINS` must list `ZA_FRONTEND_URL`; the deploy step checks this. Normally it is exactly `ZA_FRONTEND_URL`.
+- Pass `ZA_ENVIRONMENT` to the running backend as well. The API applies these staging and production rules at start-up only when `ZA_ENVIRONMENT` is set; the deploy step always applies them.
+- `ZA_WEBAUTHN_RP_NAME` and `ZA_STEP_UP_MAX_AGE_SECONDS` are optional. An Environment variable that isn't defined is treated as unset.
+
+For example:
+
+```
+ZA_FRONTEND_URL=https://app.assure.example
+ZA_WEBAUTHN_RP_ID=assure.example
+ZA_WEBAUTHN_ORIGINS=https://app.assure.example
+```
+
+To run the same check yourself, run `python -m app.webauthn_config --frontend-url <ZA_FRONTEND_URL>` from `backend/` with the variables in the environment. It reads the process environment only, not `backend/.env`.
+
+**A configuration that passes is not an approved security policy.** The check only confirms that browsers can use the configuration. These remain open owner decisions under ZA-IAM-001 and IAM-ADR-05, both still Proposed:
+- the window's length (300 seconds is a placeholder pending ratification) and its binding to the session rather than to one action;
+- the enrolment and recovery values below (code lifetime, request lifetime, who may approve a recovery), implemented on the project head's instruction of 7 December 2026 while the F1 decision record's owner approvals are blank;
+- an independent approver for privileged revocations;
+- attestation: none is requested, so any authenticator, including synced passkeys, is accepted.
+
+### Enrolling a platform account's first security key
+
+A signed-in session alone cannot register a security key (BE-01 F1, migration 0017). A copied session token could otherwise register the attacker's key to a keyless Super Admin and then remove Organisation Admins. What each step needs instead:
+
+| Step | What it needs besides the signed-in session | Done by |
+|---|---|---|
+| First key | A single-use **enrolment code** issued on the server for that account | Operator command, then the account holder in the app |
+| Another key | A confirmation with a key the account already has | Account holder (API) |
+| Remove a key | A confirmation with another of the account's keys. The last key cannot be removed. | Account holder (API) |
+| Replace lost keys | A recovery request, approved by **another** Super Admin with their own key | Both (API) |
+| Replace lost keys with no second Super Admin | An emergency code issued by two operators under an incident reference | Operator command |
+
+The app's security-key dialog covers the first key only. The other steps are API routes under `/api/auth/webauthn/` (`backend/app/step_up.py`) with no screen yet.
+
+**Issuing a first-key code.** Run it where the deployment runs migrations, with `DATABASE_ADMIN_URL` set (the migration role):
+
+```
+cd backend
+python -m app.enrolment issue --email <account e-mail> --issued-by "<your name>" --reason "<why>" [--minutes N]
+```
+
+- The account must be an active HUMAN platform account with no security key. A tenant account, or one that already has a key, is refused (exit 2).
+- The code is 32 characters, printed once in groups of four. It is valid for 30 minutes by default (5 to 60), once, for that account only.
+- Give it to the account holder yourself, in person or by a channel other than the platform. Never send it to the account's own e-mail address from the platform: whoever holds the session may hold the mailbox too.
+- The account holder enters it in the security-key dialog with the new key. Spaces, hyphens and case do not matter.
+- Only a SHA-256 hash is stored. The code is never written to the audit trail, logs or any later response. The audit trail records the code's ID, the operator, the reason, its use (session and key) and every refusal.
+- To withdraw an unused code: `python -m app.enrolment revoke --code-id <id> --issued-by "<your name>" --reason "<why>"`.
+
+**Lost keys.** The account holder signs in and asks for recovery (`POST /api/auth/webauthn/recovery-requests`, open for 24 hours). Another Super Admin who holds a security key then decides it:
+- The approver checks the requester's identity outside the platform.
+- They approve with their own key. The response returns a single-use recovery code once; the approver hands it over the same way as a first-key code.
+- Or they reject the request.
+
+Nobody can decide their own request: the API refuses it, and so does a database constraint. Registering a key with the recovery code revokes every earlier key of the account and ends its other sessions.
+
+**Emergency recovery.** Use this only when no second Super Admin with a key can approve:
+
+```
+python -m app.enrolment issue --email <account e-mail> --recovery --issued-by "<operator 1>" \
+    --second-operator "<operator 2>" --incident <reference> --reason "<why>"
+```
+
+The two operators must be different people. The audit trail records both names and the incident reference as `auth.emergency_recovery_code_issued`.
+
+**Keep two Super Admins with keys.** `python -m app.enrolment status` lists the platform accounts with their keys and live codes. It exits 3 when fewer than two active Super Admins hold a key: lost-key recovery then depends on the emergency procedure.
+
+**Deploying this change.** Migration 0017 must be applied before the release that contains it starts; the API refuses to start on an older schema. Existing keys keep working. A keyless platform account needs a first-key code from the operator before it can confirm anything.
 
 ## Current deployment blockers
 
@@ -329,6 +431,10 @@ python ../.github/scripts/junit_gate.py --report report.xml --no-skips --require
 
 **Configuration errors**
 - Each missing or invalid setting is listed by name.
+
+**WebAuthn configuration refused** (step **Validate WebAuthn step-up configuration**)
+- Each problem is listed with the variable it concerns. See [WebAuthn step-up configuration](#webauthn-step-up-configuration).
+- The API applies the same rules at start-up, apart from the check that `ZA_FRONTEND_URL` is listed. A backend started with a refused configuration does not start, and reports the same problems.
 
 **Verification failures**
 - The step summary shows each check with its HTTP status.

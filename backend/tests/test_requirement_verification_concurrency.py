@@ -11,13 +11,17 @@ Pinned here:
     rows as locked: whichever commits first, the other sees it. A verification never marks VERIFIED content it did not
     check (an edit back to TBD_BY_REVIEWER is refused, not verified), an edit never changes verified content, and the
     two never deadlock;
+  * in the interleaving where the reverse order (provision, then version) deadlocks, a verification holding only the
+    version lock when an edit arrives (TASK-037A), the edit queues at the version holding no provision lock, PostgreSQL
+    reports no deadlock (SQLSTATE 40P01) and neither request fails with 500;
   * a refused operation writes nothing: no lifecycle change, no audit row, no record sequence, no outbox event;
   * catalogue review stays a Zoiko platform function: an organisation principal can neither edit nor verify.
 
 The concurrency tests (PostgreSQL only; SQLite serialises writers) run two independent API transactions. Transaction A is
-held at a hook point (before its first lock, or with its locks held just before or just after it takes the record
-sequence); transaction B then runs. That B waits, and on which row lock, is read from pg_blocking_pids and pg_locks while A
-is held, never inferred from timing.
+held at a hook point (before its first lock, with its locks held just before or just after it takes the record sequence,
+or, for a verification, with the requirement version locked and its provisions not yet locked); transaction B then runs.
+That B waits, on which row lock, and which locks it holds meanwhile, is read from pg_blocking_pids and pg_locks while A is
+held, never inferred from timing; database errors either transaction raises are recorded as they happen.
 """
 from __future__ import annotations
 
@@ -27,7 +31,8 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.engine import Engine
 
 from conftest import H, add_principal
 from test_authorization import db_fingerprint
@@ -138,17 +143,25 @@ def _refused(r, status: int, code: str) -> None:
 def _race(client, monkeypatch, *, first: str, hold: str, edit_body: dict) -> dict:
     """Transaction A (`first`: "edit" or "verify") is held at `hold` ("before_lock": before its first statement takes
     any lock; "before_seq" / "after_seq": with its row locks held, just before / just after it takes the record
-    sequence); transaction B (the other operation) runs meanwhile. Returns both responses, whether B was blocked by A
-    and on which table's row lock, and the state before and after."""
+    sequence; "after_version_lock", verification only: with the requirement version locked and its provisions not yet
+    locked); transaction B (the other operation) runs meanwhile. Returns both responses, whether B was blocked by A,
+    on which table's row lock, how many row-level locks B held on catalog_provision while it waited, every database
+    error (SQLSTATE, exception class) either transaction raised, and the state before and after."""
     from app.db import AdminSession
     from app.engines import catalog as cat
     from app.main import app
+    assert hold != "after_version_lock" or first == "verify"
     rv_id, _, provision_id = _requirement(client)
     before = _state(rv_id, provision_id)
     c = TestClient(app, raise_server_exceptions=False)  # a deadlock would surface as a 500, not as a test-thread error
     tl, pids = threading.local(), {}
     held, release = threading.Event(), threading.Event()
-    real_seq = cat.next_record_seq
+    real_seq, real_lock_version = cat.next_record_seq, cat.lock_version
+    db_errors: list[tuple] = []
+
+    def record_db_error(exc_ctx):  # PostgreSQL reports a deadlock to its victim as SQLSTATE 40P01 (deadlock_detected)
+        e = exc_ctx.original_exception
+        db_errors.append((getattr(e, "sqlstate", None), type(e).__name__))
 
     def tagged(role, real):
         def run(ctx, *a, **k):  # runs in the request's worker thread, in the request's own transaction
@@ -170,19 +183,28 @@ def _race(client, monkeypatch, *, first: str, hold: str, edit_body: dict) -> dic
             held.set()
             assert release.wait(60)
         return real_seq(db)
+
+    def lock_version(db, rv):  # verify's first lock; it locks the provisions next
+        locked = real_lock_version(db, rv)
+        if getattr(tl, "role", None) == first and hold == "after_version_lock":
+            held.set()
+            assert release.wait(60)
+        return locked
     monkeypatch.setattr(cat, "verify", tagged("verify", cat.verify))
     monkeypatch.setattr(cat, "revise_provision", tagged("edit", cat.revise_provision))
     monkeypatch.setattr(cat, "next_record_seq", seq)
+    monkeypatch.setattr(cat, "lock_version", lock_version)
     out: dict = {}
     calls = {"edit": lambda: _edit(c, provision_id, edit_body), "verify": lambda: _verify(c, rv_id)}
     second = "verify" if first == "edit" else "edit"
     a = threading.Thread(target=lambda: out.__setitem__(first, calls[first]()), daemon=True)
     b = threading.Thread(target=lambda: out.__setitem__(second, calls[second]()), daemon=True)
+    event.listen(Engine, "handle_error", record_db_error)
     try:
         a.start()
         assert held.wait(60), f"{first} never reached its hold point ({hold})"
         b.start()
-        blocked = relation = None
+        blocked = relation = provision_locks = None
         deadline = time.monotonic() + 60
         with AdminSession() as admin:
             # B either completes on its own (it needs nothing A holds) or queues behind A; poll for one of the two.
@@ -194,6 +216,12 @@ def _race(client, monkeypatch, *, first: str, hold: str, edit_body: dict) -> dic
                         relation = admin.execute(text(
                             "SELECT relation::regclass::text FROM pg_locks WHERE pid = :b AND locktype = 'tuple'"),
                             {"b": pids[second]}).scalar()
+                        # A SELECT ... FOR UPDATE (or an UPDATE) on catalog_provision in B's transaction shows as its
+                        # table-level RowShareLock (RowExclusiveLock): held only once B has row-locked a provision.
+                        provision_locks = admin.execute(text(
+                            "SELECT count(*) FROM pg_locks WHERE pid = :b AND locktype = 'relation' AND granted "
+                            "AND relation = 'catalog_provision'::regclass "
+                            "AND mode IN ('RowShareLock', 'RowExclusiveLock')"), {"b": pids[second]}).scalar()
                         break
                 admin.rollback()
                 time.sleep(0.02)
@@ -202,8 +230,10 @@ def _race(client, monkeypatch, *, first: str, hold: str, edit_body: dict) -> dic
         release.set()
         a.join(60)
         b.join(60)
+        event.remove(Engine, "handle_error", record_db_error)
     assert not a.is_alive() and not b.is_alive()
     return {"first": out[first], "second": out[second], "blocked": bool(blocked), "relation": relation,
+            "second_provision_locks": provision_locks, "db_errors": db_errors,
             "before": before, "after": _state(rv_id, provision_id)}
 
 
@@ -300,6 +330,26 @@ def test_verification_checks_the_provisions_as_locked_whichever_transaction_hold
     after = _state(rv_id, pid)
     assert (after["requirement"], after["provision"], after["verify_audits"]) == ("REVIEW_REQUIRED", "REVIEW_REQUIRED", 0)
     assert after["record_seq"] == before["record_seq"] and after["outbox"] == before["outbox"]
+
+
+def test_an_edit_arriving_while_verification_holds_only_the_version_lock_queues_there_and_nothing_deadlocks(
+        client, pg, monkeypatch):
+    """TASK-037A, the interleaving in which the reverse lock order deadlocks. The verification has locked the requirement
+    version and not yet its provisions when the edit arrives. An edit that locked its provision first would hold it while
+    waiting for the version, and the verification's next step (locking its provisions) would close the cycle: PostgreSQL
+    would abort one transaction with SQLSTATE 40P01 (a 500). With the established order the edit queues at the version
+    holding no provision lock, the verification completes, and the edit then finds the version VERIFIED and is refused."""
+    r = _race(client, monkeypatch, first="verify", hold="after_version_lock", edit_body=REVIEWED_EDIT)
+    assert r["db_errors"] == [], r["db_errors"]  # PostgreSQL reported no deadlock (40P01) and no other error
+    assert (r["first"].status_code, r["second"].status_code) == (200, 409), (r["first"].text, r["second"].text)
+    _refused(r["second"], 409, "PROVISION_NOT_EDITABLE")
+    assert r["blocked"] and r["relation"] == "catalog_requirement_version"  # it queued at the version lock
+    assert r["second_provision_locks"] == 0  # holding no provision lock while it waited: no cycle could form
+    after = r["after"]
+    assert (after["requirement"], after["provision"], after["reviewed_by"]) == ("VERIFIED", "VERIFIED", LEGAL)
+    assert after["content"] == r["before"]["content"]  # the verified content stands; the refused edit changed nothing
+    assert (after["verify_audits"], after["revise_audits"]) == (1, 0)
+    assert after["record_seq"] == r["before"]["record_seq"] + 1 and after["outbox"] == r["before"]["outbox"]
 
 
 # --------------------------------------------------------------------------- sequential (SQLite and PostgreSQL)
