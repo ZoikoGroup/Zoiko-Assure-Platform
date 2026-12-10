@@ -170,7 +170,8 @@ def test_every_operation_declares_its_authorization_or_is_explicitly_public(clie
     assert unguarded_operations(ROUTERS) == []
     assert len(ops) >= 140 and len({o.operation_id for o in ops}) == len(ops)
     assert set(PUBLIC_READS) == {"/api/health", "/api/dictionary", "/api/trust/public-key", "/api/auth/session",
-                                 "/api/auth/demo-accounts"}
+                                 "/api/auth/demo-accounts", "/api/auth/options",  # + self-service registration
+                                 "/api/auth/sso/{provider_id}/callback"}          # + federated sign-in (0018)
     public = {(o.method, o.path) for o in ops if o.public}
     assert public == {("GET", p) for p in PUBLIC_READS} | {("POST", p) for p in PUBLIC_MUTATIONS}
     assert all(o.requirement is not None for o in ops if o.method == "GET" and (o.method, o.path) not in public)
@@ -473,7 +474,9 @@ def test_cross_tenant_reads_fail_on_every_identifier_route(client, principals):
     from app.security import operations
     ids = _ids(client)
     # Zoiko content / platform registry, not tenant data (source_id, odef_id: global catalogue records, 4 Nov 2026)
-    global_params = {"rv_id", "draft_id", "release_id", "tenant_id", "source_id", "odef_id"}
+    # provider_id: the public federated sign-in callback names an identity provider (microsoft, google, apple, sso),
+    # not a record (app/federation.py, migration 0018)
+    global_params = {"rv_id", "draft_id", "release_id", "tenant_id", "source_id", "odef_id", "provider_id"}
     before, checked, leaked = db_fingerprint(), 0, []
     for op in operations(ROUTERS):
         params = set(re.findall(r"\{([^}]+)\}", op.path))

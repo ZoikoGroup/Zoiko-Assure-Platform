@@ -276,9 +276,16 @@ def dev_header_violation(environ=os.environ, enabled: bool | None = None) -> str
             f"ZA_ENVIRONMENT is one of {sorted(DEV_HEADER_ENVIRONMENTS)} (it is {env or 'unset'!r}).")
 
 
+ORGANISATION_PENDING_REVIEW = {
+    "error": "ORGANISATION_PENDING_REVIEW",
+    "message": "Your organisation is awaiting review by the Zoiko Assure team. Its compliance workspace becomes "
+               "available once the registration is approved."}
+
+
 def get_ctx(request: Request, authorization: str | None = Header(default=None),
             x_actor_id: str | None = Header(default=None), db: Session = Depends(get_db)) -> Ctx:
-    from .auth import bearer, resolve_token, tenant_active
+    from .auth import bearer, resolve_token, tenant_active, tenant_status
+    from .models import ORG_PENDING_REVIEW
     tok = bearer(authorization)
     if not tok and not (x_actor_id and DEV_HEADER):
         raise HTTPException(401, "Sign in required")
@@ -293,6 +300,11 @@ def get_ctx(request: Request, authorization: str | None = Header(default=None),
             if actor is None or actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: a deactivated account is refused
                 raise HTTPException(401, "Unknown actor")
             set_principal(db, actor.tenant_id, actor.actor_id)  # PostgreSQL RLS: this request sees only its tenant
+        # A self-registered organisation awaiting review (app/registration.py) reaches no route that needs a principal,
+        # reads included, whatever roles its people hold: they may only sign in, see their session and its review
+        # status (GET /auth/session), change their password and sign out, which do not come through here.
+        if tenant_status(db, actor) == ORG_PENDING_REVIEW:
+            raise HTTPException(403, ORGANISATION_PENDING_REVIEW)
         if not tenant_active(db, actor):
             raise HTTPException(403, "This organisation is suspended; access is disabled.")
         if tok:
@@ -395,14 +407,30 @@ PUBLIC_MUTATIONS = {
     "/api/auth/logout": "revokes only the presented session",
     "/api/auth/password": "authenticates with the session token and the current password",
     "/api/packages/verify-upload": "public by design (ZA-EVD-001 §18 offline verification); touches no tenant data",
+    # Self-service registration and recovery (app/registration.py): the person has no account or session yet. Each
+    # answer is the same whether or not an account exists, each is rate-limited, and nothing here grants access except
+    # a single-use token sent to the email address or handed over after the password or identity was proved.
+    "/api/auth/register": "records a registration and emails a verification link; reveals nothing about accounts",
+    "/api/auth/register/resend": "emails a new verification link for a pending registration; same answer for all",
+    "/api/auth/register/verify": "authenticated by the single-use emailed verification token",
+    "/api/auth/onboarding": "authenticated by the single-use onboarding token (verified email + password/identity)",
+    "/api/auth/password-reset/request": "emails a reset link to the address's account, if any; same answer for all",
+    "/api/auth/password-reset/confirm": "authenticated by the single-use emailed reset token",
+    # Federated sign-in (app/federation.py): OpenID Connect authorization code + PKCE, bound to the starting browser.
+    "/api/auth/sso/{provider_id}/start": "records a sign-in attempt and returns the provider's authorization URL",
+    "/api/auth/sso/{provider_id}/callback": "the provider's form_post redirect; authenticated by state and the code",
+    "/api/auth/sso/exchange": "authenticated by the one-time handoff code and the starting browser's binding",
 }
 # Read routes that are deliberately not behind `authorize`, each with the reason (Stage 4a).
 PUBLIC_READS = {
-    "/api/health": "liveness probe; cell ID and dictionary version only",
+    "/api/health": "liveness probe; cell ID, dictionary version, dependency states and whether demo mode is on",
     "/api/dictionary": "the controlled code dictionary (ZA-GLS-001); no tenant data",
     "/api/trust/public-key": "the package-signing public key, needed for offline verification (ZA-EVD-001 §18)",
     "/api/auth/session": "authenticates the presented session token itself and returns only its own principal",
-    "/api/auth/demo-accounts": "demo mode only (404 otherwise); never returns a credential",
+    "/api/auth/demo-accounts": "development/test demo mode only (404 otherwise); the synthetic fixture's accounts only, "
+                               "from the fixture definition; never another account, an organisation or a credential",
+    "/api/auth/options": "which sign-in and registration options this deployment offers; no account data",
+    "/api/auth/sso/{provider_id}/callback": "the provider's redirect; authenticated by the state and the code",
 }
 
 

@@ -90,7 +90,10 @@ def _has_version_table(pg, schema):
 # legacy schema below drops them again after create_all. Every later model change must be listed here with its revision;
 # an unlisted one still fails the baseline comparison.
 POST_BASELINE_COLUMNS = {("auth_session", "token_hash"): "0006", ("org_actor", "status"): "0015",
-                         ("auth_session", "step_up_at"): "0016"}
+                         ("auth_session", "step_up_at"): "0016", ("org_actor", "job_title"): "0018",
+                         ("org_tenant", "website"): "0019", ("org_tenant", "industry"): "0019",
+                         ("org_tenant", "size_band"): "0019", ("org_tenant", "business_phone"): "0019",
+                         ("org_tenant", "business_address"): "0019"}
 # Indexes that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
 POST_BASELINE_INDEXES = {("org_actor", "uq_org_actor_email_lower"): "0014"}
 POST_BASELINE_TABLES = {
@@ -108,6 +111,10 @@ POST_BASELINE_TABLES = {
     "auth_webauthn_challenge": "0016",
     "auth_enrolment_code": "0017",
     "auth_recovery_request": "0017",
+    "auth_registration": "0018",
+    "auth_token": "0018",
+    "auth_identity": "0018",
+    "auth_federation_flow": "0018",
 }
 # Constraints that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
 POST_BASELINE_CONSTRAINTS = {

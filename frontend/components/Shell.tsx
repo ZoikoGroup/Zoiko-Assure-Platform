@@ -7,6 +7,7 @@ import type { LucideIcon } from "lucide-react";
 import { Bell, Building, ChevronDown, Loader2, LogOut, Menu, Palette, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, UserCog } from "lucide-react";
 import { api, errText } from "@/lib/api";
 import { SESSION_CHECK_TIMEOUT_MS, personaOf, useAuth, type SessionProblem } from "@/lib/actor";
+import { APPROVAL_STATUS_PATH, isPendingReview, isPublicAuthPath, publicPageTitle } from "@/lib/authFlow";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
@@ -66,7 +67,8 @@ function Frame({ children }: { children: React.ReactNode }) {
   // are named as their own sidebar names them.
   useEffect(() => {
     const meta = (personaOf(me) === "tenant" ? orgRouteMeta(path) : null) ?? routeMeta(path);
-    const page = path === "/login" ? "Sign in" : title ? (meta?.isDetail ? `${title} · ${meta.item.label}` : title) : meta?.item.label;
+    const page = publicPageTitle(path) ?? (path === APPROVAL_STATUS_PATH ? "Organisation under review" : null)
+      ?? (title ? (meta?.isDetail ? `${title} · ${meta.item.label}` : title) : meta?.item.label);
     document.title = page ? `${page} · Zoiko Assure` : "Zoiko Assure";
   }, [path, title, me]);
   useEffect(() => { try { setCollapsed(localStorage.getItem("za-nav-collapsed") === "1"); } catch {} }, []);
@@ -85,12 +87,21 @@ function Frame({ children }: { children: React.ReactNode }) {
     return () => { current = false; };
   }, [me]);
 
-  // Sign-in is drawn for the light theme only (fixed artwork and colours), so it keeps the light palette in either theme.
-  if (path === "/login") return <div data-theme="light" className="contents">{children}</div>;
+  // The public account pages (sign-in, registration, verification, onboarding, password reset: lib/authFlow.ts) have no
+  // app chrome and need no session. They are drawn for the light theme only (fixed artwork and colours), so they keep
+  // the light palette in either theme.
+  if (isPublicAuthPath(path)) return <div data-theme="light" className="contents">{children}</div>;
   // The session was neither confirmed nor refused: nothing protected is shown (or requested) until it is.
   if (sessionProblem) return <SessionUnconfirmed />;
   if (!ready || !me) return <ShellSkeleton narrow={collapsed} />;
   if (me.must_change_password) return <ForcedPasswordChange />;
+  // An organisation awaiting review (a self-registration): its review status page alone, drawn like the account pages,
+  // and nothing of the app (lib/actor.tsx sends every other address there). The review page of an approved organisation
+  // is left at once for the dashboard. The backend refuses a pending organisation's people every module route.
+  const pending = isPendingReview(me);
+  if (pending || path === APPROVAL_STATUS_PATH) {
+    return pending && path === APPROVAL_STATUS_PATH ? <div data-theme="light" className="contents">{children}</div> : <ShellSkeleton narrow={collapsed} />;
+  }
   // A screen this account cannot open (by the sidebar's own rules, components/nav.ts routeAccess) shows Access denied in
   // the usual chrome, without rendering the page, so none of its reads is made. Record pages of organisation users and
   // unknown addresses are left to the page and the server ("server").

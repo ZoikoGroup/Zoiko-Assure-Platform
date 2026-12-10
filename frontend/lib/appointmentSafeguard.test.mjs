@@ -77,15 +77,19 @@ test("removal: only a Super Admin removes an Organisation Admin or deactivates t
   const routes = [...PLATFORM.matchAll(/@router\.(get|post|patch|put|delete)\("([^"]+)"/g)].map((m) => `${m[1].toUpperCase()} ${m[2]}`);
   assert.deepEqual(routes.sort(), ["GET /organisations", "GET /organisations/{tenant_id}", "PATCH /organisations/{tenant_id}",
     "POST /organisations", "POST /organisations/{tenant_id}/admins", "POST /organisations/{tenant_id}/admins/{actor_id}/revoke",
-    "POST /organisations/{tenant_id}/status", "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate"]);
+    "POST /organisations/{tenant_id}/review", "POST /organisations/{tenant_id}/status", "POST /principals/{principal_id}/deactivate",
+    "POST /principals/{principal_id}/reactivate"]);
+  assert.match(PLATFORM, /def review_organisation\([^)]*ctx: Ctx = Depends\(SUPER_ADMIN_ONLY\)\)/);
   assert.match(PLATFORM, /def revoke_organisation_admin\([^)]*ctx: Ctx = Depends\(SUPER_ADMIN_STEPPED_UP\)\)/);
   assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
   // Neither leaves an ACTIVE organisation with no active Organisation Admin: the replacement is appointed first.
   assert.match(PLATFORM, /def revoke_org_admin\([\s\S]*?\n    _keep_an_admin\(db, t, p\.actor_id\)\n/);
   assert.match(PLATFORM, /def deactivate_principal\([\s\S]*?if p\.status == ACCOUNT_ACTIVE:\n\s+_keep_an_admin\(ctx\.db, t, p\.actor_id\)/);
   assert.match(PLATFORM, /if t\.status != "ACTIVE":\n\s+return\n\s+if not _has_active_admin\(db, t\.tenant_id, leaving\):\n\s+raise HTTPException\(409, LAST_ADMIN\)/);
-  // Suspension also ends their access (sessions revoked, sign-in refused while suspended).
-  assert.match(PLATFORM, /if body\.status == "SUSPENDED":  # end every live session of this organisation's people now/);
+  // Suspension also ends their access (sessions revoked, sign-in refused while suspended), as rejecting a registration does.
+  assert.match(PLATFORM, /revoked = _end_organisation_sessions\(db, tenant_id\) if body\.status == "SUSPENDED" else 0/);
+  assert.match(PLATFORM, /revoked = 0 if approve else _end_organisation_sessions\(db, tenant_id\)/);
+  assert.match(PLATFORM, /def _end_organisation_sessions\([\s\S]*?AuthSession\.revoked_at\.is_\(None\)\)\)\.scalars\(\):\n\s+s\.revoked_at, revoked = now, revoked \+ 1/);
 });
 
 test("the acknowledgement is not sent: the API refuses unknown fields, and the dialogs' requests are unchanged", () => {

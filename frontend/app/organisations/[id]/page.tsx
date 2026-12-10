@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { CirclePause, CirclePlay, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
+import { CircleCheck, CirclePause, CirclePlay, CircleX, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { isStepUpRequired } from "@/lib/webauthn";
 import { StepUpPanel } from "@/components/StepUp";
@@ -15,8 +15,9 @@ import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import {
   HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, holdsAdmin, lastActiveAdmin, nameApplied, namesActors, staffNames,
-  statusApplied, targetStatus, type HistoryKind,
+  reviewApplied, statusApplied, targetStatus, type HistoryKind, type ReviewDecision,
 } from "@/lib/platformAdmin";
+import { industryLabel, sizeLabel } from "@/lib/authFlow";
 import {
   Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Select, Skeleton, StateBadge, TextInput, Textarea, Timeline,
 } from "@/components/ds";
@@ -38,7 +39,7 @@ export default function OrganisationPage() {
   return <PlatformOnly><OrganisationRecord /></PlatformOnly>;
 }
 
-type Dialog = "edit" | "status" | "admin" | null;
+type Dialog = "edit" | "status" | "admin" | "approve" | "reject" | null;
 
 function OrganisationRecord() {
   const { id } = useParams<{ id: string }>();
@@ -48,6 +49,11 @@ function OrganisationRecord() {
   const { setTitle } = usePageTitle();
   useEffect(() => { setTitle(o?.legal_name ?? "Organisation"); return () => setTitle(""); }, [o?.legal_name, setTitle]);
   const suspended = o?.status === "SUSPENDED";
+  // A self-registered organisation awaiting review is decided by Approve or Reject, never Suspend or Reactivate; a
+  // rejected one is final (routers/platform.py review_organisation, set_status).
+  const pending = o?.status === "PENDING_REVIEW";
+  const rejected = o?.status === "REJECTED";
+  const profile = o?.profile && Object.values(o.profile).some(Boolean) ? o.profile : null;
   // The Action Queue's own rule decides whether a missing Organisation Admin needs action (ACTIVE organisations).
   const needsAdmin = useMemo(() => (o ? actionRequiredByOrganisation([o]).get(o.tenant_id) : undefined), [o]);
   // What the last rename, suspension or reactivation did, once its dialog has closed. Opening another dialog clears it.
@@ -73,8 +79,11 @@ function OrganisationRecord() {
         title={o?.legal_name ?? "Organisation"} badge={o && <OrganisationStatus status={o.status} />}
         actions={o && <>
           <Button variant="secondary" icon={Pencil} onClick={() => openDialog("edit")}>Edit name</Button>
-          <Button variant="secondary" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>
-          {suspended
+          {!rejected && <Button variant="secondary" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>}
+          {pending ? <>
+            <Button variant="danger" icon={CircleX} onClick={() => openDialog("reject")}>Reject</Button>
+            <Button variant="primary" icon={CircleCheck} onClick={() => openDialog("approve")}>Approve</Button>
+          </> : rejected ? null : suspended
             ? <Button variant="primary" icon={CirclePlay} onClick={() => openDialog("status")}>Reactivate</Button>
             : <Button variant="danger" icon={CirclePause} onClick={() => openDialog("status")}>Suspend</Button>}
         </>}>
@@ -97,6 +106,17 @@ function OrganisationRecord() {
               Its people cannot sign in and any earlier sessions were ended. Reactivate it to let them sign in again.
             </Alert>
           )}
+          {pending && (
+            <Alert tone="warning" title="This organisation's registration is awaiting your review.">
+              It registered through self-service registration. Its Organisation Admin can sign in but reaches no module until you
+              approve it. Check its details below, then Approve or Reject; either needs a reason and is recorded in its audit trail.
+            </Alert>
+          )}
+          {rejected && (
+            <Alert tone="critical" title="This organisation's registration was rejected.">
+              Nobody in it can sign in. A rejected registration is final and cannot be reactivated.
+            </Alert>
+          )}
           <RegistryScope>
             <span className="font-semibold text-fg">Registry metadata only.</span> Status, placement, legal entities and Organisation Admins.
             This organisation&apos;s evidence, facts and assurance records are not reachable from this role.
@@ -112,6 +132,20 @@ function OrganisationRecord() {
               ["Created", fmtDate(o.created_at, true)],
             ]} />
           </RegistrySection>
+
+          {profile && (
+            <RegistrySection title="Registration details" description="As the organisation's registrant gave them at self-service registration. Not verified by Zoiko Assure.">
+              <DescriptionList columns={3} items={[
+                ["Website", profile.website
+                  ? <a key="w" href={profile.website} target="_blank" rel="noopener noreferrer nofollow" className="break-all font-semibold text-accent-fg hover:underline">{profile.website}</a>
+                  : "—"],
+                ["Industry", industryLabel(profile.industry) || "—"],
+                ["Organisation size", sizeLabel(profile.size_band) || "—"],
+                ["Business phone", profile.business_phone ?? "—"],
+                ["Business address", profile.business_address ?? "—"],
+              ]} />
+            </RegistrySection>
+          )}
 
           <div className="grid gap-6 xl:grid-cols-2">
             <RegistrySection title="Legal entities" description="Each entity's data stays in its home cell. Further entities are registered by the organisation itself.">
@@ -177,6 +211,9 @@ function OrganisationRecord() {
 
       {o && dialog === "edit" && <EditName org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
       {o && dialog === "status" && <ChangeStatus org={o} onClose={close} onSaved={saved} onDone={setNotice} />}
+      {o && (dialog === "approve" || dialog === "reject") && (
+        <ReviewRegistration decision={dialog === "approve" ? "APPROVE" : "REJECT"} org={o} onClose={close} onSaved={saved} onDone={setNotice} />
+      )}
       {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => { org.reload(); registry.invalidate(); }} />}
       {o && removing && <RemoveAdmin org={o} admin={removing} onClose={() => setRemoving(null)} onSaved={saved} onDone={setNotice} />}
     </div>
@@ -202,6 +239,9 @@ function RecordLoading() {
  *  as recorded. The recorded code stays visible beside each entry. */
 const EVENT_LABEL: Record<string, string> = {
   "organisation.created": "Organisation created",
+  "organisation.self_registered": "Organisation registered (self-service)",
+  "organisation.approved": "Registration approved",
+  "organisation.rejected": "Registration rejected",
   "organisation.updated": "Organisation details updated",
   "organisation.admin_appointed": "Organisation Admin appointed",
   "organisation.admin_revoked": "Organisation Admin removed",
@@ -467,6 +507,63 @@ function ChangeStatus(props: ChangeProps) {
           <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>
         {suspending && (
+          <Field label="Type the organisation's legal name to confirm" required
+            hint={<>Enter <b className="break-words text-fg">{org.legal_name}</b> exactly as shown.</>}
+            error={typed.trim() && !nameMatches ? "This does not match the organisation's legal name." : undefined}>
+            <TextInput value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" spellCheck={false} />
+          </Field>
+        )}
+      </form>
+    </Modal>
+  );
+}
+
+/** Approve or reject a self-registered organisation (POST /platform/organisations/{id}/review). Rejecting is final and
+ *  needs the organisation's legal name typed exactly, as suspending does; both need a reason. */
+function ReviewRegistration({ decision, ...props }: ChangeProps & { decision: ReviewDecision }) {
+  const { org } = props;
+  const approving = decision === "APPROVE";
+  const [reason, setReason] = useState("");
+  const [typed, setTyped] = useState("");
+  const c = useRegistryChange(props);
+  const formId = useId();
+  const nameMatches = typed.trim() === org.legal_name;
+  const valid = reason.trim().length >= 3 && (approving || nameMatches);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!valid) return;
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/review`, { method: "POST", json: { decision, reason: reason.trim() } }),
+      (r) => reviewApplied(r, decision),
+      { saved: (r) => approving
+          ? `${r.legal_name} is approved. Its people can now use the modules their roles permit, and its Organisation Admins were emailed.`
+          : `${r.legal_name}'s registration is rejected. Its people's sessions were ended and nobody in it can sign in.`,
+        already: (r) => `${r.legal_name} had already been reviewed: an earlier attempt or another Super Admin decided it. The page now shows its current record; nothing more was changed.` });
+  };
+  return (
+    <Modal open onClose={c.close} title={approving ? "Approve organisation" : "Reject registration"} size={approving ? "sm" : "md"} footer={<>
+      <Button variant="secondary" onClick={c.close} disabled={c.busy}>Cancel</Button>
+      <Button type="submit" form={formId} variant={approving ? "primary" : "danger"} disabled={!valid} loading={c.busy}>
+        {c.phase === "checking" ? "Checking the record…" : c.busy ? (approving ? "Approving…" : "Rejecting…") : approving ? "Approve organisation" : "Reject registration"}
+      </Button>
+    </>}>
+      <form id={formId} onSubmit={submit} className="space-y-4">
+        {c.problem && <ChangeProblemAlert problem={c.problem} />}
+        {approving ? (
+          <p>Approving sets <b className="text-fg">{org.legal_name}</b> to Active. Its Organisation Admin can then use the modules the role permits
+            (organisation administration and its records; no attest or approve rights). Zoiko platform roles are never granted.</p>
+        ) : (
+          <Alert tone="critical" title={`Rejecting ${org.legal_name}`}>
+            <ul className="mt-1 list-disc space-y-1 pl-5">
+              <li>Every active session of its people is ended now, and nobody in it can sign in.</li>
+              <li>A rejected registration is final: it cannot be approved or reactivated later.</li>
+              <li>The decision and your reason are recorded in the organisation&apos;s audit trail.</li>
+            </ul>
+          </Alert>
+        )}
+        <Field label="Reason" required hint="Recorded in the audit trail. At least 3 characters.">
+          <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
+        </Field>
+        {!approving && (
           <Field label="Type the organisation's legal name to confirm" required
             hint={<>Enter <b className="break-words text-fg">{org.legal_name}</b> exactly as shown.</>}
             error={typed.trim() && !nameMatches ? "This does not match the organisation's legal name." : undefined}>

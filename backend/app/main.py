@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth, step_up, webauthn_config
+from . import auth, federation, registration, step_up, webauthn_config
 from .db import check_database
 from .limits import BodyLimit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
@@ -75,7 +75,7 @@ app.add_middleware(BodyLimit, paths={"/api/packages/verify-upload": evidence.ver
 app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("ZA_CORS", "http://localhost:5173").split(","),
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
-ROUTERS = (auth.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
+ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
            integration.router, ai.router, dashboard.router, platform.router, iam_routes.router)
 assign_operation_ids(ROUTERS)  # API-REQ-031: one stable operationId per operation, before the routes are mounted
 for r in ROUTERS:

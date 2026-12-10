@@ -322,7 +322,7 @@ These are tracked in [backend-architecture-audit.md](backend-architecture-audit.
 - **Done in Stage 2c (revision 0003):** completed results are immutable to the runtime role and, through triggers, to the owner role (I-02).
 - **Done (revision 0004):** the published catalogue (rule versions, content releases, set versions, released fact definitions) is immutable the same way (DAT-REQ-012). Catalogue rows whose lifecycle still changes in place (source records, provisions, requirement versions) are not covered yet (I-04).
 - **Still in place:** revision and governance rows are overwritten in place (I-04). They stay writable until Stage 3 replaces those writes with events.
-- **The API still receives the owner credential.** It uses it for the read-only start-up checks, the one-time account bootstrap and the demo seed. Serving with the runtime role only is still open (`docs/ci-cd.md`, deployment blockers).
+- **The API and the owner credential.** API start-up no longer runs the one-time account bootstrap or the demo seed: `python -m app.migrate upgrade` runs both, as the owner role, and the start-up checks run as the runtime role. The API skips `DATABASE_ADMIN_URL` in `backend/.env`, but one set in its process environment is still used for the start-up role check, so a deployment must give the API `DATABASE_URL` only (`docs/ci-cd.md`, deployment blockers).
 - **Deployment:** no hosting target is chosen (G-10), and the pre-migration backup step is target-specific.
 - **Governance:** G-01 (Python or Go runtime) is unresolved.
   - It does not block Stage 1: migrations are SQL schema history, and this tool can stay an operations tool whichever runtime is chosen.

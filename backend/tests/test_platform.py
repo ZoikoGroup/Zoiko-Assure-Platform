@@ -80,7 +80,7 @@ def test_super_admin_manages_the_registry_but_never_customer_data(client, super_
     cz = next(o for o in r.json() if o["tenant_id"] == "tenant-zoiko-group")
     assert cz["status"] == "ACTIVE" and cz["entities"] and cz["cells"]
     assert set(cz) == {"tenant_id", "legal_name", "status", "contracting_region", "isolation_tier", "created_at",
-                       "entities", "cells", "admins"}  # registry metadata only
+                       "entities", "cells", "admins", "profile"}  # registry metadata only (profile: migration 0019)
     for path in ("/api/evidence", "/api/dashboard", "/api/obligations", "/api/audit", "/api/org/tenant",
                  "/api/applicability/evaluations", "/api/exceptions"):
         assert client.get(path, headers=_auth(super_admin)).status_code == 403, path

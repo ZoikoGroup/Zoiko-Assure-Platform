@@ -435,11 +435,15 @@ def test_super_admin_registry_filters(client, world):
                        json={"status": "SUSPENDED", "reason": "filter probe"}).status_code == 200
 
     everything = client.get("/api/platform/organisations", headers=H(SB_SUPER)).json()
-    suspended = client.get("/api/platform/organisations", params={"status": "SUSPENDED"}, headers=H(SB_SUPER)).json()
-    active = client.get("/api/platform/organisations", params={"status": "ACTIVE"}, headers=H(SB_SUPER)).json()
-    assert {o["tenant_id"] for o in suspended} | {o["tenant_id"] for o in active} == {o["tenant_id"] for o in everything}
-    assert tid in {o["tenant_id"] for o in suspended} and all(o["status"] == "SUSPENDED" for o in suspended)
-    assert all(o["status"] == "ACTIVE" for o in active)
+    # Every organisation is in exactly one status; self-registered ones start PENDING_REVIEW and may end REJECTED
+    # (migration 0019), so the four filters together partition the unfiltered registry.
+    by_status = {s: client.get("/api/platform/organisations", params={"status": s}, headers=H(SB_SUPER)).json()
+                 for s in ("PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED")}
+    for s, rows in by_status.items():
+        assert all(o["status"] == s for o in rows), s
+    listed = [o["tenant_id"] for rows in by_status.values() for o in rows]
+    assert len(listed) == len(set(listed)) and set(listed) == {o["tenant_id"] for o in everything}
+    assert tid in {o["tenant_id"] for o in by_status["SUSPENDED"]}
     found = client.get("/api/platform/organisations", params={"q": f"PROBE {tag.upper()}"}, headers=H(SB_SUPER)).json()
     assert [o["tenant_id"] for o in found] == [tid]
     assert found[0]["entities"] and found[0]["admins"]  # the same record shape as the unfiltered list

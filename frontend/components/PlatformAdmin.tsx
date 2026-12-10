@@ -9,7 +9,7 @@ import { ApiError, api, errText } from "@/lib/api";
 import { appointmentFacts, acknowledgementLabel, isAcknowledged, normaliseEmail, plausibleEmail } from "@/lib/appointmentSafeguard";
 import { fmtDate } from "@/lib/format";
 import {
-  NO_REGISTRY_FILTERS, filterRegistry, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters,
+  NO_REGISTRY_FILTERS, ORG_STATUSES, filterRegistry, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters,
 } from "@/lib/platformAdmin";
 import { registryFigures } from "@/lib/registryFigures";
 import {
@@ -46,6 +46,11 @@ export type RegistryAdmin = { actor_id: string; display_name: string; email: str
 export type RegistryOrg = {
   tenant_id: string; legal_name: string; status: string; contracting_region: string; isolation_tier: string; created_at: string;
   entities: RegistryEntity[]; cells: string[]; admins: RegistryAdmin[];
+  /** As its registrant gave it (self-registration, migration 0019); every value null for one the Super Admin created. */
+  profile?: OrganisationProfile;
+};
+export type OrganisationProfile = {
+  website: string | null; industry: string | null; size_band: string | null; business_phone: string | null; business_address: string | null;
 };
 /** One platform change to an organisation, from its audit trail (routers/platform.py `_detail`). */
 export type AdminEvent = {
@@ -58,12 +63,15 @@ export type RegistryRecord = RegistryOrg & { admin_events: AdminEvent[] };
 /* ------------------------------------------------------------------------------------------------- shared pieces */
 const PANEL = "rounded-panel border border-line bg-surface-card p-5 shadow-panel sm:p-6";  // as on the Action Queue
 
-/** The organisation statuses the API uses (ACTIVE, SUSPENDED), in words. Any other code is shown as recorded. */
+/** The organisation statuses the API uses (lib/platformAdmin.ts ORG_STATUSES), in words. Any other code is shown as
+ *  recorded. */
 const ORG_STATUS: Record<string, { label: string; tone: StatusKey }> = {
+  PENDING_REVIEW: { label: "Pending review", tone: "warning" },
   ACTIVE: { label: "Active", tone: "verified" },
   SUSPENDED: { label: "Suspended", tone: "critical" },
+  REJECTED: { label: "Rejected", tone: "critical" },
 };
-const STATUSES = [{ value: "", label: "Any status" }, { value: "ACTIVE", label: "Active" }, { value: "SUSPENDED", label: "Suspended" }];
+const STATUSES = [{ value: "", label: "Any status" }, ...ORG_STATUSES.map((s) => ({ value: s, label: ORG_STATUS[s].label }))];
 
 /** An organisation's status as a labelled chip (icon and text, never colour alone); the recorded code is its title. */
 export function OrganisationStatus({ status }: { status: string }) {
