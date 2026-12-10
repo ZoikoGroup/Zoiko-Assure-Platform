@@ -3,6 +3,10 @@
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { API, ApiError, TOKEN_KEY, clearToken, getToken, responseError, setToken } from "./api";
+import {
+  isOnboardingHandoff, isPendingReview, isPublicAuthPath, isReturningDevice, markReturningDevice, reviewRedirect, signedOutDestination,
+  type OnboardingHandoff,
+} from "./authFlow";
 
 /** A role assignment in force for the signed-in principal, as the role registry reports it (backend app/iam.py
  *  `assignment_view`): the role at an explicit scope for a validity period, how it was granted, and the permissions it
@@ -22,6 +26,11 @@ export type Me = {
   actor_id: string; display_name: string; actor_type: string; email: string | null; roles: string[];
   tenant_id: string | null; tenant_name: string; permissions: string[]; authority_basis: string | null;
   role_assignments: RoleAssignment[]; must_change_password: boolean;
+  /** The organisation's status (null for Zoiko staff). PENDING_REVIEW: a self-registered organisation awaiting review;
+   *  the backend refuses its people every route but the session's own, so the app shows /approval-status only. */
+  tenant_status?: string | null;
+  /** When the organisation was created (registered, for a self-registered one). */
+  tenant_created_at?: string | null;
 };
 
 /** Who is signed in: a customer organisation user, Zoiko content staff, or the platform Super Admin.
@@ -35,6 +44,13 @@ export { personaOf, type Persona } from "./platformAccess";
  *  session is over; none of these does, so the session is neither confirmed nor refused. */
 export type SessionProblem = { kind: "timeout" | "unreachable" | "error" | "unreadable"; error: ApiError };
 
+/** What a password sign-in produced: a session for an account, or (for a verified registration that has no account
+ *  yet) the one-time hand-off to onboarding (app/registration.py pending_sign_in), which is not a session. */
+export type SignInResult = { kind: "signed_in"; me: Me } | { kind: "onboarding"; handoff: OnboardingHandoff };
+
+/** A session as the backend issues it (app/auth.py start_session): sign-in, onboarding and federated sign-in. */
+export type IssuedSession = { token: string; expires_at?: string | null; actor: Me };
+
 type AuthCtx = {
   me: Me | null;
   /** Whether the session has a verdict: signed in (`me`), signed out, or unconfirmed (`sessionProblem`). */
@@ -45,8 +61,12 @@ type AuthCtx = {
   /** Set when the session could be neither confirmed nor refused. `me` is null meanwhile, so nothing protected is shown
    *  or requested; the sign-in on this device is kept, and `refresh` checks again. */
   sessionProblem: SessionProblem | null;
-  /** Signs in and returns the server-verified account; throws ApiError (status 0 = the server was unreachable). */
-  login: (email: string, password: string) => Promise<Me>;
+  /** Signs in with a password. Returns the server-verified account, or the onboarding hand-off for a verified
+   *  registration that has no account yet; throws ApiError (status 0 = the server was unreachable). `linkTicket`
+   *  connects a federated identity to this account once its password is verified (app/federation.py link_identity). */
+  login: (email: string, password: string, options?: { linkTicket?: string }) => Promise<SignInResult>;
+  /** Adopts a session the server issued outside the password sign-in (onboarding, federated sign-in). */
+  startSession: (session: IssuedSession) => Me;
   /** Ends the session on the server (waiting at most LOGOUT_TIMEOUT_MS) and on this device, then opens sign-in. */
   logout: () => Promise<void>;
   /** Checks the session again, as a full page load does. Only a 401 signs out. */
@@ -70,6 +90,7 @@ const LOGOUT_TIMEOUT_MS = 5_000;
 const Ctx = createContext<AuthCtx>({
   me: null, ready: false, actorId: "", sessionExpiresAt: null, sessionProblem: null,
   login: async () => { throw new ApiError(0, "No auth provider"); },
+  startSession: () => { throw new ApiError(0, "No auth provider"); },
   logout: async () => {}, refresh: async () => {}, reloadAccess: async () => {}, adoptSession: () => {},
 });
 
@@ -126,6 +147,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
 
   /** Signed in as `actor`, signed out (null without a problem) or unconfirmed (null with a problem): settled either way. */
   const settle = useCallback((actor: Me | null, expiresAt: string | null, problem: SessionProblem | null) => {
+    if (actor) markReturningDevice();  // from now on a signed-out visit opens sign-in, not registration
     setMe(actor);
     setSessionExpiresAt(expiresAt);
     setSessionProblem(problem);
@@ -207,27 +229,46 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("online", onOnline);
   }, [sessionProblem, loadSession]);
 
-  // Signed out: to sign-in. Not while the session is unconfirmed, which shows nothing about it.
+  // Signed out on a protected page: every new user registers first, so a device that has never signed in is sent to
+  // registration and one that has to sign-in (lib/authFlow.ts). The public account pages stay where they are. Not while
+  // the session is unconfirmed, which shows nothing about it.
   useEffect(() => {
     if (!ready || sessionProblem) return;
-    if (!me && path !== "/login") router.replace(`/login?next=${encodeURIComponent(path)}`);
+    if (!me && !isPublicAuthPath(path)) router.replace(signedOutDestination(path, isReturningDevice()));
+    // Signed in to an organisation awaiting review: its review status is the only page; once approved, that page leads
+    // to the dashboard. The backend refuses a pending organisation's people every other route whatever is shown.
+    const to = me && !isPublicAuthPath(path) ? reviewRedirect(path, isPendingReview(me)) : null;
+    if (to) router.replace(to);
   }, [ready, me, sessionProblem, path, router]);
 
-  const login = async (email: string, password: string): Promise<Me> => {
+  /** Holds `session` as this device's sign-in. */
+  const adopt = useCallback((session: IssuedSession): Me => {
+    epoch.current++;  // newer than any check still in flight, whose answer is about an earlier (or no) token
+    setToken(session.token);
+    held.current = session.token;
+    settle(session.actor, utcInstant(session.expires_at), null);
+    return session.actor;
+  }, [settle]);
+
+  const login = async (email: string, password: string, options?: { linkTicket?: string }): Promise<SignInResult> => {
     let r: Response;
     try {
-      r = await fetch(`${API}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) });
+      r = await fetch(`${API}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options?.linkTicket ? { email, password, link_ticket: options.linkTicket } : { email, password }) });
     } catch {
       throw new ApiError(0, null);  // no response at all: network down, server stopped, or CORS refused
     }
     const body = await r.json().catch(() => null);
     if (!r.ok) throw new ApiError(r.status, body?.detail ?? null);
-    epoch.current++;  // newer than any check still in flight, whose answer is about an earlier (or no) token
-    setToken(body.token);
-    held.current = body.token;
-    settle(body.actor, utcInstant(body.expires_at), null);
-    return body.actor as Me;
+    if (isOnboardingHandoff(body)) return { kind: "onboarding", handoff: body };
+    if (typeof body?.token !== "string" || typeof body?.actor?.actor_id !== "string") throw new ApiError(0, null, undefined, "POST", "malformed");
+    return { kind: "signed_in", me: adopt(body as IssuedSession) };
   };
+
+  const startSession = useCallback((session: IssuedSession): Me => {
+    if (typeof session?.token !== "string" || typeof session?.actor?.actor_id !== "string") throw new ApiError(0, null, undefined, "POST", "malformed");
+    return adopt(session);
+  }, [adopt]);
 
   const adoptSession = useCallback((token: string, expiresAt: string | null) => {
     epoch.current++;  // a check still in flight is about the session just replaced
@@ -261,7 +302,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   }, [router, signedOut]);
 
   return (
-    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, logout, refresh: loadSession, reloadAccess, adoptSession }}>
+    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, startSession, logout, refresh: loadSession, reloadAccess, adoptSession }}>
       {children}
     </Ctx.Provider>
   );

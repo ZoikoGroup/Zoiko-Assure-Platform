@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -26,15 +26,19 @@ from ..db import CELL_ID, capability, set_tenant_scope
 from ..engines.locks import xact_lock
 from ..iam import (close_assignment, end_sessions, is_current, provision_roles, set_account_status,
                    sync_role_cache)
-from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, Actor, AuditEvent, AuthCredential,
-                      AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant, new_id)
+from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, ORG_ACTIVE, ORG_PENDING_REVIEW,
+                      ORG_REJECTED, Actor, AuditEvent, AuthCredential, AuthSession, Cell, LegalEntity, RoleAssignment,
+                      Subject, Tenant, new_id)
 from ..platform import audit, emit, sha256_hex
 from ..security import Ctx, Requirement, authorize, system_scope
 
 router = APIRouter(prefix="/platform")
 
 # ZA-TEN-001 defines no organisation lifecycle vocabulary beyond ACTIVE; SUSPENDED is the reversible deactivated state.
-STATUSES = ("ACTIVE", "SUSPENDED")
+# PENDING_REVIEW and REJECTED (the project's instruction of 10 December 2026): a self-registered organisation awaits the
+# Super Admin's review (POST .../review), which approves it (ACTIVE) or rejects it (REJECTED, final).
+STATUSES = ("PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED")
+StatusFilter = Literal["PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED"]
 
 
 # Reads and mutations: the deny-by-default route guard, so every refusal is one audited decision (Ctx.check).
@@ -56,10 +60,15 @@ def _admins(db, tenant_ids: list[str]) -> dict[str, list[dict]]:
     return out
 
 
+PROFILE_FIELDS = ("website", "industry", "size_band", "business_phone", "business_address")
+
+
 def _view(t: Tenant, entities: list[LegalEntity], admins: list[dict], cells: dict[str, Cell]) -> dict:
     return {
         "tenant_id": t.tenant_id, "legal_name": t.legal_name, "status": t.status,
         "contracting_region": t.contracting_region, "isolation_tier": t.isolation_tier, "created_at": t.created_at,
+        # The organisation's profile as its registrant gave it (migration 0019); null for one the Super Admin created.
+        "profile": {f: getattr(t, f) for f in PROFILE_FIELDS},
         "entities": [{"entity_id": e.entity_id, "legal_name": e.legal_name, "country": e.country,
                       "registration_ref": e.registration_ref, "home_cell_id": e.home_cell_id, "status": e.status,
                       "region": cells[e.home_cell_id].region if e.home_cell_id in cells else None} for e in entities],
@@ -180,7 +189,7 @@ class StatusIn(BaseModel):
 
 
 @router.get("/organisations")
-def list_organisations(status: Literal["ACTIVE", "SUSPENDED"] | None = None,
+def list_organisations(status: StatusFilter | None = None,
                        q: str | None = Query(None, min_length=1, max_length=100),
                        ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
     """The organisation registry. Allowlisted, typed filters (API-REQ-023): `status` and `q`, a case-insensitive
@@ -220,23 +229,36 @@ def get_organisation(tenant_id: str, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
     return out
 
 
-@router.post("/organisations", status_code=201)
-def create_organisation(body: OrganisationIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
-    db = ctx.db
+def provisioning_cell(db) -> Cell:
+    """The server's own cell, which must be provisioned before an organisation is placed in it."""
     cell = db.get(Cell, CELL_ID)
-    if cell is None:  # the server's own cell must be provisioned before an organisation is placed in it
+    if cell is None:
         raise HTTPException(409, "This cell is not provisioned")
-    email = body.admin.email.strip().lower()
-    if _email_taken(db, email):
-        raise HTTPException(409, EMAIL_TAKEN)
+    return cell
+
+
+def provision_organisation(db, cell: Cell, *, legal_name: str, entity: EntitySpec, actor: Actor | None,
+                           action: str = "organisation.created", reason: str | None = None,
+                           status: str = ORG_ACTIVE, profile: dict | None = None) -> Tenant:
+    """A new organisation (ACTIVE, or PENDING_REVIEW when self-registered) with its first legal entity (and the entity's
+    subject), placed in `cell`, audited under the new organisation as `action`. `profile`: PROFILE_FIELDS values. Leaves
+    the session scoped to the new organisation. Used by the Super Admin registry and by self-service registration
+    (app/registration.py, ``organisation.self_registered``)."""
+    if status not in (ORG_ACTIVE, ORG_PENDING_REVIEW):
+        raise ValueError(f"an organisation is created ACTIVE or PENDING_REVIEW, not {status}")
     tenant_id = new_id()
+    # Row-level security checks a row when it is flushed, under the scope current then: what the caller staged (e.g.
+    # self-registration's tenant-less auth.email_verified audit row, under the `auth` capability) is written in the
+    # caller's scope before the scope moves to the new organisation.
+    db.flush()
     set_tenant_scope(db, tenant_id)  # writes are confined to the new organisation's scope
-    t = Tenant(tenant_id=tenant_id, legal_name=body.legal_name.strip(), contracting_region=cell.region,
-               isolation_tier="POOLED", status="ACTIVE")
+    t = Tenant(tenant_id=tenant_id, legal_name=legal_name.strip(), contracting_region=cell.region,
+               isolation_tier="POOLED", status=status,
+               **{f: (profile or {}).get(f) for f in PROFILE_FIELDS})
     db.add(t)
     db.flush()
-    e = LegalEntity(tenant_id=tenant_id, legal_name=body.entity.legal_name.strip(), country=body.entity.country.upper(),
-                    registration_ref=(body.entity.registration_ref or "").strip() or None, home_cell_id=CELL_ID)
+    e = LegalEntity(tenant_id=tenant_id, legal_name=entity.legal_name.strip(), country=entity.country.upper(),
+                    registration_ref=(entity.registration_ref or "").strip() or None, home_cell_id=cell.cell_id)
     db.add(e)
     db.flush()
     s = Subject(tenant_id=tenant_id, entity_id=e.entity_id, subject_type="LEGAL_ENTITY", display_name=e.legal_name)
@@ -245,8 +267,20 @@ def create_organisation(body: OrganisationIn, ctx: Ctx = Depends(SUPER_ADMIN_ONL
     e.subject_id = s.subject_id
     emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id=e.entity_id,
          tenant_id=tenant_id, entity_id=e.entity_id, payload={"home_cell_id": e.home_cell_id})
-    audit(db, action="organisation.created", object_type="Tenant", object_id=tenant_id, actor=ctx.actor,
-          tenant_id=tenant_id, new="ACTIVE", reason=f"Organisation {t.legal_name} provisioned in {CELL_ID}")
+    audit(db, action=action, object_type="Tenant", object_id=tenant_id, actor=actor,
+          tenant_id=tenant_id, new=status, reason=reason or f"Organisation {t.legal_name} provisioned in {cell.cell_id}")
+    return t
+
+
+@router.post("/organisations", status_code=201)
+def create_organisation(body: OrganisationIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+    db = ctx.db
+    cell = provisioning_cell(db)
+    email = body.admin.email.strip().lower()
+    if _email_taken(db, email):
+        raise HTTPException(409, EMAIL_TAKEN)
+    t = provision_organisation(db, cell, legal_name=body.legal_name, entity=body.entity, actor=ctx.actor)
+    tenant_id = t.tenant_id
     temp = _appoint_admin(ctx, tenant_id, body.admin.display_name, email)
     db.commit()
     out = _detail(ctx, t)
@@ -275,24 +309,71 @@ def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ON
     # every removal of an admin also takes, so a reactivation and a removal run one after the other and each sees the
     # other's result. A refusal writes nothing: no status change, no audit record.
     t = _lock_admins(ctx, tenant_id) if body.status == "ACTIVE" else _load(ctx, tenant_id)
+    if t.status == ORG_PENDING_REVIEW:  # decided by the review, never by suspend or reactivate
+        raise HTTPException(409, AWAITING_REVIEW)
+    if t.status == ORG_REJECTED:
+        raise HTTPException(409, REJECTED_FINAL)
     if body.status == t.status:
         raise HTTPException(409, f"Organisation is already {t.status}")
     if body.status == "ACTIVE" and not _has_active_admin(db, t.tenant_id):
         raise HTTPException(409, NO_ACTIVE_ADMIN)
     prior, t.status = t.status, body.status
-    revoked = 0
-    if body.status == "SUSPENDED":  # end every live session of this organisation's people now
-        now = datetime.now(timezone.utc)
-        ids = [a for (a,) in db.execute(select(Actor.actor_id).where(Actor.tenant_id == tenant_id))]
-        with capability(db, "auth"):  # revoked now, while the identity tables are reachable
-            for s in db.execute(select(AuthSession).where(AuthSession.actor_id.in_(ids), AuthSession.revoked_at.is_(None))).scalars():
-                s.revoked_at, revoked = now, revoked + 1
-            db.flush()
+    revoked = _end_organisation_sessions(db, tenant_id) if body.status == "SUSPENDED" else 0
     audit(db, action="organisation.status_changed", object_type="Tenant", object_id=tenant_id, actor=ctx.actor,
           tenant_id=tenant_id, prior=prior, new=body.status,
           reason=body.reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else ""))
     db.commit()
     return _detail(ctx, t)
+
+
+AWAITING_REVIEW = "This organisation is awaiting review: approve or reject its registration instead"
+REJECTED_FINAL = "This organisation's registration was rejected; a rejected organisation cannot be reactivated"
+
+
+def _end_organisation_sessions(db, tenant_id: str) -> int:
+    """End every live session of the organisation's people now; returns how many."""
+    now, revoked = datetime.now(timezone.utc), 0
+    ids = [a for (a,) in db.execute(select(Actor.actor_id).where(Actor.tenant_id == tenant_id))]
+    with capability(db, "auth"):  # revoked now, while the identity tables are reachable
+        for s in db.execute(select(AuthSession).where(AuthSession.actor_id.in_(ids),
+                                                      AuthSession.revoked_at.is_(None))).scalars():
+            s.revoked_at, revoked = now, revoked + 1
+        db.flush()
+    return revoked
+
+
+class ReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    decision: Literal["APPROVE", "REJECT"]
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/organisations/{tenant_id}/review")
+def review_organisation(tenant_id: str, body: ReviewIn, tasks: BackgroundTasks,
+                        ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+    """Decide a self-registered organisation's review (the project's instruction of 10 December 2026): APPROVE makes it
+    ACTIVE, so its people reach the modules their roles permit; REJECT makes it REJECTED (final) and ends its people's
+    sessions. Only while it is PENDING_REVIEW (409 otherwise), with a mandatory reason. Decided under the organisation's
+    admin lock, as reactivation is: approval needs an active Organisation Admin (its registrant, unless removed since).
+    Audited under the organisation as organisation.approved or organisation.rejected; its admins are emailed the outcome
+    when email is configured."""
+    db = ctx.db
+    t = _lock_admins(ctx, tenant_id)
+    if t.status != ORG_PENDING_REVIEW:
+        raise HTTPException(409, f"Organisation is not awaiting review (it is {t.status})")
+    approve = body.decision == "APPROVE"
+    if approve and not _has_active_admin(db, t.tenant_id):
+        raise HTTPException(409, NO_ACTIVE_ADMIN)
+    prior, t.status = t.status, ORG_ACTIVE if approve else ORG_REJECTED
+    revoked = 0 if approve else _end_organisation_sessions(db, tenant_id)
+    audit(db, action="organisation.approved" if approve else "organisation.rejected", object_type="Tenant",
+          object_id=tenant_id, actor=ctx.actor, tenant_id=tenant_id, prior=prior, new=t.status,
+          reason=body.reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else ""))
+    db.commit()
+    out = _detail(ctx, t)
+    from ..registration import notify_review_outcome
+    notify_review_outcome(tasks, t.legal_name, [a for a in out["admins"] if a["status"] == ACCOUNT_ACTIVE], approve)
+    return out
 
 
 @router.post("/organisations/{tenant_id}/admins", status_code=201)

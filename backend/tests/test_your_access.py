@@ -21,7 +21,10 @@ from test_authorization import denials
 
 TA, TB, ENTITY = "tenant-ya", "tenant-ya-b", "entity-ya"
 YA_SUPER, YA_TSA, YA_CCO, YA_ENTITY, YB_CCO = "ya-super", "ya-tsa", "ya-cco", "ya-entity", "ya-b-cco"
-SESSION_ONLY = {"tenant_name", "must_change_password"}  # in the session check's actor, not in GET /me
+# In the session check's actor, not in GET /me. tenant_status and tenant_created_at (migration 0019): a self-registered
+# organisation's people sign in while it is PENDING_REVIEW, and GET /me refuses them (403 ORGANISATION_PENDING_REVIEW),
+# so the session check is the one place the frontend learns the status and submission date for /approval-status.
+SESSION_ONLY = {"tenant_name", "must_change_password", "tenant_status", "tenant_created_at"}
 
 
 @pytest.fixture(scope="module")

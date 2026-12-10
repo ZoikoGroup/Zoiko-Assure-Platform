@@ -27,8 +27,10 @@ def health(response: Response):
     """Liveness and dependency health. ``status``: ``ok`` (every dependency in use is healthy), ``degraded`` (the API
     and PostgreSQL work but optional Redis is configured and unavailable or misconfigured: reads fall back to
     PostgreSQL), or ``unavailable`` (PostgreSQL, or Redis with REDIS_REQUIRED=true, is down; HTTP 503). Redis that is
-    not configured is ``disabled`` and does not degrade the status. No URL, host or credential is ever returned."""
-    from .. import redis_client
+    not configured is ``disabled`` and does not degrade the status. ``demo_mode`` is this process's ZA_DEMO_MODE, which
+    the post-deployment check requires to be false (.github/scripts/deploy_healthcheck.py). No URL, host or credential
+    is ever returned."""
+    from .. import auth, redis_client
     from ..db import engine
     try:
         with engine.connect() as conn:
@@ -46,6 +48,7 @@ def health(response: Response):
     else:
         status = "ok"
     return {"status": status, "cell_id": CELL_ID, "dictionary_version": codes.DICTIONARY_VERSION,
+            "demo_mode": auth.DEMO_MODE,
             "components": {"application": {"state": "healthy"}, "postgresql": postgres, "redis": redis}}
 
 

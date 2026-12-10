@@ -9,7 +9,9 @@ Uses only endpoints the backend already exposes; it does not need, and never sen
             auth boundary   GET  {api}/me                   401 with no credentials
                             GET  {api}/me  (bad bearer)     401
                             GET  {api}/me  (X-Actor-Id)     401 "Sign in required": dev identity header disabled
-            demo mode off   GET  {api}/auth/demo-accounts   404
+            demo mode off   GET  {api}/health               "demo_mode": false (missing, true or unreadable fails)
+                            GET  {api}/auth/demo-accounts   404 (alone this proves nothing: the API refuses the
+                                                            list outside development and test whatever ZA_DEMO_MODE says)
   frontend  reachable       GET  {frontend}/login           200 HTML
             api config      the /login client bundle contains the expected NEXT_PUBLIC_API_URL
             frontend->api   CORS preflight from the frontend origin is allowed by the backend
@@ -98,8 +100,14 @@ def backend_checks(api: str) -> None:
         return run
 
     def demo_off():
-        s, _, _ = http("GET", f"{api}/auth/demo-accounts")
-        return s == 404, f"HTTP {s} (404 means ZA_DEMO_MODE is off)"
+        # The running API's own setting, as /health reports it: only an explicit JSON false passes. The list's 404 is
+        # required too, but cannot stand alone: outside development and test it is refused whatever ZA_DEMO_MODE says.
+        s, _, b = http("GET", f"{api}/health")
+        d = as_json(b)
+        reported = d.get("demo_mode", "missing") if isinstance(d, dict) else "unreadable"
+        s2, _, _ = http("GET", f"{api}/auth/demo-accounts")
+        return (reported is False and s2 == 404,
+                f"health HTTP {s} demo_mode={reported!r} (must be false); demo-accounts HTTP {s2} (must be 404)")
 
     check("backend api reachable", reachable)
     check("database connectivity", database)

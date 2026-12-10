@@ -121,7 +121,7 @@ HKDF, HMAC-SHA256 and Ed25519 signatures. A single process serves every route un
 **Persistence:** PostgreSQL 17 is the only runtime database. The API refuses to start without `DATABASE_URL`, and
 SQLite is allowed only for isolated test runs. Two roles are used:
 - `assure_app`: the runtime role. It is not the owner and is subject to row-level security. Every request runs as this role, with the caller's tenant set on its transaction.
-- `assure`: the owner role. It applies migrations and runs the start-up checks, account bootstrap and demo seed.
+- `assure`: the owner role. `python -m app.migrate upgrade` uses it to apply migrations, create the bootstrap accounts and, with `ZA_DEMO_MODE=1`, seed the demo fixture. API start-up never seeds or creates accounts.
 
 **Files outside the database:** evidence payloads, packages, checkpoints and development keys live in `backend/var/`.
 Payloads can't be decrypted without the matching keys, so back up `backend/var/` together with the database.
@@ -277,21 +277,22 @@ Open the app at exactly **http://localhost:5173**: `ZA_CORS` allows only that or
 
 ### 6. Sign in
 
-Open http://localhost:5173 and you are sent to `/login`. A normal start seeds nothing, so accounts come from one of two
-places.
+Open http://localhost:5173 and you are sent to `/login`. Starting the API never seeds data or creates an account.
+Apart from self-registration, accounts come from one of two places, both handled by `python -m app.migrate upgrade`
+(step 4) each time it runs.
 
-**Bootstrap accounts.** These are created at start-up from `ZA_BOOTSTRAP_*` settings in `backend\.env`; the template
-documents each one.
+**Bootstrap accounts.** `app.migrate upgrade` creates these from the `ZA_BOOTSTRAP_*` settings in `backend\.env`; the
+template documents each one.
 - A Super Admin, who manages customer organisations and has no access to customer data.
 - An Organisation Admin, for an organisation that already exists.
 
-**Demo mode.** With `ZA_DEMO_MODE=1` and a local `ZA_DEMO_PASSWORD`, the first start on an **empty** database does two
-things:
-- It loads the synthetic **Customer Zero** fixture: Zoiko Group, with a UK and an EU entity, AI assets, the DORA / AI Act / UK GDPR catalogue, signed rule releases, evidence, exceptions and snapshots.
-- It creates a demo account for every seeded person, as `<actor-id>@zoiko.example` with the password you chose.
+**Demo mode.** With `ZA_DEMO_MODE=1` and a local `ZA_DEMO_PASSWORD`, `app.migrate upgrade` does two things:
+- On an **empty** database, it loads the synthetic **Customer Zero** fixture: Zoiko Group, with a UK and an EU entity, AI assets, the DORA / AI Act / UK GDPR catalogue, signed rule releases, evidence, exceptions and snapshots.
+- It gives the password you chose to the fixture's 13 sign-in accounts, `<actor-id>@zoiko.example`, if they have none. No other account ever gets it: not a real, self-registered, bootstrap, deactivated or SSO-linked account, and not a fixture account that has since been changed. An existing password is never replaced.
 
-If the frontend also has `NEXT_PUBLIC_ZA_DEMO_MODE=1`, the sign-in page lists the account emails. It never shows a
-password.
+With `ZA_ENVIRONMENT=development` (or `test`) in `backend\.env` and `NEXT_PUBLIC_ZA_DEMO_MODE=1` in a development
+frontend (`next dev`), the sign-in page lists those fixture accounts' emails, names and roles. It never lists another
+account or an organisation, and never shows a password.
 
 | Demo account | Try |
 |---|---|
@@ -328,12 +329,12 @@ The full list is in `backend/.env.example` and `frontend/.env.example`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | *(required)* | Runtime role (`assure_app`). Without it the API refuses to start |
-| `DATABASE_ADMIN_URL` | = `DATABASE_URL` | Owner role: migrations, start-up checks, account bootstrap, demo seed |
+| `DATABASE_ADMIN_URL` | = `DATABASE_URL` | Owner role, for `python -m app.migrate`: migrations, account bootstrap and demo seed (never at API start-up) |
 | `ZA_DB_CONNECT_TIMEOUT` | `10` | Seconds to wait for a PostgreSQL connection |
 | `ZA_DATA_DIR` | `backend/var` | Evidence store, packages, checkpoints, development keys |
 | `ZA_CORS` | `http://localhost:5173` | Allowed browser origins (exact origins only) |
 | `ZA_SESSION_HOURS` | `8` | Session lifetime |
-| `ZA_DEMO_MODE` | `0` | `1` seeds the Customer Zero fixture into an empty database |
+| `ZA_DEMO_MODE` | `0` | `1`: `python -m app.migrate upgrade` seeds the synthetic Customer Zero fixture into an empty database and gives `ZA_DEMO_PASSWORD` to its sign-in accounts only. Development and test only; `/api/health` reports it as `demo_mode` |
 | `ZA_DEMO_PASSWORD` | *(none)* | Local demo password. Never commit it |
 | `ZA_BOOTSTRAP_*` | *(none)* | One-time Super Admin and Organisation Admin accounts |
 | `ZA_TSA_URL` | *(unset)* | Records the intended RFC 3161 timestamp service. Timestamping is not implemented yet: checkpoints stay `TSA_PENDING` |

@@ -189,7 +189,7 @@ The check uses only endpoints that already exist and sends no credentials:
 | API reachable | `GET /api/dictionary` | 200 |
 | Database connectivity | `GET /api/watermark` | reads the record sequence |
 | Auth boundary | `GET /api/me` with no token, with a bad token, and with only `X-Actor-Id` | 401 each time; the last must say "Sign in required", proving the dev identity header is off |
-| Demo mode off | `GET /api/auth/demo-accounts` | 404 |
+| Demo mode off | `GET /api/health`, then `GET /api/auth/demo-accounts` | `demo_mode` is exactly `false` (missing or `true` fails), and the list returns 404. The 404 alone proves nothing: outside development and test the API refuses the list whatever `ZA_DEMO_MODE` says |
 | Frontend reachable | `GET /login` | 200 HTML |
 | Frontend API config | the `/login` client bundle | contains the expected `NEXT_PUBLIC_API_URL` |
 | Frontend → backend | CORS preflight from the frontend origin | allowed |
@@ -365,7 +365,7 @@ The two operators must be different people. The audit trail records both names a
 2. **Resolved by Stage 1 (M-01): versioned migrations.** The schema is now versioned Alembic revisions, applied by `python -m app.migrate` in the deploy's own migration step ([database-migrations.md](database-migrations.md)). The step is implemented, and runs once the backup step before it exists.
 3. **Partly resolved: the API and the owner credential.**
    - **Resolved:** API start-up no longer performs DDL. It only checks, read-only, that the schema is at its head revision and that the runtime role is least-privilege.
-   - **Still open:** start-up still needs `DATABASE_ADMIN_URL` for those checks, the one-time account bootstrap and the demo seed, so the running backend still holds the owner credential.
+   - **Still open:** API start-up no longer needs `DATABASE_ADMIN_URL`: its checks run as the runtime role, and `python -m app.migrate upgrade` runs the one-time account bootstrap and the demo seed. The API skips the variable in `backend/.env`, but one set in its process environment is still used for the start-up role check, so a deployment must give the API `DATABASE_URL` only.
    - **Next:** before the first production deployment, a backend change should let the API serve with the runtime role only. This depends on the system-job design in Stage 2 of [backend-architecture-roadmap.md](backend-architecture-roadmap.md).
 
 ## Troubleshooting

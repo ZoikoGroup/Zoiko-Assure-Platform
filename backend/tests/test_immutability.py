@@ -91,6 +91,19 @@ COLUMN_GRANTED = {
     "auth_webauthn_challenge": ({"used_at"}, True),
     "auth_enrolment_code": ({"used_at", "used_session_id", "used_credential_id"}, False),
     "auth_recovery_request": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason"}, False),
+    # Migration 0018 (self-service registration and federated sign-in): a registration's id, email and creation time
+    # never change; a token is spent once (used_at); a federated identity's account, issuer and subject never change;
+    # a sign-in flow records its outcome only. Nothing is deleted at runtime.
+    # Migration 0019 (organisation review): the organisation details held until verification, and privacy acceptance.
+    "auth_registration": ({"display_name", "company_name", "job_title", "password_hash", "provider", "identity_issuer",
+                           "identity_subject", "terms_version", "terms_accepted_at", "updated_at", "email_verified_at",
+                           "failed_attempts", "locked_until", "completed_at", "actor_id", "organisation",
+                           "privacy_accepted_at"}, False),
+    "auth_token": ({"used_at"}, False),
+    "auth_identity": ({"last_used_at"}, False),
+    "auth_federation_flow": ({"callback_at", "outcome", "reason", "actor_id", "registration_id", "identity_issuer",
+                              "identity_subject", "identity_email", "handoff_hash", "handoff_expires_at", "exchanged_at",
+                              "link_ticket_hash", "linked_at"}, False),
 }
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {

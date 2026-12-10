@@ -124,6 +124,8 @@ CONTENT_AUTHOR_ROUTES = {
 ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/api/platform/organisations/{tenant_id}"),
                          ("POST", "/api/platform/organisations/{tenant_id}/status"),
                          ("POST", "/api/platform/organisations/{tenant_id}/admins"),
+                         # Review of a self-registered organisation (approve or reject; migration 0019)
+                         ("POST", "/api/platform/organisations/{tenant_id}/review"),
                          # SA5 BE-02: Organisation Admin account status
                          ("POST", "/api/platform/principals/{principal_id}/deactivate"),
                          ("POST", "/api/platform/principals/{principal_id}/reactivate")}
@@ -163,7 +165,14 @@ def test_every_state_changing_route_is_guarded_or_explicitly_public():
     from app.security import PUBLIC_MUTATIONS, unguarded_mutations
     assert unguarded_mutations(ROUTERS) == []
     assert set(PUBLIC_MUTATIONS) == {"/api/auth/login", "/api/auth/logout", "/api/auth/password",
-                                     "/api/packages/verify-upload"}
+                                     "/api/packages/verify-upload",
+                                     # self-service registration, verification and password reset (migration 0018)
+                                     "/api/auth/register", "/api/auth/register/resend", "/api/auth/register/verify",
+                                     "/api/auth/onboarding", "/api/auth/password-reset/request",
+                                     "/api/auth/password-reset/confirm",
+                                     # federated sign-in (OpenID Connect, migration 0018)
+                                     "/api/auth/sso/{provider_id}/start", "/api/auth/sso/{provider_id}/callback",
+                                     "/api/auth/sso/exchange"}
     assert len(mutating_routes()) >= 60
 
 

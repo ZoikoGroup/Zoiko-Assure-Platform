@@ -8,7 +8,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, USERS_TABS, changeOutcome, filterHistory,
+  HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, REVIEW_DECISIONS, SWITCHABLE_STATUSES, USERS_TABS,
+  changeOutcome, filterHistory, reviewApplied, reviewOutcome,
   historyCounts, historyKind, holdsAdmin, lastActiveAdmin, matchesAdminSearch, nameApplied, namesActors, readRegistryFilters, readUsersTab, registryQuery, staffNames,
   statusApplied, targetStatus, withRegistryFilters,
 } from "./platformAdmin.ts";
@@ -40,14 +41,32 @@ const params = (o) => new URLSearchParams(o);
 /* ------------------------------------------------------------------------------------------------- backend drift */
 test("the statuses match the registry's own list and the status-change body", () => {
   assert.deepEqual([...PLATFORM.match(/^STATUSES = \(([^)]*)\)/m)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...ORG_STATUSES]);
+  assert.deepEqual([...PLATFORM.match(/^StatusFilter = Literal\[([^\]]*)\]/m)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...ORG_STATUSES]);
   const statusIn = block(PLATFORM, "class StatusIn(BaseModel):");
-  assert.deepEqual([...statusIn.match(/status: Literal\[([^\]]*)\]/)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...ORG_STATUSES]);
+  assert.deepEqual([...statusIn.match(/status: Literal\[([^\]]*)\]/)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...SWITCHABLE_STATUSES]);
   assert.match(statusIn, /reason: str = Field\(min_length=3, max_length=500\)/);
+});
+
+test("the review decides only a pending organisation, with the decisions and reason the API takes", () => {
+  const reviewIn = block(PLATFORM, "class ReviewIn(BaseModel):");
+  assert.deepEqual([...reviewIn.match(/decision: Literal\[([^\]]*)\]/)[1].matchAll(/"(\w+)"/g)].map((m) => m[1]), [...REVIEW_DECISIONS]);
+  assert.match(reviewIn, /reason: str = Field\(min_length=3, max_length=500\)/);
+  const review = block(PLATFORM, '@router.post("/organisations/{tenant_id}/review")');
+  assert.match(review, /if t\.status != ORG_PENDING_REVIEW:\n\s+raise HTTPException\(409/);
+  assert.match(review, /ORG_ACTIVE if approve else ORG_REJECTED/);
+  assert.equal(reviewOutcome("APPROVE"), "ACTIVE");
+  assert.equal(reviewOutcome("REJECT"), "REJECTED");
+  assert.equal(reviewApplied({ status: "REJECTED" }, "REJECT"), true);
+  assert.equal(reviewApplied({ status: "PENDING_REVIEW" }, "APPROVE"), false);
+  // Suspend and reactivate refuse a pending or rejected organisation: only the review decides it.
+  const status = block(PLATFORM, '@router.post("/organisations/{tenant_id}/status")');
+  assert.match(status, /if t\.status == ORG_PENDING_REVIEW:.*\n\s+raise HTTPException\(409, AWAITING_REVIEW\)/);
+  assert.match(status, /if t\.status == ORG_REJECTED:\n\s+raise HTTPException\(409, REJECTED_FINAL\)/);
 });
 
 test("the registry filters are the list route's own: status and a 1-100 character q", () => {
   const list = block(PLATFORM, '@router.get("/organisations")');
-  assert.match(list, /status: Literal\["ACTIVE", "SUSPENDED"\] \| None = None/);
+  assert.match(list, /status: StatusFilter \| None = None/);
   const q = list.match(/q: str \| None = Query\(None, min_length=(\d+), max_length=(\d+)\)/);
   assert.ok(q, "q is a bounded query parameter");
   assert.equal(Number(q[1]), 1);
@@ -59,7 +78,8 @@ test("every registry route is the Super Admin's only (manage_organisations, a hu
   assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
   const routes = [...PLATFORM.matchAll(/^@router\.(get|post|patch)\("([^"]+)"/gm)].map((m) => [`${m[1].toUpperCase()} ${m[2]}`, m[0]]);
   assert.deepEqual(routes.map(([r]) => r), ["GET /organisations", "GET /organisations/{tenant_id}", "POST /organisations",
-    "PATCH /organisations/{tenant_id}", "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/admins",
+    "PATCH /organisations/{tenant_id}", "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/review",
+    "POST /organisations/{tenant_id}/admins",
     "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate",
     "POST /organisations/{tenant_id}/admins/{actor_id}/revoke"]);
   // Removing an Organisation Admin (SA5 BE-01) also needs a security-key step-up within the last few minutes.

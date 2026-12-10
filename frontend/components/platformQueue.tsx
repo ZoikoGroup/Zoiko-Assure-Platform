@@ -22,10 +22,11 @@ import { useRegistrySnapshot } from "./RegistrySnapshot";
                                       FE-04): read once, again on Refresh.
      GET /api/sessions                the signed-in person's own live sessions (self-service), read on each visit.
 
-   Three rules, each evaluated on the values those reads return:
-     1. An ACTIVE organisation with no current Organisation Admin (admins is empty) .......... Action required
-     2. A SUSPENDED organisation ............................................................. Review
-     3. A live session of your own account that is not the one making the request ........... Review
+   Four rules, each evaluated on the values those reads return:
+     1. A self-registered organisation awaiting review (PENDING_REVIEW) ...................... Action required
+     2. An ACTIVE organisation with no current Organisation Admin (admins is empty) .......... Action required
+     3. A SUSPENDED organisation ............................................................. Review
+     4. A live session of your own account that is not the one making the request ........... Review
 
    Nothing is stored: an item is listed while its condition holds and drops out once it no longer does. There are no
    owners, due dates, priorities or statuses of the queue's own, and no write action: every action is taken on its
@@ -79,7 +80,18 @@ export function organisationItems(orgs: Org[]): QueueItem[] {
     ];
     const organisation = { id: o.tenant_id, name: o.legal_name };
     const href = `/organisations/${encodeURIComponent(o.tenant_id)}`;
-    if (needsAdmin(o)) {  // ACTIVE, with no current Organisation Admin (lib/registryFigures.ts, shared with the figures)
+    if (o.status === "PENDING_REVIEW") {
+      out.push({
+        key: `review:${o.tenant_id}`, classification: "ACTION_REQUIRED", category: "tenant", organisation,
+        title: "Organisation registration awaiting review",
+        why: "It registered through self-service registration. Its Organisation Admin can sign in but reaches no module until the "
+          + "organisation is approved, and nothing approves it automatically.",
+        rule: "Organisation status is PENDING_REVIEW.",
+        observed: facts, source: REGISTRY,
+        action: { label: "Go to organisation record", href,
+          hint: "Use Approve or Reject there. Each needs a reason and is recorded as organisation.approved or organisation.rejected." },
+      });
+    } else if (needsAdmin(o)) {  // ACTIVE, with no current Organisation Admin (lib/registryFigures.ts, shared with the figures)
       out.push({
         key: `no-admin:${o.tenant_id}`, classification: "ACTION_REQUIRED", category: "tenant", organisation,
         title: "Active organisation without an Organisation Admin",

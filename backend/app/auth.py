@@ -22,12 +22,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .db import capability, get_db, set_principal, set_system_scope, set_tenant_scope
-from .models import ACCOUNT_ACTIVE, Actor, AuthCredential, AuthSession, Tenant
+from .models import (ACCOUNT_ACTIVE, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor, AuthCredential, AuthIdentity,
+                     AuthSession, Tenant)
 from .platform import audit, ensure_utc
 
 INTERACTIVE_TYPES = {"HUMAN", "EXTERNAL_AUDITOR"}
@@ -73,13 +74,39 @@ def generate_password() -> str:
             return pw
 
 
-def tenant_active(db: Session, actor: Actor) -> bool:
-    """Platform staff have no tenant; a tenant actor may act only while its organisation is ACTIVE.
-    Callers stamp the actor's tenant scope first (org_tenant is tenant-scoped under RLS)."""
+def tenant_status(db: Session, actor: Actor) -> str | None:
+    """The actor's organisation status (models.py ORG_*), or None for platform staff, who have no organisation. An
+    organisation the actor's scope cannot read counts as missing (""). Callers stamp the actor's tenant scope first
+    (org_tenant is tenant-scoped under RLS)."""
     if not actor.tenant_id:
-        return True
+        return None
     t = db.get(Tenant, actor.tenant_id)
-    return t is not None and t.status == "ACTIVE"
+    return t.status if t is not None else ""
+
+
+def tenant_active(db: Session, actor: Actor) -> bool:
+    """Platform staff have no tenant; a tenant actor may act only while its organisation is ACTIVE."""
+    return tenant_status(db, actor) in (None, ORG_ACTIVE)
+
+
+def tenant_signin_allowed(db: Session, actor: Actor) -> bool:
+    """Whether the actor may hold a session: its organisation is ACTIVE, or PENDING_REVIEW. A pending organisation's
+    people sign in only to see that it awaits review; every API route refuses them until it is approved
+    (app/security.py get_ctx). SUSPENDED and REJECTED organisations' people cannot sign in."""
+    return tenant_status(db, actor) in (None, ORG_ACTIVE, ORG_PENDING_REVIEW)
+
+
+ORGANISATION_SUSPENDED = "Sign-in is disabled because this organisation is suspended"
+ORGANISATION_REJECTED = {"error": "ORGANISATION_REJECTED",
+                         "message": "This organisation's registration was not approved, so its accounts cannot sign in. "
+                                    "Contact Zoiko Assure support if you think this is a mistake."}
+
+
+def refused_organisation(status: str | None) -> HTTPException:
+    """The sign-in refusal for an organisation whose people cannot sign in (after the password was verified)."""
+    if status == ORG_REJECTED:
+        return HTTPException(403, ORGANISATION_REJECTED)
+    return HTTPException(403, ORGANISATION_SUSPENDED)
 
 
 # ---------------------------------------------------------------- tokens
@@ -111,7 +138,9 @@ def resolve_token(db: Session, token: str) -> tuple[Actor, AuthSession]:
     if actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: refused on every request, even for a session that escaped revocation
         raise HTTPException(401, "Session is no longer valid; sign in again")
     set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)
-    if not tenant_active(db, actor):
+    # A session of a PENDING_REVIEW organisation stays valid (its holder sees the review status); what it may reach is
+    # decided per request (app/security.py get_ctx). SUSPENDED and REJECTED end it.
+    if not tenant_signin_allowed(db, actor):
         raise HTTPException(401, "Your organisation's access is suspended")
     return actor, sess
 
@@ -123,17 +152,54 @@ def bearer(authorization: str | None) -> str | None:
 
 
 # ---------------------------------------------------------------- demo credentials
+def _sees_identity_links(db: Session) -> bool:
+    """Whether this session sees every identity-provider link: the migration role always does, the runtime role only
+    inside a signed ``auth`` capability (migration 0018, FORCE RLS). Anywhere else a missing link proves nothing."""
+    from .db import IS_POSTGRES, admin_engine
+    return (not IS_POSTGRES or "auth" in db.info.get("caps", ())
+            or (admin_engine is not None and db.get_bind() is admin_engine))
+
+
+def demo_fixture_account(db: Session, a: Actor | None) -> bool:
+    """Whether ``a`` is one of the synthetic Customer Zero sign-in accounts (app/seed.py DEMO_ACCOUNTS) exactly as the
+    fixture defines it: its fixed id, type, reserved-domain address, organisation (none for the content staff) and
+    name, active, and linked to no identity provider. Fails closed: anything else, including a fixture account that has
+    since changed or a session that cannot see identity links, is not a demo account. No real, self-registered, Super
+    Admin, bootstrap, federated or deactivated account ever qualifies."""
+    from .seed import DEMO_ACCOUNTS, demo_email
+    d = DEMO_ACCOUNTS.get(a.actor_id) if a is not None else None
+    if d is None or d.actor_type not in INTERACTIVE_TYPES:
+        return False
+    if (a.actor_type, a.tenant_id, a.email, a.display_name, a.status) != (
+            d.actor_type, d.tenant_id, demo_email(d.actor_id), d.display_name, ACCOUNT_ACTIVE):
+        return False
+    if not _sees_identity_links(db):
+        return False
+    return db.execute(select(AuthIdentity.identity_id).where(AuthIdentity.actor_id == a.actor_id).limit(1)).first() is None
+
+
 def ensure_demo_credentials(db: Session) -> None:
-    """Demo mode only: give each interactive seeded actor the locally configured demo password (must change on first
-    use is not forced so the demo stays usable; production disables ZA_DEMO_MODE and provisions via SCIM/IdP)."""
+    """Demo mode only: give the locally configured demo password to each synthetic Customer Zero sign-in account
+    (demo_fixture_account) that has no password. No other account ever gets it, an account linked to an identity
+    provider never does, and an existing password is never replaced. Must change on first use is not forced so the demo
+    stays usable; production disables ZA_DEMO_MODE and provisions via SCIM/IdP. An error commits nothing."""
     if not DEMO_MODE:
         return
     if not DEMO_PASSWORD:
         logging.getLogger(__name__).warning("ZA_DEMO_MODE=1 but ZA_DEMO_PASSWORD is not set: no demo credentials created")
         return
-    for a in db.execute(select(Actor)).scalars():
-        if a.actor_type in INTERACTIVE_TYPES and not db.get(AuthCredential, a.actor_id):
-            db.add(AuthCredential(actor_id=a.actor_id, password_hash=hash_password(DEMO_PASSWORD)))
+    from .seed import DEMO_ACCOUNTS
+    for aid, d in DEMO_ACCOUNTS.items():
+        if d.actor_type not in INTERACTIVE_TYPES or db.get(AuthCredential, aid) is not None:
+            continue  # the service and the agent never sign in; an existing password is kept as it is
+        a = db.get(Actor, aid)
+        if a is None:
+            continue  # not seeded
+        if not demo_fixture_account(db, a):
+            logging.getLogger(__name__).warning("Demo account %s is changed, deactivated or linked to an identity "
+                                                "provider: no demo password set", aid)
+            continue
+        db.add(AuthCredential(actor_id=aid, password_hash=hash_password(DEMO_PASSWORD)))
     db.commit()
 
 
@@ -145,6 +211,9 @@ class LoginIn(BaseModel):
     model_config = ConfigDict(extra="forbid")  # API-REQ-014: unknown fields are refused
     email: str
     password: str
+    # Connects a federated identity to this account once the password is verified (app/federation.py link_identity):
+    # the one-time ticket a federated sign-in returned when its email already belonged to an account.
+    link_ticket: str | None = Field(default=None, max_length=128)
 
 
 def _actor_view(db: Session, a: Actor) -> dict:
@@ -155,6 +224,10 @@ def _actor_view(db: Session, a: Actor) -> dict:
     d = principal_view(db, a)
     t = db.get(Tenant, a.tenant_id) if a.tenant_id else None
     d["tenant_name"] = t.legal_name if t else "Zoiko content/platform operations"
+    # PENDING_REVIEW: the organisation awaits approval and every API route refuses its people (app/security.py), so the
+    # app shows its review status only. None for platform staff.
+    d["tenant_status"] = t.status if t else None
+    d["tenant_created_at"] = t.created_at if t else None
     cred = db.get(AuthCredential, a.actor_id)
     d["must_change_password"] = bool(cred and cred.must_change)
     return d
@@ -189,6 +262,12 @@ def _login(body: LoginIn, request: Request, db: Session):
     actor = db.execute(select(Actor).where(Actor.email == email)).scalars().first()
     now = datetime.now(timezone.utc)
     if not actor:
+        # A self-service registration that is not an account yet (app/registration.py): with the right password it
+        # answers "verify your email" or hands over to onboarding; otherwise the same generic failure as below.
+        from .registration import pending_sign_in
+        pending = pending_sign_in(db, email, body.password)
+        if pending is not None:
+            return pending
         check_password(body.password, _DUMMY_HASH)
         raise _login_failed(db, "UNKNOWN_ACCOUNT", email=email)
     set_tenant_scope(db, actor.tenant_id)  # audit rows are tenant-scoped under RLS
@@ -214,22 +293,37 @@ def _login(body: LoginIn, request: Request, db: Session):
             cred.locked_until, cred.failed_attempts = now + timedelta(minutes=LOCK_MINUTES), 0
         raise _login_failed(db, "BAD_PASSWORD", actor=actor, locked=locked)
     cred.failed_attempts, cred.locked_until = 0, None
-    if not tenant_active(db, actor):
-        audit(db, action="auth.login_refused_suspended", object_type="Actor", object_id=actor.actor_id, actor=actor,
-              tenant_id=actor.tenant_id)
+    status = tenant_status(db, actor)
+    if not tenant_signin_allowed(db, actor):
+        audit(db, action="auth.login_refused_rejected" if status == ORG_REJECTED else "auth.login_refused_suspended",
+              object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id)
         db.commit()
-        raise HTTPException(403, "Sign-in is disabled because this organisation is suspended")
+        raise refused_organisation(status)
+    if body.link_ticket:  # the password is verified: connect the federated identity that asked for it (or refuse)
+        from .federation import link_identity
+        link_identity(db, actor, body.link_ticket)
+    return start_session(db, actor, request,
+                         reason="organisation pending review" if status == ORG_PENDING_REVIEW else None)
+
+
+def start_session(db: Session, actor: Actor, request: Request, *, reason: str | None = None) -> dict:
+    """Sign `actor` in: a new session and token, the ``auth.login`` audit record, committed. The caller has
+    authenticated the actor and checked that the account and its organisation are active. Call inside
+    ``capability(db, "auth")``. Used by password sign-in, the end of onboarding and federated sign-in."""
     # A new session (and session ID) on every sign-in: nothing the client presents is reused (ZA-IAM-001 §03 fixation).
+    now = datetime.now(timezone.utc)
     sess = AuthSession(actor_id=actor.actor_id, expires_at=now + timedelta(hours=SESSION_HOURS),
                        user_agent=(request.headers.get("user-agent") or "")[:300])
     token = issue_token(sess)
     db.add(sess)
     db.flush()
     set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)  # authenticated: its own registry rows are readable
-    audit(db, action="auth.login", object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id)
+    audit(db, action="auth.login", object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id,
+          reason=reason)
     db.commit()
+    cred = db.get(AuthCredential, actor.actor_id)
     return {"token": token, "expires_at": sess.expires_at, "actor": _actor_view(db, actor),
-            "must_change_password": cred.must_change}
+            "must_change_password": bool(cred and cred.must_change)}
 
 
 @router.post("/logout")
@@ -306,17 +400,28 @@ def _change_password(body: PasswordIn, authorization: str | None, db: Session):
     return {"ok": True}
 
 
+DEMO_LIST_ENVIRONMENTS = frozenset({"development", "test"})
+
+
+def demo_list_enabled() -> bool:
+    """The demo account list is a development convenience only: ZA_DEMO_MODE=1 *and* ZA_ENVIRONMENT development or test.
+    A deployed environment never lists accounts, whatever ZA_DEMO_MODE says."""
+    return DEMO_MODE and (os.environ.get("ZA_ENVIRONMENT") or "").strip().lower() in DEMO_LIST_ENVIRONMENTS
+
+
 @router.get("/demo-accounts")
 def demo_accounts(db: Session = Depends(get_db)):
-    """Demo convenience for the sign-in screen. Disabled (404) unless ZA_DEMO_MODE=1."""
-    if not DEMO_MODE:
+    """Development convenience for the sign-in screen: the synthetic Customer Zero accounts that can sign in. Disabled
+    (404) unless ZA_DEMO_MODE=1 in a development or test environment. Lists only accounts that pass
+    demo_fixture_account, and only with values from the fixture definition (address, name, roles): never a real,
+    self-registered, Super Admin, federated or deactivated account, never an organisation, never a credential."""
+    if not demo_list_enabled():
         raise HTTPException(404)
+    from .seed import DEMO_ACCOUNTS, demo_email
     out = []
-    set_system_scope(db, True)  # demo mode only: organisation names across the synthetic fixture
-    with capability(db, "auth"):
-        for a in db.execute(select(Actor)).scalars():
-            if a.actor_type in INTERACTIVE_TYPES and db.get(AuthCredential, a.actor_id):
-                t = db.get(Tenant, a.tenant_id) if a.tenant_id else None
-                out.append({"email": a.email, "display_name": a.display_name, "roles": a.roles,
-                            "actor_type": a.actor_type, "tenant_name": t.legal_name if t else "Zoiko content operations"})
-    return {"accounts": out}  # never return a password
+    set_system_scope(db, True)  # demo mode only: the fixture's own accounts, looked up by their fixed ids
+    with capability(db, "auth"):  # passwords and identity-provider links are visible only inside this capability
+        for aid, d in DEMO_ACCOUNTS.items():
+            if demo_fixture_account(db, db.get(Actor, aid)) and db.get(AuthCredential, aid) is not None:
+                out.append({"email": demo_email(aid), "display_name": d.display_name, "roles": list(d.roles)})
+    return {"accounts": out}  # never a password

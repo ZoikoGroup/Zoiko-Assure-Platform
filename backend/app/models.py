@@ -127,6 +127,12 @@ class Cell(Base):
     isolation_tier: Mapped[str] = mapped_column(String(32), default="POOLED")
 
 
+# Organisation lifecycle (app/routers/platform.py STATUSES). A self-registered organisation starts PENDING_REVIEW: its
+# people may sign in, but every API route refuses them (app/security.py get_ctx) until the Super Admin approves it
+# (ACTIVE) or rejects it (REJECTED, final). SUSPENDED is the reversible deactivated state of an approved organisation.
+ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_SUSPENDED, ORG_REJECTED = "ACTIVE", "PENDING_REVIEW", "SUSPENDED", "REJECTED"
+
+
 class Tenant(Base):
     __tablename__ = "org_tenant"
     tenant_id: Mapped[str] = _id()
@@ -135,6 +141,12 @@ class Tenant(Base):
     isolation_tier: Mapped[str] = mapped_column(String(32), default="POOLED")
     status: Mapped[str] = mapped_column(String(32), default="ACTIVE")
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    # Migration 0019: the organisation's profile as its registrant gave it (app/registration.py). Descriptive only.
+    website: Mapped[str | None] = mapped_column(String(300))
+    industry: Mapped[str | None] = mapped_column(String(48))
+    size_band: Mapped[str | None] = mapped_column(String(16))
+    business_phone: Mapped[str | None] = mapped_column(String(40))
+    business_address: Mapped[str | None] = mapped_column(String(300))
 
 
 class LegalEntity(Base):
@@ -178,6 +190,9 @@ class Actor(Base):
     # SA5 BE-02 (migration 0015): a DEACTIVATED account is refused at sign-in and on every request, and its sessions are
     # revoked when it is deactivated (app/iam.py set_account_status). Its role assignments are left as they are.
     status: Mapped[str] = mapped_column(String(16), default=ACCOUNT_ACTIVE, server_default=ACCOUNT_ACTIVE)
+    # Migration 0018: the job title a self-registered account gave (app/registration.py). Descriptive only: it confers
+    # nothing, and authority comes from the role registry alone.
+    job_title: Mapped[str | None] = mapped_column(String(120))
 
 
 class AuthCredential(Base):
@@ -297,6 +312,117 @@ class AuthRecoveryRequest(Base):
     decision_reason: Mapped[str | None] = mapped_column(Text)
 
 
+# ---------------------------------------------------------------- self-registration and federated sign-in (0018)
+# Identity tables, like auth_session: reachable only under the signed `auth` capability (FORCE RLS, migration 0018).
+AUTH_TOKEN_PURPOSES = ("VERIFY_EMAIL", "ONBOARDING", "RESET_PASSWORD")
+FEDERATION_OUTCOMES = ("SIGNED_IN", "ONBOARDING", "VERIFY_EMAIL", "LINK_REQUIRED", "REFUSED")
+
+
+class AuthRegistration(Base):
+    """A self-service registration before it becomes an account (app/registration.py). It holds what the registrant
+    gave and how they authenticate (a password hash, or a federated identity: issuer + subject), until the email is
+    verified and onboarding creates the organisation, the account and its Organisation Admin role. Nothing here confers
+    any access: there is no actor, session or role until ``completed_at``. One registration per email address."""
+    __tablename__ = "auth_registration"
+    __table_args__ = (
+        CheckConstraint("(completed_at IS NULL) = (actor_id IS NULL)", name="ck_auth_registration_completion"),
+        CheckConstraint("password_hash IS NOT NULL OR identity_subject IS NOT NULL", name="ck_auth_registration_method"),
+        CheckConstraint("(identity_issuer IS NULL) = (identity_subject IS NULL)", name="ck_auth_registration_identity"),
+        UniqueConstraint("identity_issuer", "identity_subject", name="uq_auth_registration_identity"),
+    )
+    registration_id: Mapped[str] = _id()
+    email: Mapped[str] = mapped_column(String(200), unique=True, index=True)  # trimmed and lower-cased by the API
+    display_name: Mapped[str] = mapped_column(String(120))
+    company_name: Mapped[str | None] = mapped_column(String(200))
+    job_title: Mapped[str | None] = mapped_column(String(120))
+    password_hash: Mapped[str | None] = mapped_column(String(300))
+    provider: Mapped[str | None] = mapped_column(String(32))
+    identity_issuer: Mapped[str | None] = mapped_column(String(300))
+    identity_subject: Mapped[str | None] = mapped_column(String(255))
+    terms_version: Mapped[str | None] = mapped_column(String(64))
+    terms_accepted_at: Mapped[datetime | None] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    email_verified_at: Mapped[datetime | None] = mapped_column(TS)
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(TS)
+    completed_at: Mapped[datetime | None] = mapped_column(TS)
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+    # Migration 0019: the organisation details the registrant gave (app/registration.py OrganisationDetails), held until
+    # the email is verified and the organisation is created; and the Privacy Policy acceptance, apart from the Terms.
+    organisation: Mapped[dict | None] = mapped_column(JSON)
+    privacy_accepted_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthToken(Base):
+    """A single-use, short-lived token sent by email (VERIFY_EMAIL, RESET_PASSWORD) or returned once to the person who
+    proved who they are (ONBOARDING). Only the SHA-256 of the token is held; it names a registration or an account."""
+    __tablename__ = "auth_token"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('VERIFY_EMAIL', 'ONBOARDING', 'RESET_PASSWORD')", name="ck_auth_token_purpose"),
+        CheckConstraint("(registration_id IS NULL) <> (actor_id IS NULL)", name="ck_auth_token_subject"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_token_expiry"),
+    )
+    token_id: Mapped[str] = _id()
+    purpose: Mapped[str] = mapped_column(String(16))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    registration_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    actor_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthIdentity(Base):
+    """A federated identity (OpenID Connect issuer + subject) that signs in as an account. Keyed by issuer and subject,
+    never by email (ZA-IAM-001 IAM-REQ-003/004; docs/frontend-backend-build-plan.md: no auto-linking): a link is made
+    only by onboarding a registration that began with this identity, or by the account holder's password."""
+    __tablename__ = "auth_identity"
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_auth_identity_issuer_subject"),)
+    identity_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    issuer: Mapped[str] = mapped_column(String(300))
+    subject: Mapped[str] = mapped_column(String(255))
+    email_at_link: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthFederationFlow(Base):
+    """One OpenID Connect sign-in attempt (authorization code + PKCE + nonce), from the start request to the hand-over
+    of its outcome to the browser that started it (``binding_hash``). Short-lived; the state, handoff and link ticket
+    are held as SHA-256 hashes only."""
+    __tablename__ = "auth_federation_flow"
+    __table_args__ = (
+        CheckConstraint("outcome IS NULL OR outcome IN ('SIGNED_IN', 'ONBOARDING', 'VERIFY_EMAIL', 'LINK_REQUIRED', "
+                        "'REFUSED')", name="ck_auth_federation_flow_outcome"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_federation_flow_expiry"),
+    )
+    flow_id: Mapped[str] = _id()
+    provider: Mapped[str] = mapped_column(String(32))
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    binding_hash: Mapped[str] = mapped_column(String(64))
+    code_verifier: Mapped[str] = mapped_column(String(128))
+    nonce: Mapped[str] = mapped_column(String(64))
+    next_path: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    callback_at: Mapped[datetime | None] = mapped_column(TS)
+    outcome: Mapped[str | None] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+    registration_id: Mapped[str | None] = mapped_column(String(36))
+    identity_issuer: Mapped[str | None] = mapped_column(String(300))
+    identity_subject: Mapped[str | None] = mapped_column(String(255))
+    identity_email: Mapped[str | None] = mapped_column(String(200))
+    handoff_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    handoff_expires_at: Mapped[datetime | None] = mapped_column(TS)
+    exchanged_at: Mapped[datetime | None] = mapped_column(TS)
+    link_ticket_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    linked_at: Mapped[datetime | None] = mapped_column(TS)
+
+
 # ---------------------------------------------------------------- IAM role registry (ZA-IAM-001 §02, §22; 0009)
 ROLE_ASSIGNMENT_SCOPE_CHECK = (
     "(scope_type = 'PLATFORM' AND tenant_id IS NULL AND scope_id IS NULL)"
@@ -321,7 +447,7 @@ class RoleAssignment(Base):
     valid_from: Mapped[datetime] = mapped_column(TS)
     valid_to: Mapped[datetime | None] = mapped_column(TS)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
-    source: Mapped[str] = mapped_column(String(32))  # MIGRATION, BOOTSTRAP, SEED, PLATFORM_APPOINTMENT, ADMIN
+    source: Mapped[str] = mapped_column(String(32))  # MIGRATION, BOOTSTRAP, SEED, PLATFORM_APPOINTMENT, ADMIN, SELF_REGISTRATION
     granted_by: Mapped[str | None] = mapped_column(String(36))
     reason: Mapped[str | None] = mapped_column(Text)
     record_seq: Mapped[int] = mapped_column(BigInteger, index=True)

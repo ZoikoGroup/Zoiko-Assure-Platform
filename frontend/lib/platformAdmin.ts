@@ -8,9 +8,17 @@
    account's own session and sign-in routes. Nothing here assumes more than that. */
 
 /* --------------------------------------------------------------------------------------------- registry filters */
-/** The organisation statuses the registry knows (routers/platform.py STATUSES and StatusIn). */
-export const ORG_STATUSES = ["ACTIVE", "SUSPENDED"] as const;
+/** The organisation statuses the registry knows (routers/platform.py STATUSES, the list's status filter). A
+ *  self-registered organisation starts PENDING_REVIEW; the review makes it ACTIVE or REJECTED (final). */
+export const ORG_STATUSES = ["PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED"] as const;
 export type OrgStatus = (typeof ORG_STATUSES)[number];
+/** The statuses Suspend and Reactivate set (routers/platform.py StatusIn). Never PENDING_REVIEW or REJECTED. */
+export const SWITCHABLE_STATUSES = ["ACTIVE", "SUSPENDED"] as const;
+export type SwitchableStatus = (typeof SWITCHABLE_STATUSES)[number];
+/** The review of a PENDING_REVIEW organisation (routers/platform.py ReviewIn): approve (ACTIVE) or reject (REJECTED). */
+export const REVIEW_DECISIONS = ["APPROVE", "REJECT"] as const;
+export type ReviewDecision = (typeof REVIEW_DECISIONS)[number];
+export const reviewOutcome = (d: ReviewDecision): OrgStatus => (d === "APPROVE" ? "ACTIVE" : "REJECTED");
 /** GET /platform/organisations `q` accepts 1 to 100 characters. */
 export const REGISTRY_SEARCH_MAX = 100;
 
@@ -51,8 +59,11 @@ export function withRegistryFilters(search: string, f: RegistryFilters): string 
 /** What one entry of an organisation's administrative history records. The record (GET /platform/organisations/{id},
  *  routers/platform.py `_detail`) lists the organisation.* actions and account.bootstrap_created; any other action is
  *  "other" and is still shown as recorded. */
-export type HistoryKind = "status" | "admin" | "renamed" | "created" | "bootstrap" | "other";
+export type HistoryKind = "review" | "status" | "admin" | "renamed" | "created" | "bootstrap" | "other";
 const KIND_BY_ACTION: Record<string, HistoryKind> = {
+  "organisation.approved": "review",
+  "organisation.rejected": "review",
+  "organisation.self_registered": "created",
   "organisation.status_changed": "status",
   "organisation.admin_appointed": "admin",
   "organisation.admin_revoked": "admin",
@@ -61,8 +72,9 @@ const KIND_BY_ACTION: Record<string, HistoryKind> = {
   "account.bootstrap_created": "bootstrap",
 };
 /** The history filter's order and labels. */
-export const HISTORY_KINDS: readonly HistoryKind[] = ["status", "admin", "renamed", "created", "bootstrap", "other"];
+export const HISTORY_KINDS: readonly HistoryKind[] = ["review", "status", "admin", "renamed", "created", "bootstrap", "other"];
 export const HISTORY_KIND_LABEL: Record<HistoryKind, string> = {
+  review: "Registration reviews",
   status: "Suspensions and reactivations",
   admin: "Organisation Admin appointments and removals",
   renamed: "Name changes",
@@ -133,10 +145,12 @@ export function lastActiveAdmin(org: { status: string; admins: readonly { actor_
 
 /** Whether a record read again shows the change as made. */
 export const statusApplied = (record: { status: string }, target: OrgStatus) => record.status === target;
+/** Whether a record read again shows the review decided as asked. */
+export const reviewApplied = (record: { status: string }, decision: ReviewDecision) => record.status === reviewOutcome(decision);
 export const nameApplied = (record: { legal_name: string }, name: string) => record.legal_name === name.trim();
 
 /** The status a Suspend or Reactivate asks for: the other one. */
-export const targetStatus = (current: string): OrgStatus => (current === "SUSPENDED" ? "ACTIVE" : "SUSPENDED");
+export const targetStatus = (current: string): SwitchableStatus => (current === "SUSPENDED" ? "ACTIVE" : "SUSPENDED");
 
 /* ------------------------------------------------------------------------------------------------ Users & Roles */
 export const USERS_TABS = ["access", "staff", "admins", "roles"] as const;
