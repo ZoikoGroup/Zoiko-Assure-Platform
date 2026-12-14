@@ -108,6 +108,9 @@ COLUMN_GRANTED = {
     # session, why, and the account an approval created); the request itself never changes and is never deleted.
     "org_admin_appointment": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason",
                                "actor_id"}, False),
+    # Migration 0022 (SA5 BE-04, A13): a registry-write key never changes its key, operation or principal and is never
+    # deleted; only a key whose replay window has passed is taken over by its next request.
+    "platform_registry_retry": ({"request_hash", "result_ref", "response_status", "created_at", "expires_at"}, False),
 }
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {

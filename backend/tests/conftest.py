@@ -1,8 +1,10 @@
 import os
+import re
 import secrets
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 _tmp = tempfile.mkdtemp(prefix="za-test-")
@@ -27,6 +29,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+
+# SA5 BE-04 (A13-2): the four organisation registry writes require an Idempotency-Key (428 without one). Every test
+# client here is a conforming client, as the frontend is: it sends a fresh key with each of those writes that has
+# none. A test that needs the same key twice sends its own; a test of the missing key sends OMIT_IDEMPOTENCY_KEY, which
+# is removed before the request leaves (tests/test_platform_registry_retry.py).
+OMIT_IDEMPOTENCY_KEY = "X-ZA-Test-Omit-Idempotency-Key"
+_REGISTRY_WRITE = re.compile(r"^/(api/)?platform/organisations(/[^/]+(/status|/admins)?)?/?$")
+
+
+def _registry_write_key(request) -> None:
+    if request.method not in ("POST", "PATCH") or not _REGISTRY_WRITE.match(request.url.path):
+        return
+    if OMIT_IDEMPOTENCY_KEY in request.headers:
+        del request.headers[OMIT_IDEMPOTENCY_KEY]
+        return
+    if "Idempotency-Key" not in request.headers:
+        request.headers["Idempotency-Key"] = uuid.uuid4().hex
+
+
+_client_init = TestClient.__init__
+
+
+def _conforming_client_init(self, *args, **kwargs):
+    _client_init(self, *args, **kwargs)
+    self.event_hooks["request"].append(_registry_write_key)
+
+
+TestClient.__init__ = _conforming_client_init
 
 
 @pytest.fixture(scope="session")

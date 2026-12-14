@@ -12,6 +12,7 @@ import {
   NO_REGISTRY_FILTERS, ORG_STATUSES, filterRegistry, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters,
 } from "@/lib/platformAdmin";
 import { registryFigures } from "@/lib/registryFigures";
+import { isReplay, retryKeys, retryRefusalText } from "@/lib/registryRetry";
 import {
   Alert, Button, Checkbox, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody,
   THead, Table, Td, TextInput, Th, Tr, buttonClasses,
@@ -423,6 +424,7 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
   // The Organisation Admin acknowledgement (SA3 · FE-03), given for the admin email entered; creating also appoints them.
   const [ackFor, setAckFor] = useState<string | null>(null);
+  const [keys] = useState(retryKeys);  // SA5 BE-04: one Idempotency-Key per attempt of this dialog
   const a = useAction();
   const formId = useId();
   const created = a.result as AppointmentResult | null;
@@ -447,12 +449,14 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
     busy.current = true;
     void a.run(async () => {
       try {
-        // The new organisation's record (routers/platform.py `_detail`), and the enrolment link emailed to its admin.
-        const r: AppointmentResult = await api("/platform/organisations", { method: "POST", json: {
+        // The new organisation's record (routers/platform.py `_detail`), and the enrolment link emailed to its admin; for a
+        // retry of an attempt whose answer never arrived, that attempt's organisation without it (SA5 BE-04, lib/registryRetry.ts).
+        const json = {
           legal_name: f.legal_name.trim(),
           entity: { legal_name: f.entity_name.trim(), country: f.country.trim().toUpperCase(), registration_ref: f.registration_ref.trim() || null },
           admin: { display_name: f.admin_name.trim(), email: f.admin_email.trim() },
-        } });
+        };
+        const r: AppointmentResult = await api("/platform/organisations", { method: "POST", json, headers: keys.headersFor(json) });
         onCreated(r);  // the list behind this dialog, which stays open with the outcome, shows the new organisation at once
         return r;
       } catch (err) {
@@ -480,17 +484,22 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
       {created ? (
         <>
           <p className="mb-3"><b className="text-fg">{created.legal_name}</b> is active in {created.cells.join(", ")} ({created.isolation_tier}).</p>
-          <AdminEnrolmentSent enrolment={created.admin_enrolment} />
+          {isReplay(created) ? (
+            <Alert tone="warning" title="Created by your earlier attempt">
+              Your earlier attempt created this organisation before its answer was lost, so nothing was created twice. Its
+              admin was emailed their enrolment link then; nothing is sent again.
+            </Alert>
+          ) : <AdminEnrolmentSent enrolment={created.admin_enrolment} />}
         </>
       ) : (
         <form id={formId} onSubmit={submit} className="space-y-4">
           {!!a.error && (outcomeUnknown(a.error) ? (
             <Alert tone="warning" live="assertive" title="The organisation may have been created">
-              {unconfirmedReason(a.error)} It may have been created before then. The organisation list has been read again:
-              check it before trying again, so the organisation is not created twice. If it was created, its admin was
+              {unconfirmedReason(a.error)} It may have been created before then. Create again without changing anything: the
+              server recognises this attempt and never creates the organisation twice. If it was created, its admin was
               emailed their enrolment link.
             </Alert>
-          ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
+          ) : <Alert tone="critical" live="assertive">{retryRefusalText(a.error) ?? errText(a.error)}</Alert>)}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Organisation legal name" required className="sm:col-span-2"><TextInput value={f.legal_name} maxLength={200} onChange={set("legal_name")} /></Field>
             <Field label="First legal entity" required><TextInput value={f.entity_name} maxLength={200} onChange={set("entity_name")} /></Field>

@@ -100,6 +100,29 @@ class IdempotencyRecord(Base):
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
 
 
+class PlatformRetryRecord(Base):
+    """SA5 BE-04 (decision A13, migration 0022): an Idempotency-Key a Super Admin sent with one of the four organisation
+    registry writes. Platform scope, not tenant scope: an organisation being created has no tenant yet. Unique per
+    operation, principal and key, so another principal's key never answers with this one's result. It holds the request
+    fingerprint, the result reference (the organisation) and the original status code, never a response body or a
+    credential (A13 fields 5 and 12). Reachable only under the signed ``platform_retry`` capability, and only the rows
+    of the principal the context names (migration 0022)."""
+    __tablename__ = "platform_registry_retry"
+    __table_args__ = (UniqueConstraint("operation_code", "principal_id", "idempotency_key",
+                                       name="uq_platform_registry_retry_key"),
+                      CheckConstraint("response_status BETWEEN 200 AND 299", name="ck_platform_registry_retry_status"),
+                      CheckConstraint("expires_at > created_at", name="ck_platform_registry_retry_expiry"))
+    id: Mapped[str] = _id()
+    operation_code: Mapped[str] = mapped_column(String(64))
+    principal_id: Mapped[str] = mapped_column(String(36))
+    idempotency_key: Mapped[str] = mapped_column(String(200))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    result_ref: Mapped[str] = mapped_column(String(64))
+    response_status: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+
+
 class AuditEvent(Base):
     """State-transition audit (NFR-010)."""
     __tablename__ = "platform_audit_event"

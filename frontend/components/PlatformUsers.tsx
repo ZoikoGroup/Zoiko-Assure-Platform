@@ -5,10 +5,14 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import { ArrowRight, Building2, Info, KeyRound, Search, ShieldCheck, UserRound, Users } from "lucide-react";
-import { useApi } from "@/lib/api";
+import { ArrowRight, Building2, Info, KeyRound, Search, ShieldCheck, UserCheck, UserRound, UserX, Users } from "lucide-react";
+import { api, useApi } from "@/lib/api";
 import { useAuth, type Me } from "@/lib/actor";
-import { matchesAdminSearch, readUsersTab, type UsersTab } from "@/lib/platformAdmin";
+import {
+  accountChangePath, accountStatus, accountTarget, matchesAdminSearch, readUsersTab, staffAccountChangeable, staffAccountStatus,
+  type AccountStatus, type UsersTab,
+} from "@/lib/platformAdmin";
+import { AccountStatusBadge, ChangeAccountStatus } from "./AccountStatus";
 import { registryFigures } from "@/lib/registryFigures";
 import { ROLE_CODES, roleAbout, roleLabel } from "@/lib/roles";
 import {
@@ -32,8 +36,10 @@ import { YourSessions, type Session } from "./your-access/Sessions";
      GET /actors (this role is served only Zoiko staff accounts, tenant_id null), and GET /platform/organisations through
      the shared registry snapshot (components/RegistrySnapshot.tsx, SA4 · FE-04: read once for every Super Admin screen).
    Each tab reads its data the first time it is opened and keeps it while the page is open, so switching tabs never
-   repeats a request; every registry read is an audit record. The one write is ending one of your own sessions
-   (POST /sessions/{id}/revoke). The role registry, role assignments, other people's effective access and sessions
+   repeats a request; every registry read is an audit record. The writes are ending one of your own sessions
+   (POST /sessions/{id}/revoke) and deactivating or reactivating another Zoiko staff account (SA5 BE-02:
+   POST /platform/principals/{id}/deactivate or /reactivate, with a security-key confirmation; components/AccountStatus.tsx).
+   The role registry, role assignments, other people's effective access and sessions
    are organisation-administrator reads: this role is refused them (and every refusal is audited), so none is made.
    The open tab is part of the address (?tab=staff|admins|roles; none for Your Access, lib/platformAdmin.ts), so a tab
    can be linked to and Back returns to it; the page that renders this view needs a Suspense boundary for that. */
@@ -52,10 +58,16 @@ const tabItems = TABS.map(({ value, label, short, icon: Icon }) => ({
   label: <><Icon size={15} aria-hidden className="hidden shrink-0 sm:block" /><span className="sm:hidden">{short}</span><span className="hidden sm:inline">{label}</span></>,
 }));
 
-/** A Zoiko staff account from GET /actors. `roles` is the account's cached organisation-/platform-wide roles. */
+/** A Zoiko staff account from GET /actors. `roles` is the account's cached organisation-/platform-wide roles; `status` its
+ *  account status (SA5 BE-02: ACTIVE or DEACTIVATED). */
 type StaffRow = {
   actor_id: string; tenant_id: string | null; actor_type: string; display_name: string; email: string | null; roles: string[] | null;
-  authority_basis: string | null; tenant_name?: string;
+  authority_basis: string | null; tenant_name?: string; status?: string;
+};
+/** What POST /platform/principals/{id}/deactivate or /reactivate answers for a staff account (routers/platform.py
+ *  `_set_staff_status`). */
+type StaffAccountChange = {
+  principal_id: string; display_name: string; actor_type: string; tenant_id: null; status: string; sessions_revoked: number;
 };
 
 /* -------------------------------------------------------------------------------------------------- role catalogue */
@@ -163,7 +175,8 @@ export function PlatformUsers() {
           )}
           {tab === "staff" && (
             <StaffTab me={me} staff={staff} filters={{ q: staffQ, type: staffType, role: staffRole }}
-              onFilters={(f) => { setStaffQ(f.q); setStaffType(f.type); setStaffRole(f.role); }} />
+              onFilters={(f) => { setStaffQ(f.q); setStaffType(f.type); setStaffRole(f.role); }}
+              onStatus={(id, status) => staff.setData((rows) => rows && rows.map((r) => (r.actor_id === id ? { ...r, status } : r)))} />
           )}
           {tab === "admins" && <OrganisationAdmins registry={registry} stamp={<RegistryReadStamp snapshot={snapshot} />} />}
           {tab === "roles" && <RolesTab />}
@@ -185,20 +198,34 @@ const STAFF_SORTS: { key: StaffSort; label: string; sortValue: (r: StaffRow) => 
   { key: "role", label: "Platform role", sortValue: (r) => roleLabel(r.roles?.[0] ?? "").toLocaleLowerCase() },
 ];
 
-function StaffTab({ me, staff, filters, onFilters }: { me: Me; staff: Loaded<StaffRow[]>; filters: StaffFilters; onFilters: (f: StaffFilters) => void }) {
+function StaffTab({ me, staff, filters, onFilters, onStatus }: {
+  me: Me; staff: Loaded<StaffRow[]>; filters: StaffFilters; onFilters: (f: StaffFilters) => void;
+  onStatus: (actorId: string, status: AccountStatus) => void;
+}) {
   const [text, setText] = useState(filters.q);
-  const [selected, setSelected] = useState<StaffRow | null>(null);
+  // The open Details drawer follows the row as the list holds it, so a status change shows there too.
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The account being deactivated or reactivated (SA5 BE-02), while its dialog is open, and what the last change did.
+  const [changing, setChanging] = useState<StaffRow | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const rows = useMemo(() => staff.data ?? [], [staff.data]);
+  const selected = selectedId ? rows.find((r) => r.actor_id === selectedId) ?? null : null;
   const { sorted, sort, toggle } = useSortedRows(rows, STAFF_SORTS);
   const dir = (k: StaffSort) => (sort?.key === k ? sort.dir : null);
   const filtering = !!(filters.q || filters.type || filters.role);
   const clear = () => { setText(""); onFilters({ q: "", type: "", role: "" }); };
+  // The dialog opens on its own, never over the Details drawer: the drawer closes first.
+  const change = (r: StaffRow) => { setNotice(null); setSelectedId(null); setChanging(r); };
+  const action = (r: StaffRow) => staffAccountChangeable(r, me.actor_id) ? <StaffAccountAction row={r} onChange={change} /> : null;
   return (
     <div className="space-y-6">
       <Alert tone="info" title="Platform roles are not assigned here">
         Zoiko staff belong to no customer organisation. Their roles are provisioned by the server (the one-time bootstrap or the demo seed); no
-        API grants them, so this list is read-only.
+        API grants them. You can deactivate or reactivate another staff account that signs in; never your own.
       </Alert>
+      {/* Always present, so the outcome is announced when it is written; the visible copy below can be dismissed. */}
+      <p role="status" aria-live="polite" className="sr-only">{notice ?? ""}</p>
+      {notice && <Alert tone="verified" onDismiss={() => setNotice(null)}>{notice}</Alert>}
       <RegistrySection title="Zoiko staff accounts" description="Platform and content-operations accounts. Only HUMAN accounts can sign in."
         aside={staff.data && <p className="type-caption text-fg-muted" aria-live="polite">{count(rows.length, "account")}{filtering ? " match" : ""}</p>}>
         <form role="search" aria-label="Filter staff accounts" className="flex flex-col gap-3 md:flex-row md:items-center"
@@ -234,27 +261,34 @@ function StaffTab({ me, staff, filters, onFilters }: { me: Me; staff: Loaded<Sta
                       <article aria-label={r.display_name} className="rounded-card border border-line bg-surface-card p-4 shadow-card">
                         <div className="flex items-start justify-between gap-3">
                           <StaffName row={r} you={r.actor_id === me.actor_id} />
-                          <code className="shrink-0 rounded-chip border border-line bg-fg/5 px-1.5 type-code text-fg-secondary">{r.actor_type}</code>
+                          <span className="flex shrink-0 flex-col items-end gap-1.5">
+                            <code className="rounded-chip border border-line bg-fg/5 px-1.5 type-code text-fg-secondary">{r.actor_type}</code>
+                            <AccountStatusBadge status={r.status} size="sm" />
+                          </span>
                         </div>
                         <div className="mt-3"><StaffRoles row={r} /></div>
                         <div className="mt-3 flex flex-wrap items-end justify-between gap-3">
                           <p className="min-w-0 type-caption text-fg-muted">Authority basis: <span className="text-fg-secondary">{r.authority_basis ?? "—"}</span></p>
-                          <Button size="sm" variant="secondary" onClick={() => setSelected(r)}>Details<span className="sr-only"> for {r.display_name}</span></Button>
+                          <span className="flex flex-wrap gap-2">
+                            {action(r)}
+                            <Button size="sm" variant="secondary" onClick={() => setSelectedId(r.actor_id)}>Details<span className="sr-only"> for {r.display_name}</span></Button>
+                          </span>
                         </div>
                       </article>
                     </li>
                   ))}
                 </ul>
                 <div className="hidden xl:block">
-                  <Table caption="Zoiko staff accounts. The Name, Email, Type and Platform role column headings sort the list." minWidth="40rem">
+                  <Table caption="Zoiko staff accounts. The Name, Email, Type and Platform role column headings sort the list." minWidth="44rem">
                     <THead>
                       <tr>
                         <Th sort={dir("name")} onSort={() => toggle("name")}>Name</Th>
                         <Th sort={dir("email")} onSort={() => toggle("email")}>Email</Th>
                         <Th sort={dir("type")} onSort={() => toggle("type")}>Type</Th>
+                        <Th>Account</Th>
                         <Th sort={dir("role")} onSort={() => toggle("role")}>Platform role</Th>
                         <Th>Authority basis</Th>
-                        <Th><span className="sr-only">Details</span></Th>
+                        <Th><span className="sr-only">Actions</span></Th>
                       </tr>
                     </THead>
                     <TBody>
@@ -263,9 +297,15 @@ function StaffTab({ me, staff, filters, onFilters }: { me: Me; staff: Loaded<Sta
                           <Td className="align-top"><StaffName row={r} you={r.actor_id === me.actor_id} hideEmail /></Td>
                           <Td className="align-top"><span className="break-words type-code"><Email value={r.email} /></span></Td>
                           <Td className="align-top"><code className="type-code">{r.actor_type}</code></Td>
+                          <Td className="align-top"><AccountStatusBadge status={r.status} size="sm" /></Td>
                           <Td className="align-top"><StaffRoles row={r} /></Td>
                           <Td className="align-top text-fg-secondary">{r.authority_basis ?? "—"}</Td>
-                          <Td className="align-top text-right"><Button size="sm" variant="secondary" onClick={() => setSelected(r)}>Details<span className="sr-only"> for {r.display_name}</span></Button></Td>
+                          <Td className="align-top text-right">
+                            <span className="inline-flex flex-wrap justify-end gap-2">
+                              {action(r)}
+                              <Button size="sm" variant="secondary" onClick={() => setSelectedId(r.actor_id)}>Details<span className="sr-only"> for {r.display_name}</span></Button>
+                            </span>
+                          </Td>
                         </Tr>
                       ))}
                     </TBody>
@@ -275,8 +315,54 @@ function StaffTab({ me, staff, filters, onFilters }: { me: Me; staff: Loaded<Sta
             )}
         </div>
       </RegistrySection>
-      {selected && <StaffDetail row={selected} you={selected.actor_id === me.actor_id} onClose={() => setSelected(null)} />}
+      {selected && <StaffDetail row={selected} ownId={me.actor_id} onClose={() => setSelectedId(null)} onChange={change} />}
+      {changing && <StaffAccount row={changing} onStatus={onStatus} onDone={setNotice} onClose={() => setChanging(null)} />}
     </div>
+  );
+}
+
+/** Deactivate or Reactivate, for an account the Super Admin may change (staffAccountChangeable). */
+function StaffAccountAction({ row, onChange }: { row: StaffRow; onChange: (r: StaffRow) => void }) {
+  const active = accountStatus(row.status) === "ACTIVE";
+  return (
+    <Button size="sm" variant="secondary" icon={active ? UserX : UserCheck} onClick={() => onChange(row)}
+      aria-label={`${active ? "Deactivate" : "Reactivate"} ${row.display_name}'s account`}>
+      {active ? "Deactivate" : "Reactivate"}
+    </Button>
+  );
+}
+
+/** Deactivate or reactivate one Zoiko staff account (SA5 BE-02: POST /platform/principals/{id}/deactivate or /reactivate
+ *  {reason}; routers/platform.py `_set_staff_status`). Never the Super Admin's own (the row offers no change for it, and
+ *  the server refuses it with 403). The answer is the account's new status and how many sessions ended, which the list
+ *  takes. A change whose outcome is in doubt is checked by one fresh read of the staff directory (GET /actors, which writes
+ *  no audit record), and the list takes the status read. Recorded as a platform record (no organisation). */
+function StaffAccount({ row, onStatus, onDone, onClose }: {
+  row: StaffRow; onStatus: (actorId: string, status: AccountStatus) => void; onDone: (message: string) => void; onClose: () => void;
+}) {
+  const target = accountTarget(accountStatus(row.status) ?? "ACTIVE");  // offered only for a known status
+  const deactivating = target === "DEACTIVATED";
+  const name = row.display_name;
+  const state = deactivating ? "deactivated" : "active";
+  const recorded = "the platform audit trail";
+  return (
+    <ChangeAccountStatus<StaffAccountChange>
+      name={name} target={target} recordedIn={recorded}
+      send={(reason) => api<StaffAccountChange>(accountChangePath(row.actor_id, target), { method: "POST", json: { reason } })}
+      onSaved={(r) => onStatus(r.principal_id, accountStatus(r.status) ?? target)}
+      recheck={async () => {
+        const now = staffAccountStatus(await api<unknown>("/actors", { fresh: true }), row.actor_id);
+        if (now) onStatus(row.actor_id, now);
+        return now === target;
+      }}
+      messages={{
+        saved: (r) => deactivating
+          ? `${name}'s account is deactivated. ${r.sessions_revoked === 0 ? "They had no active session." : `${r.sessions_revoked} active session${r.sessions_revoked === 1 ? " was" : "s were"} ended.`} They cannot sign in until it is reactivated. The change and your reason are recorded in ${recorded}.`
+          : `${name}'s account is active again, so they can sign in. The change and your reason are recorded in ${recorded}.`,
+        already: `${name}'s account was already ${state}: an earlier attempt or another Super Admin had changed it. The list now shows its current status; nothing more was changed.`,
+        recovered: `The connection failed before the server answered, but the staff directory read again shows ${name}'s account is ${state}. The change is recorded in ${recorded}.`,
+      }}
+      onDone={onDone} onClose={onClose} />
   );
 }
 
@@ -307,19 +393,36 @@ function StaffRoles({ row }: { row: StaffRow }) {
   );
 }
 
-/** One staff account, read-only, from the row already loaded: no further request. */
-function StaffDetail({ row, you, onClose }: { row: StaffRow; you: boolean; onClose: () => void }) {
+/** One staff account, from the row already loaded: no further request. Deactivate or Reactivate (SA5 BE-02) is offered
+ *  where the Super Admin may change the account; otherwise the drawer says why not. */
+function StaffDetail({ row, ownId, onClose, onChange }: { row: StaffRow; ownId: string; onClose: () => void; onChange: (r: StaffRow) => void }) {
+  const you = row.actor_id === ownId;
+  const known = accountStatus(row.status);
+  const why = staffAccountChangeable(row, ownId) ? null
+    : you ? "This is your own account. Another Super Admin can deactivate it; you cannot."
+    : !known ? "The account's status was not reported, so no change is offered."
+    : `Only accounts that sign in (HUMAN or EXTERNAL_AUDITOR) are deactivated or reactivated; this is a ${row.actor_type} account.`;
   return (
     <Drawer open onClose={onClose} title={row.display_name} width="max-w-xl">
       <div className="space-y-5">
         <DescriptionList columns={2} items={[
           ["Email", <span key="e" className="break-words type-code"><Email value={row.email} /></span>],
           ["Principal type", <code key="t" className="type-code">{row.actor_type}</code>],
+          ["Account status", <AccountStatusBadge key="s" status={row.status} />],
           ["Account ID", <code key="i" className="break-all type-code">{row.actor_id}</code>],
           ["Authority basis", row.authority_basis ?? "—"],
           ["Workspace", "Zoiko platform operations · not a member of any customer organisation"],
           ["This account", you ? "Yours" : "Another Zoiko staff account"],
         ]} />
+        <section aria-labelledby="pu-detail-account" className="space-y-2">
+          <h3 id="pu-detail-account" className="type-secondary font-semibold text-fg">Account</h3>
+          <p className="type-caption text-fg-secondary">
+            {known === "DEACTIVATED"
+              ? "Deactivated: this account cannot sign in, and its sessions were ended when it was deactivated."
+              : known === "ACTIVE" ? "Active: this account can sign in." : "Status not reported."}
+          </p>
+          {why ? <p className="type-caption text-fg-muted">{why}</p> : <StaffAccountAction row={row} onChange={onChange} />}
+        </section>
         <section aria-labelledby="pu-detail-roles">
           <h3 id="pu-detail-roles" className="mb-2 type-secondary font-semibold text-fg">Platform roles</h3>
           <StaffRoles row={row} />
@@ -365,7 +468,7 @@ function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[
           value={registry.data ? figures.activeWithoutAdmin : "—"} hint={registry.data ? "Listed in the Action Queue as Action required" : undefined} /></li>
       </ul>
       <RegistrySection title="Organisation Admins by organisation"
-        description="From the organisation registry, read once for every Super Admin screen and again when you select Refresh; each registry read is recorded in the platform audit trail. To appoint an Organisation Admin, open the organisation."
+        description="From the organisation registry, read once for every Super Admin screen and again when you select Refresh; each registry read is recorded in the platform audit trail. To appoint, remove, deactivate or reactivate an Organisation Admin, open the organisation."
         aside={registry.data && (
           <p className="type-caption text-fg-muted" aria-live="polite">
             {searching ? `${count(matching.length, "organisation")} match, of ${orgs.length}` : count(orgs.length, "organisation")}
@@ -457,7 +560,10 @@ function AdminList({ org, flag }: { org: RegistryOrg; flag: boolean }) {
       <ul className="mt-1 space-y-1.5">
         {org.admins.map((a) => (
           <li key={a.actor_id} className="min-w-0">
-            <p className="break-words type-secondary text-fg">{a.display_name}</p>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <p className="min-w-0 break-words type-secondary text-fg">{a.display_name}</p>
+              <AccountStatusBadge status={a.status} size="sm" />
+            </div>
             <p className="break-words type-code text-fg-muted"><Email value={a.email} /></p>
           </li>
         ))}

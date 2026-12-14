@@ -337,13 +337,14 @@ def end_sessions(db: Session, principal_id: str) -> int:
 
 
 def set_account_status(db: Session, principal: Actor, status: str, *, actor: Actor, tenant_id: str | None, reason: str,
-                       authority: list[str]) -> int:
+                       authority: list[str], session: str | None = None) -> int:
     """Deactivate or reactivate `principal` (SA1 BE-02), already authorised, scoped and row-locked by the caller.
 
     Deactivation revokes every session at once; sign-in and every request refuse the account from then on (app/auth.py,
     app/security.py). Reactivation restores the status only: no session comes back, and role assignments are untouched
     either way (deactivation never closed them). Audited as ``account.deactivated`` / ``account.reactivated`` under the
-    principal's organisation. Returns the number of sessions revoked."""
+    principal's organisation (`tenant_id`; None for platform staff), naming the caller's `session` when given
+    (routers/platform.py). Returns the number of sessions revoked."""
     prior = principal.status
     if prior == status:
         raise HTTPException(409, f"Account is already {status}")
@@ -355,7 +356,8 @@ def set_account_status(db: Session, principal: Actor, status: str, *, actor: Act
     audit(db, action="account.deactivated" if status == ACCOUNT_DEACTIVATED else "account.reactivated",
           object_type="Actor", object_id=principal.actor_id, actor=actor, tenant_id=tenant_id, prior=prior, new=status,
           reason=(reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else "")
-                  + (f"; authority {','.join(authority)}" if authority else ""))[:2000])
+                  + (f"; authority {','.join(authority)}" if authority else "")
+                  + (f"; session {session}" if session else ""))[:2000])
     return revoked
 
 

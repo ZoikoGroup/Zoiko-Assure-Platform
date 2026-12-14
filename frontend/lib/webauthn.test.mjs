@@ -203,8 +203,9 @@ test("the refusal's code is the one security.py sends, and only after the permis
 });
 
 test("both option endpoints answer {challenge_id, expires_at, public_key} in py_webauthn's JSON form", () => {
+  // The answer may pass through utc_instants() (instants serialised as UTC, platform.py); its keys are what the dialog reads.
   for (const marker of ['@router.post("/webauthn/registration/options")', '@router.post("/step-up/options")']) {
-    assert.match(block(STEP_UP, marker), /(return|out =) \{"challenge_id": ch\.challenge_id, "expires_at": ch\.expires_at, "public_key": options_to_json_dict\(opts\)\}/, marker);
+    assert.match(block(STEP_UP, marker), /(return|out =) (utc_instants\()?\{"challenge_id": ch\.challenge_id, "expires_at": ch\.expires_at,\s+"public_key": options_to_json_dict\(opts\)\}/, marker);
   }
   const reg = block(STEP_UP, '@router.post("/webauthn/registration/options")');
   assert.match(reg, /attestation=AttestationConveyancePreference\.NONE/, "the dialog's default attestation (none) is the server's");
@@ -262,7 +263,10 @@ test("the status and step-up answers carry the fields the dialog reads", () => {
   const status = block(STEP_UP, '@router.get("/step-up")');
   const fields = [...keysOf(block(STEP_UP, "def _status(")), ...keysOf(status)];
   for (const k of tsKeys("StepUpStatus")) assert.ok(fields.includes(k), `GET /auth/step-up gives ${k}`);
-  const result = keysOf(block(STEP_UP, '@router.post("/step-up")').slice(block(STEP_UP, '@router.post("/step-up")').lastIndexOf("return {")));
+  const confirm = block(STEP_UP, '@router.post("/step-up")');
+  const answer = confirm.slice(Math.max(confirm.lastIndexOf("return {"), confirm.lastIndexOf("return utc_instants({")));
+  assert.ok(answer.startsWith("return"), "POST /auth/step-up returns an object literal");
+  const result = keysOf(answer);
   assert.deepEqual(result.sort(), tsKeys("StepUpResult").sort(), "POST /auth/step-up gives exactly StepUpResult");
   assert.match(block(STEP_UP, '@router.post("/step-up")'), /new = AuthSession\([\s\S]*?expires_at=old\.expires_at/, "the new session keeps the old one's expiry (adoptSession)");
 });

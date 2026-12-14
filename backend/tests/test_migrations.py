@@ -116,6 +116,7 @@ POST_BASELINE_TABLES = {
     "auth_identity": "0018",
     "auth_federation_flow": "0018",
     "org_admin_appointment": "0020",
+    "platform_registry_retry": "0022",
 }
 # Constraints that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
 POST_BASELINE_CONSTRAINTS = {

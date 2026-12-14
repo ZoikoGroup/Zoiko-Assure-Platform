@@ -32,6 +32,7 @@ ROLE_REGISTRY = ("iam_role_assignment", "iam_role_assignment_event")  # migratio
 # principal writes it or reads and writes its history.
 GLOBAL_REGISTRY = ("integration_connector_definition", "integration_connector_certification_event",
                    "integration_extraction_contract_version", "integration_mapping_contract_version")  # + 0013
+PLATFORM_RETRY = ("platform_registry_retry",)  # migration 0022 (SA5 BE-04): platform scope, no tenant
 PG_USER, PG_EMAIL = "t2-pg-user", "t2.pg.user@test.example"
 DAT13_ROLES = ("assure_table_owner", "assure_migrator", "assure_app_rw", "assure_app_ro", "assure_outbox_publisher",
                "assure_catalog_loader", "assure_analytics_ro", "assure_breakglass_admin")
@@ -308,7 +309,7 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
     # 42 + 6 Stage 3c governance event tables + 2 Stage 4b role registry tables + the 0011 authority grant event table
     # + the 0020 Organisation Admin appointment requests (security review D1)
     assert len(tenant_tables) == 52
-    for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY):
+    for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY) | set(PLATFORM_RETRY):
         assert flags[t] == (True, True), t  # RLS enabled and forced (DAT-REQ-003, TEN-REQ-022)
     by_table: dict[str, set] = {}
     for table, name, cmd, roles, qual, check in policies:
@@ -319,7 +320,9 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         if name == "migrator_all":
             assert roles == "{assure_migrator}", table
         assert "app.tenant_id" not in qual + check and "current_setting" not in qual + check, table
-    assert set(by_table) == tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY)
+    assert set(by_table) == tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY) | set(PLATFORM_RETRY)
+    # + 0022 (SA5 BE-04): the Super Admin's own registry-write keys, under the signed capability, own rows only
+    assert by_table["platform_registry_retry"] == {("retry_owner", "ALL"), ("migrator_all", "ALL")}
     assert by_table["integration_connector_definition"] == {("registry_read", "SELECT"), ("registry_platform_update", "UPDATE"),
                                                          ("migrator_all", "ALL")}  # no runtime INSERT (R039-03)
     assert by_table["integration_connector_certification_event"] == {("registry_history_read", "SELECT"),
@@ -336,7 +339,8 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         assert {("tenant_isolation", "ALL"), ("migrator_all", "ALL"), ("platform_rows_select", "SELECT"),
                 ("platform_rows_insert", "INSERT")} <= by_table[t], t
     assert by_table["org_actor"] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
-                                     ("platform_actors", "SELECT"), ("identity_lookup", "SELECT")}
+                                     ("platform_actors", "SELECT"), ("identity_lookup", "SELECT"),
+                                     ("platform_account_status", "UPDATE")}  # + 0021 (SA5 BE-02 staff accounts)
     assert by_table["auth_session"] == {("auth_access", "ALL"), ("migrator_all", "ALL"), ("session_self", "SELECT"),
                                         ("session_self_lock", "UPDATE")}
     for t in ("auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge", "auth_enrolment_code",

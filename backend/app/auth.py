@@ -21,7 +21,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -74,13 +74,18 @@ def generate_password() -> str:
             return pw
 
 
-def tenant_status(db: Session, actor: Actor) -> str | None:
+def tenant_status(db: Session, actor: Actor, *, lock: bool = False) -> str | None:
     """The actor's organisation status (models.py ORG_*), or None for platform staff, who have no organisation. An
     organisation the actor's scope cannot read counts as missing (""). Callers stamp the actor's tenant scope first
-    (org_tenant is tenant-scoped under RLS)."""
+    (org_tenant is tenant-scoped under RLS).
+
+    `lock` (sign-in): the organisation row is read FOR SHARE (PostgreSQL) and stays locked until this transaction ends.
+    A suspension updates that row before it revokes the organisation's sessions (routers/platform.py set_status), so
+    the two run one after the other: a sign-in that waited sees SUSPENDED, and a suspension that waited revokes the
+    session the sign-in created."""
     if not actor.tenant_id:
         return None
-    t = db.get(Tenant, actor.tenant_id)
+    t = db.get(Tenant, actor.tenant_id, with_for_update={"read": True} if lock else None, populate_existing=lock)
     return t.status if t is not None else ""
 
 
@@ -286,9 +291,13 @@ def _login_failed(db: Session, reason_class: str, *, actor: Actor | None = None,
 # Every endpoint here reads or writes the identity tables, so each runs under the signed `auth` capability; nothing
 # else in the API holds it (migration 0007).
 @router.post("/login")
-def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     with capability(db, "auth"):
-        return _login(body, request, db)
+        out = _login(body, request, db)
+    # The answer carries the new session's bearer token: no browser or proxy cache keeps it, as for the step-up answer
+    # and the recovery code (app/step_up.py).
+    response.headers["Cache-Control"] = "no-store"
+    return out
 
 
 def _login(body: LoginIn, request: Request, db: Session):
@@ -327,7 +336,7 @@ def _login(body: LoginIn, request: Request, db: Session):
             cred.locked_until, cred.failed_attempts = now + timedelta(minutes=LOCK_MINUTES), 0
         raise _login_failed(db, "BAD_PASSWORD", actor=actor, locked=locked)
     cred.failed_attempts, cred.locked_until = 0, None
-    status = tenant_status(db, actor)
+    status = tenant_status(db, actor, lock=True)  # serialised with a suspension of the organisation (tenant_status)
     if not tenant_signin_allowed(db, actor):
         audit(db, action="auth.login_refused_rejected" if status == ORG_REJECTED else "auth.login_refused_suspended",
               object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id)

@@ -183,8 +183,8 @@ def test_s3_the_first_super_admin_enrols_with_the_operator_code_then_steps_up_an
     assert issued[0][0] is None and issued[0][3] == "FIRST_KEY"  # the operator, not a principal
     assert issued[0][4].startswith(f"code {row.code_id}; issued by operator Alice Operator; valid 30 minutes; ")
     enrolled = _audit("auth.mfa_enrolled", sa["id"])[0][4]
-    assert enrolled == (f"credential {r.json()['id']} (YubiKey 5C); authorised by first-key code {row.code_id}; "
-                        f"session {sid}")
+    assert enrolled == (f"credential {r.json()['id']} (label 'YubiKey 5C'); authorised by first-key code "
+                        f"{row.code_id}; session {sid}")
 
 
 # ================================================================================= S4 / S5 / S6: code lifetime and scope
@@ -344,7 +344,7 @@ def test_s8_a_key_is_revoked_only_with_another_and_never_the_last(client):
     assert _step_up(client, who, first).status_code == 400  # the revoked key no longer steps up
     [(actor, _, prior, new, reason)] = _audit("auth.mfa_revoked", who["id"])
     assert (actor, prior, new) == (who["id"], "WEBAUTHN", "REVOKED")
-    assert reason == (f"credential {k1.id} (Primary) revoked; authorised by credential {k2.id}; session {sid}; "
+    assert reason == (f"credential {k1.id} (label 'Primary') revoked; authorised by credential {k2.id}; session {sid}; "
                       f"1 other session(s) ended; Left on a train")
     # the last key stays: a lost last key is replaced through recovery
     r = client.post(f"/api/auth/webauthn/credentials/{k2.id}/revocation/options", headers=who["headers"])
