@@ -26,6 +26,7 @@ from platform_helpers import super_admin
 BACKEND = Path(__file__).resolve().parent.parent
 PLACEHOLDER = "not-a-real-password"
 UNREACHABLE = f"postgresql+psycopg://assure_app:{PLACEHOLDER}@127.0.0.1:1/za_unreachable"  # nothing listens on port 1
+UNREACHABLE_ADMIN = f"postgresql+psycopg://assure:{PLACEHOLDER}@127.0.0.1:1/za_unreachable"  # a migration-role URL
 NO_ADMIN_URL = "ERROR DATABASE_ADMIN_URL (the migration role) is not set"
 
 
@@ -70,8 +71,7 @@ import app.main, app.step_up, app.enrolment  # the API imports app.enrolment (st
 from app import db
 print("operator tool:", db.ADMIN_TOOL, os.environ.get("ZA_ADMIN_TOOL"), "| admin engine:", db.admin_engine)
 env = Path(sys.argv[1])
-env.write_text("DATABASE_ADMIN_URL=postgresql+psycopg://assure:x@127.0.0.1:1/x\\nZA_PROBE_SETTING=loaded\\n",
-               encoding="utf-8")
+env.write_text(f"DATABASE_ADMIN_URL={sys.argv[2]}\\nZA_PROBE_SETTING=loaded\\n", encoding="utf-8")
 db._load_dotenv(env)  # an API process whose .env holds the migration URL, as on a workstation
 print("admin URL from .env:", os.environ.get("DATABASE_ADMIN_URL"), "| other setting:", os.environ.get("ZA_PROBE_SETTING"))
 """
@@ -80,10 +80,11 @@ print("admin URL from .env:", os.environ.get("DATABASE_ADMIN_URL"), "| other set
 def test_importing_the_api_does_not_enable_the_migration_role(tmp_path):
     """The flag is set only when app.enrolment runs as __main__. Importing the API, which imports app.enrolment through
     app.step_up, leaves it off: the API holds no migration engine and skips DATABASE_ADMIN_URL in a .env file."""
-    r = _python(["-c", API_IMPORT, str(tmp_path / "probe.env")], tmp_path, DATABASE_URL=UNREACHABLE)
+    r = _python(["-c", API_IMPORT, str(tmp_path / "probe.env"), UNREACHABLE_ADMIN], tmp_path, DATABASE_URL=UNREACHABLE)
     assert r.returncode == 0, r.stderr
     assert "operator tool: False None | admin engine: None" in r.stdout
     assert "admin URL from .env: None | other setting: loaded" in r.stdout
+    assert PLACEHOLDER not in r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("args", [
