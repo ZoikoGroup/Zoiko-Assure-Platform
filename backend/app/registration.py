@@ -29,6 +29,10 @@ Journey (frontend: /register, /verify-email, /login, /approval-status, /forgot-p
 Password reset (``/auth/password-reset/request`` and ``/confirm``) is for organisation accounts. Zoiko platform
 accounts (no organisation, e.g. the Super Admin) keep their operator-controlled recovery and are never emailed a link.
 
+Administrator enrolment (security review D1, migration 0020): an Organisation Admin appointed by the Super Admin gets
+no password from anyone. Their account is created without one and a single-use ADMIN_ENROLMENT link (72 hours; only its
+SHA-256 stored) is emailed to their own address; ``POST /auth/admin-enrolment/confirm`` sets their first password.
+
 Switches: ``ZA_SELF_REGISTRATION=0`` turns registration, verification and onboarding off (sign-in and reset are
 unaffected). Links in
 emails point at ``ZA_APP_URL`` (the frontend, default http://localhost:5173); outside development and test it must be
@@ -68,6 +72,7 @@ router = APIRouter(prefix="/auth")
 VERIFY_TTL = timedelta(hours=24)
 ONBOARDING_TTL = timedelta(hours=1)
 RESET_TTL = timedelta(minutes=30)
+ADMIN_ENROLMENT_TTL = timedelta(hours=72)  # an appointed Organisation Admin's link to set their first password
 EMAILS_PER_HOUR = 5          # verification links per registration
 RESETS_PER_HOUR = 3          # reset links per account
 LOCAL_ENVIRONMENTS = frozenset({"development", "test"})
@@ -213,6 +218,72 @@ def notify_review_outcome(tasks: BackgroundTasks, organisation: str, admins: lis
     for a in admins:
         if a.get("email"):
             _send_later(tasks, _review_outcome_email(a["email"], a.get("display_name") or "", organisation, approved))
+
+
+def _admin_enrolment_email(to: str, name: str, organisation: str, raw: str) -> mailer.Message:
+    link = f"{app_url()}/admin-enrolment?token={raw}"
+    hours = int(ADMIN_ENROLMENT_TTL.total_seconds() // 3600)
+    return mailer.Message(to=to, kind="admin_enrolment",
+                          subject=f"You are an Organisation Admin of {organisation} on Zoiko Assure", text=(
+        f"Hello {name},\n\n"
+        f"You have been appointed as an Organisation Admin of {organisation} on Zoiko Assure. Open the link below to "
+        f"choose your password and activate your account. It works once and expires in {hours} hours.\n\n"
+        f"{link}\n\n"
+        "Nobody at Zoiko Assure knows or will ask for your password. If you didn't expect this appointment, don't use "
+        "the link, and contact Zoiko Assure support.\n\n"
+        "Zoiko Assure"))
+
+
+APPOINTMENT_NOTICES = {
+    "REQUESTED": ("A new Organisation Admin is proposed for {org}",
+                  "A Zoiko Assure platform administrator has proposed appointing {who} as an Organisation Admin of "
+                  "{org}. The appointment takes effect only if a second, independent Zoiko Assure administrator "
+                  "approves it."),
+    "APPOINTED": ("A new Organisation Admin was appointed for {org}",
+                  "{who} has been appointed as an Organisation Admin of {org} on Zoiko Assure, and has been emailed a "
+                  "link to activate their account."),
+    "REJECTED": ("A proposed Organisation Admin for {org} was not appointed",
+                 "The proposal to appoint {who} as an Organisation Admin of {org} was declined. No account was "
+                 "created."),
+}
+
+
+def _appointment_notice_email(to: str, name: str, organisation: str, who: str, outcome: str) -> mailer.Message:
+    subject, body = APPOINTMENT_NOTICES[outcome]
+    return mailer.Message(to=to, kind=f"admin_appointment_{outcome.lower()}",
+                          subject=subject.format(org=organisation), text=(
+        f"Hello {name},\n\n"
+        f"{body.format(org=organisation, who=who)}\n\n"
+        "You are receiving this because you are an Organisation Admin of this organisation. If you don't recognise "
+        "this change, contact Zoiko Assure support at once.\n\n"
+        "Zoiko Assure"))
+
+
+def notify_owners_of_appointment(tasks: BackgroundTasks, organisation: str, owners: list[dict], who: str,
+                                 outcome: str) -> int:
+    """Email an organisation's active Organisation Admins about an appointment of another (`outcome`: REQUESTED,
+    APPOINTED or REJECTED), after the response. Returns how many were emailed (none when email is not configured)."""
+    if outcome not in APPOINTMENT_NOTICES or not mailer.deliverable():
+        return 0
+    sent = 0
+    for a in owners:
+        if a.get("email"):
+            _send_later(tasks, _appointment_notice_email(a["email"], a.get("display_name") or "", organisation, who,
+                                                         outcome))
+            sent += 1
+    return sent
+
+
+def send_admin_enrolment(db: Session, tasks: BackgroundTasks, actor: Actor, organisation: str) -> dict:
+    """Issue an appointed Organisation Admin's single-use enrolment link (only its SHA-256 is stored; earlier unused
+    links of the account stop working) and email it to the account's own address after the response. The link is never
+    returned to anyone else. Returns what may be shown to the Super Admin: where it went and when it expires."""
+    with capability(db, "auth"):
+        _retire_tokens(db, "ADMIN_ENROLMENT", actor_id=actor.actor_id)
+        raw = new_token(db, "ADMIN_ENROLMENT", ADMIN_ENROLMENT_TTL, actor_id=actor.actor_id)
+        expires = db.execute(select(AuthToken.expires_at).where(AuthToken.token_hash == token_hash(raw))).scalar()
+    _send_later(tasks, _admin_enrolment_email(actor.email, actor.display_name, organisation, raw))
+    return {"email": actor.email, "status": "LINK_SENT", "expires_at": expires}
 
 
 def _already_registered_email(to: str) -> mailer.Message:
@@ -785,6 +856,7 @@ def confirm_password_reset(body: ResetIn, request: Request, tasks: BackgroundTas
             cred.password_hash, cred.must_change, cred.updated_at = hash_password(body.new_password), False, now
             cred.failed_attempts, cred.locked_until = 0, None
         tok.used_at = now
+        _retire_tokens(db, "ADMIN_ENROLMENT", actor_id=actor.actor_id)  # the password is set: no enrolment link remains
         revoked = 0
         for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,
                                                       AuthSession.revoked_at.is_(None))).scalars():
@@ -795,6 +867,44 @@ def confirm_password_reset(body: ResetIn, request: Request, tasks: BackgroundTas
         if actor.email:
             _send_later(tasks, _password_changed_email(actor.email, actor.display_name))
     return {"status": "PASSWORD_RESET"}
+
+
+@router.post("/admin-enrolment/confirm")
+def confirm_admin_enrolment(body: ResetIn, request: Request, db: Session = Depends(get_db)):
+    """An appointed Organisation Admin activates their account with the single-use link emailed to them
+    (app/routers/platform.py) and chooses their first password. Nobody else ever knew a password for the account. The
+    link works once, only while it is unexpired and the account has no password yet, and only for an active account of
+    an organisation whose people may sign in; every refusal is the same TOKEN_INVALID. No session is started: the person
+    signs in. Audited as auth.admin_enrolment_completed."""
+    ratelimit.check(request, "admin-enrolment")
+    with capability(db, "auth"):
+        tok = _live_token(db, body.token, "ADMIN_ENROLMENT")
+        actor = db.get(Actor, tok.actor_id) if tok else None
+        if (tok is None or actor is None or actor.status != ACCOUNT_ACTIVE or not actor.tenant_id
+                or actor.actor_type not in INTERACTIVE_TYPES):
+            raise HTTPException(400, TOKEN_INVALID)
+        set_tenant_scope(db, actor.tenant_id)
+        if not tenant_signin_allowed(db, actor):
+            raise HTTPException(400, TOKEN_INVALID)
+        cred = db.get(AuthCredential, actor.actor_id, with_for_update=True)
+        now = _now()
+        if cred is not None:  # already activated (e.g. through a password reset): the link is spent, nothing changes
+            tok.used_at = now
+            db.commit()
+            raise HTTPException(400, TOKEN_INVALID)
+        if problem := _password_problem(body.new_password, (actor.email or "").lower()):
+            raise HTTPException(422, problem)
+        db.add(AuthCredential(actor_id=actor.actor_id, password_hash=hash_password(body.new_password),
+                              must_change=False, failed_attempts=0, updated_at=now))
+        tok.used_at = now
+        revoked = 0
+        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,
+                                                      AuthSession.revoked_at.is_(None))).scalars():
+            s.revoked_at, revoked = now, revoked + 1
+        audit(db, action="auth.admin_enrolment_completed", object_type="Actor", object_id=actor.actor_id, actor=actor,
+              tenant_id=actor.tenant_id, new="PASSWORD_SET", reason=f"enrolment link used; {revoked} session(s) revoked")
+        db.commit()
+        return {"status": "ENROLMENT_COMPLETE", "email": actor.email}
 
 
 @router.get("/options")

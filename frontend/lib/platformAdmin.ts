@@ -67,6 +67,11 @@ const KIND_BY_ACTION: Record<string, HistoryKind> = {
   "organisation.status_changed": "status",
   "organisation.admin_appointed": "admin",
   "organisation.admin_revoked": "admin",
+  // An appointment to an organisation that already has an active Organisation Admin is requested by one Super Admin and
+  // approved or rejected by another (security review D1).
+  "organisation.admin_appointment_requested": "admin",
+  "organisation.admin_appointment_approved": "admin",
+  "organisation.admin_appointment_rejected": "admin",
   "organisation.updated": "renamed",
   "organisation.created": "created",
   "account.bootstrap_created": "bootstrap",
@@ -179,11 +184,19 @@ export function filterRegistry<T extends { legal_name: string; status: string }>
   return orgs.filter((o) => (!f.status || o.status === f.status) && (!q || o.legal_name.toLowerCase().includes(q)));
 }
 
+/** What a record carries that a registry row does not: its administrative history and appointment requests, and what a
+ *  change says about itself (the enrolment link sent, the appointment requested). A one-time password is listed too,
+ *  although the server no longer sends one (security review D1), so none could ever enter the shared snapshot. */
+type RecordOnly = "admin_events" | "admin_appointments" | "admin_enrolment" | "appointment" | "initial_admin_password";
+
 /** A registry row from an organisation's record as a change returns it (routers/platform.py `_detail`): everything but
- *  its administrative history and any one-time password, which never enter the shared snapshot. */
-export function registryRow<T extends object>(record: T): Omit<T, "admin_events" | "initial_admin_password"> {
-  const { admin_events: _history, initial_admin_password: _password, ...row } = record as T & { admin_events?: unknown; initial_admin_password?: unknown };
-  return row as Omit<T, "admin_events" | "initial_admin_password">;
+ *  what only the record carries (RecordOnly), which never enters the shared snapshot. */
+export function registryRow<T extends object>(record: T): Omit<T, RecordOnly> {
+  const {
+    admin_events: _history, admin_appointments: _requests, admin_enrolment: _link, appointment: _requested,
+    initial_admin_password: _password, ...row
+  } = record as T & Partial<Record<RecordOnly, unknown>>;
+  return row as Omit<T, RecordOnly>;
 }
 
 /** The registry with `row` in it: the organisation's row replaced where it is, or a new one placed in the registry's

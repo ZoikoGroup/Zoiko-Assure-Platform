@@ -90,18 +90,38 @@ PLATFORM_READERS = ("manage_organisations", "certify_connectors")
 class Requirement:
     """What a protected action needs: one of `permissions`, a named HUMAN if `human`, a Zoiko platform principal
     (tenant_id NULL) if `platform`. `self_service`: any signed-in principal acting on its own identity only.
-    `step_up`: also a WebAuthn step-up of the request's own session within STEP_UP_MAX_AGE_SECONDS (SA1 BE-07)."""
+    `step_up`: also a fresh WebAuthn confirmation of this one action (SA1 BE-07 "every platform write requires
+    step-up"): an assertion from one of the caller's enrolled keys, answering a single-use PLATFORM_ACTION challenge that
+    was issued to this principal and this session for `step_up_action` on the target named by the request parameter
+    `step_up_subject` (None: the action has no target yet, e.g. creating an organisation), and for the SHA-256 digest
+    of this request's exact body, and that has not expired. It is presented in the X-Step-Up header and consumed in the
+    same transaction as the action (app/step_up.py consume_action_proof), so one confirmation authorises at most one
+    committed action, with exactly the values that were confirmed."""
     permissions: tuple[str, ...]
     human: bool = False
     platform: bool = False
     self_service: bool = False
     step_up: bool = False
+    step_up_action: str | None = None
+    step_up_subject: str | None = None
 
 
-# SA1 BE-07 "every platform write requires step-up within N minutes" (N is not set by SA1 or ZA-IAM-001, which asks for
-# "short validity", §05). Five minutes, pending ratification. Read from ZA_STEP_UP_MAX_AGE_SECONDS: anything but a whole
-# number of seconds, 1 or more, stops the API here with that variable named (app/webauthn_config.py).
+# How long a session counts as "stepped up" after POST /auth/step-up, as GET /auth/step-up reports it. Since migration
+# 0020 this no longer authorises any action by itself: a platform write needs a confirmation of that very action
+# (Requirement.step_up), and the session's step-up is the security-key half of a Super Admin's sign-in (auth.py
+# mfa_required). Read from ZA_STEP_UP_MAX_AGE_SECONDS: anything but a whole number of seconds, 1 or more, stops the API
+# here with that variable named (app/webauthn_config.py).
 STEP_UP_MAX_AGE_SECONDS = step_up_max_age_seconds()
+
+# Every action a route guard requires a WebAuthn confirmation for -> the request parameter that names its target (or
+# None). Filled by `authorize(step_up=...)` as the routers are imported; POST /auth/step-up/action-options issues
+# challenges for these actions only.
+STEP_UP_ACTIONS: dict[str, str | None] = {}
+# What the person is shown before their key confirms each of those actions: its name in words, and the request-body
+# fields whose values are confirmed, as (label, dotted path) pairs (app/step_up.py action_options). Filled by
+# `authorize(step_up=..., step_up_label=..., step_up_shows=...)`; every confirmed action must have an entry.
+STEP_UP_DISPLAY: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
+STEP_UP_HEADER = "X-Step-Up"
 
 
 def step_up_fresh_until(db: Session) -> datetime | None:
@@ -114,8 +134,18 @@ def step_up_fresh_until(db: Session) -> datetime | None:
     return None if at is None else ensure_utc(at) + timedelta(seconds=STEP_UP_MAX_AGE_SECONDS)
 
 
+def step_up_required(action: str, subject_id: str | None, *, error: str = "STEP_UP_REQUIRED",
+                     message: str | None = None) -> dict:
+    """The refusal of a platform write without a valid confirmation: what to confirm, so the client can ask for a
+    challenge for exactly this action and target (POST /api/auth/step-up/action-options) and send the request again
+    with the answer in the X-Step-Up header. Only a principal who holds the permission is ever told this."""
+    return {"error": error, "action": action, "subject_id": subject_id,
+            "message": message or "Confirm this action with your security key, then send it again."}
+
+
 STEP_UP_REQUIRED = {"error": "STEP_UP_REQUIRED",
-                    "message": "Confirm it is you with your security key (POST /api/auth/step-up), then try again."}
+                    "message": "Confirm this action with your security key (POST /api/auth/step-up/action-options), "
+                               "then send it again."}
 
 
 @dataclass(frozen=True)
@@ -144,6 +174,14 @@ class Ctx:
     route: str | None = None  # "METHOD /api/path/{template}" of the request; recorded with a refusal
     _grants: list | None = field(default=None, repr=False)
     authority: tuple[str, ...] = ()  # the role assignments that authorised this request (IAM-REQ-037)
+    # The request's X-Step-Up header (a WebAuthn confirmation of one action; Requirement.step_up), and the (action,
+    # subject) pairs a confirmation has already been consumed for in this request, so a service function that repeats
+    # the route's decision (e.g. revoke_org_admin) does not need a second one.
+    step_up_proof: str | None = field(default=None, repr=False)
+    # The raw bytes of the request body, read by the route guard of a confirmed action only (request_body): the
+    # confirmation must be for exactly these bytes. None outside an HTTP request: the empty body.
+    step_up_body: bytes | None = field(default=None, repr=False)
+    confirmed: set = field(default_factory=set, repr=False)
 
     @property
     def tenant(self) -> str:
@@ -217,11 +255,14 @@ class Ctx:
             needed = " or ".join(f"'{p}'" for p in req.permissions)
             raise self.deny("MISSING_PERMISSION", f"Actor {self.actor.display_name} lacks permission {needed}.")
         if req.step_up:
-            # Checked only once the principal holds the permission, so the refusal reveals nothing to anyone else.
-            until = step_up_fresh_until(self.db)
-            if until is None or until <= datetime.now(timezone.utc):
-                raise self.deny("STEP_UP_REQUIRED", f"Actor {self.actor.display_name} has no step-up within the last "
-                                f"{STEP_UP_MAX_AGE_SECONDS} seconds on this session.", public=STEP_UP_REQUIRED)
+            # Checked only once the principal holds the permission, so the refusal reveals nothing to anyone else. The
+            # confirmation must name this action and this target; it is consumed now, in this request's transaction.
+            subject = (params or {}).get(req.step_up_subject) if req.step_up_subject else None
+            key = (req.step_up_action, None if subject is None else str(subject))
+            if key not in self.confirmed:
+                from .step_up import consume_action_proof
+                consume_action_proof(self, *key)
+                self.confirmed.add(key)
         self.authority = tuple(dict.fromkeys(self.authority + tuple(conferring)))
 
     def deny(self, reason_code: str, message: str, *, status: int = 403,
@@ -280,20 +321,38 @@ ORGANISATION_PENDING_REVIEW = {
     "error": "ORGANISATION_PENDING_REVIEW",
     "message": "Your organisation is awaiting review by the Zoiko Assure team. Its compliance workspace becomes "
                "available once the registration is approved."}
+MFA_REQUIRED = {"error": "MFA_REQUIRED",
+                "message": "Confirm your sign-in with your security key (POST /api/auth/step-up) to continue."}
+MFA_ENROLMENT_REQUIRED = {"error": "MFA_ENROLMENT_REQUIRED",
+                          "message": "Register a security key with the one-time enrolment code your platform operator "
+                                     "gave you, then confirm your sign-in with it."}
+# What a session that still has to confirm its sign-in with a security key may reach (a Super Admin signed in with a
+# password only, auth.py mfa_required): its own security-key status, enrolling a key (the first one needs the
+# operator's single-use code, app/enrolment.py), the sign-in confirmation itself, and asking another Super Admin for
+# lost-key recovery. Nothing else: no password-only fallback. These are also open while a temporary password is still to
+# be changed, so neither requirement can lock the other out (POST /auth/password, which is not routed through here, is
+# open to such a session only while the account has no key: auth.py _change_password).
+MFA_SETUP_ROUTES = frozenset({
+    "GET /api/auth/step-up", "POST /api/auth/step-up/options", "POST /api/auth/step-up",
+    "POST /api/auth/webauthn/registration/options", "POST /api/auth/webauthn/registration",
+    "GET /api/auth/webauthn/recovery-requests", "POST /api/auth/webauthn/recovery-requests",
+})
 
 
 def get_ctx(request: Request, authorization: str | None = Header(default=None),
             x_actor_id: str | None = Header(default=None), db: Session = Depends(get_db)) -> Ctx:
-    from .auth import bearer, resolve_token, tenant_active, tenant_status
+    from .auth import active_key_count, bearer, mfa_required, resolve_token, tenant_active, tenant_status
     from .models import ORG_PENDING_REVIEW
     tok = bearer(authorization)
     if not tok and not (x_actor_id and DEV_HEADER):
         raise HTTPException(401, "Sign in required")
+    route = f"{request.method} {_route_template(request)}"
     # The identity tables are reachable only inside this block (signed `auth` capability, migration 0007); the handler
     # runs without it, under the principal's own tenant, actor and session.
     with capability(db, "auth"):
+        sess = None
         if tok:
-            actor, _ = resolve_token(db, tok)  # also refuses sessions of a suspended organisation
+            actor, sess = resolve_token(db, tok)  # also refuses sessions of a suspended organisation
             db.info["revalidate_session"] = True  # this request's writes commit only while its session is live
         else:
             actor = db.get(Actor, x_actor_id)
@@ -309,10 +368,16 @@ def get_ctx(request: Request, authorization: str | None = Header(default=None),
             raise HTTPException(403, "This organisation is suspended; access is disabled.")
         if tok:
             cred = db.get(AuthCredential, actor.actor_id)
-            if cred is not None and cred.must_change:
+            if cred is not None and cred.must_change and route not in MFA_SETUP_ROUTES:
                 raise HTTPException(403, {"error": "PASSWORD_CHANGE_REQUIRED",
                                           "message": "Change your temporary password before continuing."})
-    return Ctx(db=db, actor=actor, route=f"{request.method} {_route_template(request)}")
+            # Sign-in MFA for the platform's Super Admins (D2): a session signed in with a password only must be
+            # confirmed with a registered security key (POST /auth/step-up, which replaces it with one carrying
+            # step_up_at) before it reaches anything but the routes that set that up. There is no password-only path.
+            if sess.step_up_at is None and route not in MFA_SETUP_ROUTES and mfa_required(db, actor):
+                raise HTTPException(403, MFA_REQUIRED if active_key_count(db, actor.actor_id)
+                                    else MFA_ENROLMENT_REQUIRED)
+    return Ctx(db=db, actor=actor, route=route, step_up_proof=request.headers.get(STEP_UP_HEADER))
 
 
 def _route_template(request: Request) -> str:
@@ -360,27 +425,92 @@ def _revalidate_authority(db: Session) -> None:
         raise HTTPException(403, "The role that authorised this action was revoked or has expired; nothing was saved.")
 
 
+# Accepted confirmations of platform writes (app/step_up.py consume_action_proof), recorded as auth.step_up_action when
+# the request's transaction commits, so the record exists exactly when the action does. Written at commit rather than
+# when the guard accepts the confirmation: every audit record takes the cell's record-sequence row, and taking it
+# before the action's own row locks (e.g. a credential, which sign-in locks first) would invert the lock order that
+# sign-in and deactivation share and let them deadlock.
+STEP_UP_AUDITS = "step_up_audits"
+
+
+@event.listens_for(SessionLocal, "before_commit")
+def _record_step_up_confirmations(db: Session) -> None:
+    pending = db.info.pop(STEP_UP_AUDITS, None)
+    if not pending:
+        return
+    from .db import set_tenant_scope
+    tenant = db.info.get("tenant_id")
+    # The action's own rows (an organisation's audit record, a new account) are written under the scope they were made
+    # in first: under the platform scope below, row-level security would refuse them (FORCE RLS, PostgreSQL).
+    db.flush()
+    set_tenant_scope(db, None)  # the Super Admin's own security record (a platform row), not the organisation's
+    try:
+        for record in pending:
+            audit(db, **record)
+        db.flush()
+    finally:
+        set_tenant_scope(db, tenant)
+
+
+@event.listens_for(SessionLocal, "after_rollback")
+def _forget_step_up_confirmations(db: Session) -> None:
+    db.info.pop(STEP_UP_AUDITS, None)  # a confirmation of an action that did not happen is not recorded as used
+
+
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
+async def request_body(request: Request) -> bytes:
+    """The raw bytes of the request body. FastAPI has already read (and Starlette cached) them before the route's
+    dependencies run, so this reads nothing new; used only by the guards of confirmed actions (authorize step_up)."""
+    return await request.body()
+
+
 def authorize(*permissions: str, human: bool = False, platform: bool = False, entity: EntityOf | None = None,
-              step_up: bool = False):
+              step_up: str | None = None, step_up_subject: str | None = None, step_up_label: str | None = None,
+              step_up_shows: tuple[tuple[str, str], ...] = ()):
     """Route guard for every protected endpoint, reads included: `ctx: Ctx = Depends(authorize("perm"))`.
 
     It runs before the request body is validated, so an unauthorised caller gets 403 whatever it sends and nothing is
     written. `entity`: how the route's resource resolves to a legal entity, so that entity-scoped roles can reach it.
-    `step_up`: the action also needs a recent WebAuthn step-up of the caller's session (Requirement.step_up).
-    Deny by default: `unguarded_operations` lists any route without a guard that is not explicitly public, and the API
-    refuses to start while one exists (app/main.py)."""
+    `step_up`: the name of the action, which then also needs a WebAuthn confirmation of exactly this action on the target
+    named by request parameter `step_up_subject`, for this request's exact body (Requirement.step_up); `step_up_label`
+    (required with it) and `step_up_shows` say what the person is shown before confirming (STEP_UP_DISPLAY). Deny by
+    default: `unguarded_operations` lists any route without a guard that is not explicitly public, and the API refuses to
+    start while one exists (app/main.py)."""
     if not permissions:
         raise ValueError("authorize() needs at least one permission")
-    req = Requirement(tuple(permissions), human, platform, step_up=step_up)
+    if step_up_subject and not step_up:
+        raise ValueError("authorize(step_up_subject=...) needs the action name in step_up")
+    if (step_up_label or step_up_shows) and not step_up:
+        raise ValueError("authorize(step_up_label=/step_up_shows=) needs the action name in step_up")
+    if step_up:
+        if not step_up_label:
+            raise ValueError(f"step-up action {step_up!r} needs step_up_label: what the person confirms, in words")
+        if STEP_UP_ACTIONS.get(step_up, step_up_subject) != step_up_subject:
+            raise ValueError(f"step-up action {step_up!r} is registered with another subject parameter")
+        display = (step_up_label, tuple(step_up_shows))
+        if STEP_UP_DISPLAY.get(step_up, display) != display:
+            raise ValueError(f"step-up action {step_up!r} is registered with another display")
+        STEP_UP_ACTIONS[step_up] = step_up_subject
+        STEP_UP_DISPLAY[step_up] = display
+    req = Requirement(tuple(permissions), human, platform, step_up=bool(step_up), step_up_action=step_up,
+                      step_up_subject=step_up_subject)
 
-    def guard(request: Request, ctx: Ctx = Depends(get_ctx)) -> Ctx:
+    def check(request: Request, ctx: Ctx) -> Ctx:
         ctx.check(req, entity, {**request.query_params, **request.path_params})
         if request.method in MUTATING_METHODS and ctx.actor.tenant_id and ctx.authority:
             ctx.db.info["authority"] = ctx.authority  # re-checked before commit (_revalidate_authority)
         return ctx
+
+    if step_up:
+        # A confirmed action's guard also reads the raw body, which its confirmation must be for (consume_action_proof).
+        def guard(request: Request, ctx: Ctx = Depends(get_ctx), body: bytes = Depends(request_body)) -> Ctx:
+            ctx.step_up_body = body
+            return check(request, ctx)
+    else:
+        def guard(request: Request, ctx: Ctx = Depends(get_ctx)) -> Ctx:
+            return check(request, ctx)
 
     guard.za_requirement = req
     guard.za_entity = entity
@@ -416,6 +546,8 @@ PUBLIC_MUTATIONS = {
     "/api/auth/onboarding": "authenticated by the single-use onboarding token (verified email + password/identity)",
     "/api/auth/password-reset/request": "emails a reset link to the address's account, if any; same answer for all",
     "/api/auth/password-reset/confirm": "authenticated by the single-use emailed reset token",
+    "/api/auth/admin-enrolment/confirm": "authenticated by the single-use enrolment token emailed to an appointed "
+                                         "Organisation Admin",
     # Federated sign-in (app/federation.py): OpenID Connect authorization code + PKCE, bound to the starting browser.
     "/api/auth/sso/{provider_id}/start": "records a sign-in attempt and returns the provider's authorization URL",
     "/api/auth/sso/{provider_id}/callback": "the provider's form_post redirect; authenticated by state and the code",

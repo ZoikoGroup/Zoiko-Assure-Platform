@@ -151,6 +151,40 @@ def bearer(authorization: str | None) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- sign-in MFA for the platform's Super Admins (D2)
+# The permissions whose holders must confirm every sign-in with a registered security key: a session signed in with a
+# password only reaches nothing but setting up and making that confirmation (app/security.py MFA_SETUP_ROUTES) until it
+# has been confirmed (POST /auth/step-up replaces it with a session carrying step_up_at). There is no password-only
+# fallback, and recovery of lost keys is the independent, key-approved recovery of app/step_up.py.
+MFA_PERMISSIONS = frozenset({"manage_organisations"})
+
+
+def mfa_required(db: Session, actor: Actor) -> bool:
+    """Whether `actor` signs in with a password *and* a security key: a HUMAN platform principal (no organisation) with
+    a role in force that confers one of MFA_PERMISSIONS. Read from the role registry on every request, so a role granted
+    later makes it apply at once. Call with the actor's own scope stamped (resolve_token does)."""
+    if actor.tenant_id is not None or actor.actor_type != "HUMAN":
+        return False
+    from .iam import active_assignments, role_permissions
+    return any(role_permissions(a.role_code) & MFA_PERMISSIONS for a in active_assignments(db, actor))
+
+
+def active_key_count(db: Session, actor_id: str) -> int:
+    """How many security keys `actor_id` has enrolled and not revoked. Call inside ``capability(db, "auth")``."""
+    from sqlalchemy import func
+    from .models import AuthWebauthnCredential
+    return db.execute(select(func.count()).select_from(AuthWebauthnCredential).where(
+        AuthWebauthnCredential.actor_id == actor_id, AuthWebauthnCredential.revoked_at.is_(None))).scalar() or 0
+
+
+def mfa_state(db: Session, actor: Actor, sess: AuthSession) -> dict:
+    """What a session still owes before it may act: {"required": the account must confirm sign-in with a key,
+    "verified": this session has, "enrolled": the account has a key to do it with}. Call inside the `auth` capability."""
+    required = mfa_required(db, actor)
+    return {"required": required, "verified": sess.step_up_at is not None,
+            "enrolled": active_key_count(db, actor.actor_id) > 0 if required else None}
+
+
 # ---------------------------------------------------------------- demo credentials
 def _sees_identity_links(db: Session) -> bool:
     """Whether this session sees every identity-provider link: the migration role always does, the runtime role only
@@ -322,8 +356,9 @@ def start_session(db: Session, actor: Actor, request: Request, *, reason: str | 
           reason=reason)
     db.commit()
     cred = db.get(AuthCredential, actor.actor_id)
+    # `mfa`: a Super Admin's session is not usable until it is confirmed with a security key (mfa_required).
     return {"token": token, "expires_at": sess.expires_at, "actor": _actor_view(db, actor),
-            "must_change_password": bool(cred and cred.must_change)}
+            "must_change_password": bool(cred and cred.must_change), "mfa": mfa_state(db, actor, sess)}
 
 
 @router.post("/logout")
@@ -354,7 +389,7 @@ def session(authorization: str | None = Header(default=None), db: Session = Depe
         raise HTTPException(401, "Not signed in")
     with capability(db, "auth"):
         actor, sess = resolve_token(db, tok)
-        return {"actor": _actor_view(db, actor), "expires_at": sess.expires_at}
+        return {"actor": _actor_view(db, actor), "expires_at": sess.expires_at, "mfa": mfa_state(db, actor, sess)}
 
 
 class PasswordIn(BaseModel):
@@ -374,6 +409,16 @@ def _change_password(body: PasswordIn, authorization: str | None, db: Session):
     if not tok:
         raise HTTPException(401, "Not signed in")
     actor, sess = resolve_token(db, tok)
+    # A Super Admin's password-only session may change the password only while the account has no security key yet
+    # (a temporary password is changed before the first key is enrolled). Once there is a key, the session must have
+    # been confirmed with it first: a stolen password alone can neither act nor replace the password.
+    if sess.step_up_at is None and mfa_required(db, actor) and active_key_count(db, actor.actor_id):
+        set_tenant_scope(db, actor.tenant_id)
+        audit(db, action="auth.password_change_failed", object_type="Actor", object_id=actor.actor_id, actor=actor,
+              tenant_id=actor.tenant_id, reason="MFA_REQUIRED")
+        db.commit()
+        from .security import MFA_REQUIRED
+        raise HTTPException(403, MFA_REQUIRED)
     set_tenant_scope(db, actor.tenant_id)
     # Locked first, so two concurrent changes for one account cannot interleave their session revocations.
     cred = db.get(AuthCredential, actor.actor_id, with_for_update=True)

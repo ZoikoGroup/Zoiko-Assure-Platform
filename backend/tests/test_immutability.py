@@ -104,6 +104,10 @@ COLUMN_GRANTED = {
     "auth_federation_flow": ({"callback_at", "outcome", "reason", "actor_id", "registration_id", "identity_issuer",
                               "identity_subject", "identity_email", "handoff_hash", "handoff_expires_at", "exchanged_at",
                               "link_ticket_hash", "linked_at"}, False),
+    # Migration 0020 (security review D1): an appointment request records its decision only (who, when, in which
+    # session, why, and the account an approval created); the request itself never changes and is never deleted.
+    "org_admin_appointment": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason",
+                               "actor_id"}, False),
 }
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {

@@ -37,16 +37,10 @@ _n = iter(range(10_000))
 
 @pytest.fixture(scope="module")
 def root(client):
-    """A Super Admin bootstrapped for this module and signed in."""
-    from app.accounts import bootstrap_accounts
-    from app.auth import generate_password
-    from app.db import AdminSession
-    email, pw = f"root.{TAG}@{DOMAIN}", generate_password()
-    with AdminSession() as db:
-        bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
-    r = client.post("/api/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
-    return {"headers": {"Authorization": f"Bearer {r.json()['token']}"}}
+    """A Super Admin bootstrapped for this module and signed in with its password and security key; each platform
+    write carries a WebAuthn confirmation (security review D2, tests/platform_helpers.py)."""
+    from platform_helpers import super_admin
+    return super_admin(client, f"root.{TAG}@{DOMAIN}")
 
 
 @pytest.fixture
@@ -61,10 +55,35 @@ def _addr() -> str:
     return f"user.{next(_n)}.{TAG}@{DOMAIN}"
 
 
-def _create(c, root, name: str, email: str):
-    return c.post("/api/platform/organisations", headers=root["headers"],
-                  json={"legal_name": name, "entity": {"legal_name": f"{name} Ltd", "country": "GB"},
-                        "admin": {"display_name": "Index Probe Admin", "email": email}})
+def _creation(name: str, email: str) -> dict:
+    return {"legal_name": name, "entity": {"legal_name": f"{name} Ltd", "country": "GB"},
+            "admin": {"display_name": "Index Probe Admin", "email": email}}
+
+
+def _create(c, root, name: str, email: str, *, proof: str | None = None):
+    """Create an organisation; `proof`: a confirmation issued beforehand for this very body (default: one issued now)."""
+    from platform_helpers import proof as confirm
+    body = _creation(name, email)
+    return c.post("/api/platform/organisations",
+                  headers={**root["headers"], "X-Step-Up": proof or confirm(c, root, "organisation.create", json=body)},
+                  json=body)
+
+
+APPROVAL = {"reason": "Confirmed with the customer"}  # the body each prepared approval is confirmed for and sent with
+
+
+def _request_and_confirm_approval(client, root, org: str, display_name: str, email: str) -> tuple[str, dict]:
+    """Ask to appoint `email` to `org` (which has an active admin, so a second Super Admin must approve: security review
+    D1) and prepare that approval: (its URL, its headers with the approver's confirmation)."""
+    from platform_helpers import post, proof, second_super_admin
+    r = post(client, root, f"/api/platform/organisations/{org}/admins",
+             json={"display_name": display_name, "email": email})
+    assert r.status_code == 202, r.text
+    appt = r.json()["appointment"]["appointment_id"]
+    approver = second_super_admin(client)
+    return (f"/api/platform/organisations/{org}/admin-appointments/{appt}/approve",
+            {**approver["headers"], "X-Step-Up": proof(client, approver, "organisation.approve_admin_appointment",
+                                                       appt, json=APPROVAL)})
 
 
 def _org(client, root) -> str:
@@ -143,17 +162,20 @@ def test_only_this_index_is_recognised_as_the_email_conflict():
 def test_an_index_violation_is_the_existing_409_and_rolls_the_request_back(client, root, monkeypatch, path):
     """The address check is bypassed (as for any writer the check does not cover), so the insert itself meets the index.
     The answer is the address check's own 409, and nothing the request wrote before the insert survives."""
+    from platform_helpers import appoint, proof
     from app.routers import platform as plat
     org, email = _org(client, root), _addr()
-    r = client.post(f"/api/platform/organisations/{org}/admins", headers=root["headers"],
-                    json={"display_name": "Holder", "email": email})
-    assert r.status_code == 201, r.text
+    r = appoint(client, root, org, email, "Holder")
+    assert r.status_code == 200, r.text
     monkeypatch.setattr(plat, "_email_taken", lambda db, address: False)
     name = f"Index Refused {TAG} {next(_n)}"
+    if path == "create":
+        x = proof(client, root, "organisation.create", json=_creation(name, email.upper()))
+    else:  # the account is created when the second Super Admin approves the request
+        url, headers = _request_and_confirm_approval(client, root, org, "Second", f" {email.upper()} ")
     before = db_fingerprint()
-    rr = (_create(client, root, name, email.upper()) if path == "create" else
-          client.post(f"/api/platform/organisations/{org}/admins", headers=root["headers"],
-                      json={"display_name": "Second", "email": f" {email.upper()} "}))
+    rr = (_create(client, root, name, email.upper(), proof=x) if path == "create" else
+          client.post(url, headers=headers, json=APPROVAL))
     assert rr.status_code == 409, rr.text
     assert rr.json()["detail"] == TAKEN
     assert db_fingerprint() == before
@@ -165,12 +187,12 @@ def test_another_integrity_error_is_not_turned_into_the_email_409(client, root, 
     org = _org(client, root)
     monkeypatch.setattr(plat, "_email_index_violation", lambda e: False)
     monkeypatch.setattr(plat, "_email_taken", lambda db, address: False)
+    from platform_helpers import appoint
     email = _addr()
-    assert client.post(f"/api/platform/organisations/{org}/admins", headers=root["headers"],
-                       json={"display_name": "Holder", "email": email}).status_code == 201
+    assert appoint(client, root, org, email, "Holder").status_code == 200
     c = TestClient(client.app, raise_server_exceptions=False)
-    r = c.post(f"/api/platform/organisations/{org}/admins", headers=root["headers"],
-               json={"display_name": "Second", "email": email})
+    url, headers = _request_and_confirm_approval(client, root, org, "Second", email)
+    r = c.post(url, headers=headers, json=APPROVAL)
     assert r.status_code == 500  # not answered as a duplicate address unless it is this index
     assert len(_holders(email)) == 1
 
@@ -201,10 +223,18 @@ def test_the_index_alone_keeps_one_account_when_two_creations_race(client, root,
         return real_provision(db, actor, *a, **k)
     monkeypatch.setattr(plat, "_email_taken", check)
     monkeypatch.setattr(plat, "provision_roles", provision)
+    from platform_helpers import proof, second_super_admin
     c = TestClient(app, raise_server_exceptions=False)
     out: dict = {}
-    ta = threading.Thread(target=lambda: out.__setitem__("A", _create(c, root, names["A"], email)), daemon=True)
-    tb = threading.Thread(target=lambda: out.__setitem__("B", _create(c, root, names["B"], email.upper())), daemon=True)
+    # Two Super Admins, each with its own confirmation, issued beforehand: one Super Admin's writes queue on its own
+    # security key's row, which would serialise them before the address check and hide the race under test.
+    other = second_super_admin(client)
+    xa = proof(client, root, "organisation.create", json=_creation(names["A"], email))
+    xb = proof(client, other, "organisation.create", json=_creation(names["B"], email.upper()))
+    ta = threading.Thread(target=lambda: out.__setitem__("A", _create(c, root, names["A"], email, proof=xa)),
+                          daemon=True)
+    tb = threading.Thread(target=lambda: out.__setitem__("B", _create(c, other, names["B"], email.upper(), proof=xb)),
+                          daemon=True)
     waiting = None
     try:
         ta.start()

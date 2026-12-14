@@ -178,7 +178,9 @@ test("lib/api.ts raises these errors: method recorded, time limits, unreadable s
   assert.match(API_TS, /const signal = opts\.signal \?\? AbortSignal\.timeout\(isWriteMethod\(method\) \? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS\);/);
   assert.match(API_TS, /\.catch\(\(e: unknown\) => \{ throw noAnswerError\(e, method\); \}\)/);
   assert.match(API_TS, /if \(!readable\) throw new ApiError\(0, null, referenceOf\(res\.headers, null\), method, "malformed"\);/);
-  assert.match(API_TS, /unauthorized\(res\.status, sent\);\n\s+throw new ApiError\(res\.status/, "a 401 still signs out before the error is raised");
+  // A refusal is raised as built; a platform write refused for want of a key confirmation is first sent again with one
+  // (security review D2). Either way a 401 signs out first.
+  assert.match(API_TS, /unauthorized\(res\.status, sent\);\n\s+const error = new ApiError\(res\.status[\s\S]*?\n\s+throw error;\n\s+\}/, "a 401 still signs out before the error is raised");
   const [read, write] = [Number(API_TS.match(/READ_TIMEOUT_MS = ([\d_]+)/)[1].replace(/_/g, "")), Number(API_TS.match(/WRITE_TIMEOUT_MS = ([\d_]+)/)[1].replace(/_/g, ""))];
   assert.ok(read >= 30_000 && write > read, `${read} / ${write}`);
   assert.doesNotMatch(API_TS, /export function errText|export class ApiError/, "one definition only, in lib/errors.ts");

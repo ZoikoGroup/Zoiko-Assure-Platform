@@ -502,18 +502,25 @@ def test_super_admin_has_no_tenant_authority_and_appointment_is_recorded(client,
     assert [(a["role_code"], a["scope_type"], a["tenant_id"]) for a in me["role_assignments"]] == [("SUPER_ADMIN", "PLATFORM", None)]
     for path in ("/api/evidence", "/api/audit", "/api/obligations", "/api/catalog/sources", "/api/dashboard"):
         assert client.get(path, headers=H(SUPER)).status_code == 403, path
-    r = client.post(f"/api/platform/organisations/{TENANT_B}/admins", headers=H(SUPER),
-                    json={"display_name": "RR B Admin", "email": f"rr-b-admin-{secrets.token_hex(3)}@test.example"})
+    body = {"display_name": "RR B Admin", "email": f"rr-b-admin-{secrets.token_hex(3)}@test.example"}
+    # The appointment needs a key confirmation (security review D2), which the development header cannot carry ...
+    r = client.post(f"/api/platform/organisations/{TENANT_B}/admins", headers=H(SUPER), json=body)
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")
+    # ... so a Super Admin signed in with its key makes it (TENANT_B has no admin yet, so no second approval is needed).
+    import platform_helpers as helpers
+    root = helpers.super_admin(client)
+    r = helpers.post(client, root, f"/api/platform/organisations/{TENANT_B}/admins", json=body)
     assert r.status_code == 201, r.text
     new_admin = next(a for a in r.json()["admins"] if a["display_name"] == "RR B Admin")["actor_id"]
     with AdminSession() as db:
         rows = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == new_admin)).scalars().all()
         assert [(a.role_code, a.scope_type, a.tenant_id, a.source, a.granted_by) for a in rows] == [
-            ("TENANT_OWNER", "TENANT", TENANT_B, "PLATFORM_APPOINTMENT", SUPER)]
-        mine = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == SUPER)).scalars().all()
-        assert [(a.role_code, a.tenant_id) for a in mine] == [("SUPER_ADMIN", None)]  # gained nothing in the tenant
+            ("TENANT_OWNER", "TENANT", TENANT_B, "PLATFORM_APPOINTMENT", root["id"])]
+        for sa in (SUPER, root["id"]):
+            mine = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == sa)).scalars().all()
+            assert [(a.role_code, a.tenant_id) for a in mine] == [("SUPER_ADMIN", None)]  # gained nothing in the tenant
     au = _latest_audit("role.assigned", object_id=rows[0].assignment_id)
-    assert (au.actor_id, au.tenant_id) == (SUPER, TENANT_B)
+    assert (au.actor_id, au.tenant_id) == (root["id"], TENANT_B)
 
 
 # ------------------------------------------------------------------------------------------------ commit-time authority

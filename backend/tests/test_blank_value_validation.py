@@ -10,6 +10,10 @@ AssignIn and RevokeIn. Each is exercised through its route. A refused request mu
 unchanged (tests/test_authorization.py db_fingerprint), including audit rows, outbox events and the append-only role
 assignment events. A padded valid value is accepted and stored trimmed. The models' other fields keep their contract:
 a padded country, status, role code or principal ID is refused as before, not trimmed.
+
+Security review D2 (migration 0020): the Super Admin signs in with a security key and confirms every platform write with
+it (tests/platform_helpers.py). The guard runs before the body is read, so a refused request carries a confirmation too;
+each is issued before the fingerprint is taken. Organisation Admins receive an enrolment link, not a password (D1).
 """
 from __future__ import annotations
 
@@ -19,6 +23,7 @@ import pytest
 from sqlalchemy import select
 
 from conftest import H, add_principal
+from platform_helpers import appoint, enrol_admin, patch, post, proof, requirement, super_admin
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3)
@@ -34,16 +39,16 @@ def _blanks(limit: int) -> list[str]:
 
 @pytest.fixture(scope="module")
 def root(client):
-    """A Super Admin bootstrapped for this module and signed in."""
-    from app.accounts import bootstrap_accounts
-    from app.auth import generate_password
-    from app.db import AdminSession
-    email, pw = f"root.{TAG}@{DOMAIN}", generate_password()
-    with AdminSession() as db:
-        bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
-    r = client.post("/api/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
-    return {"Authorization": f"Bearer {r.json()['token']}"}
+    """A Super Admin bootstrapped for this module, signed in with its password and security key."""
+    return super_admin(client, f"root.{TAG}@{DOMAIN}")
+
+
+def _confirmed(client, root, method: str, url: str, bodies: list) -> list[dict]:
+    """Request headers, one per body in `bodies`, each confirming the write at `url` with root's key for exactly that
+    body (the confirmation is bound to the request body; send each with its own body)."""
+    action, subject = requirement(method, url)
+    assert action, url
+    return [{**root["headers"], "X-Step-Up": proof(client, root, action, subject, json=b)} for b in bodies]
 
 
 # ------------------------------------------------------------------------------------------------------------ helpers
@@ -65,7 +70,7 @@ def _org_body(**over) -> dict:
 
 
 def _org(client, root) -> dict:
-    r = client.post("/api/platform/organisations", headers=root, json=_org_body())
+    r = post(client, root, "/api/platform/organisations", json=_org_body())
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -128,30 +133,34 @@ def _assign(client, team, reason, **over):
 @pytest.mark.parametrize("field,limit", [("legal_name", 200), ("entity.legal_name", 200), ("admin.display_name", 120)],
                          ids=["OrganisationIn.legal_name", "EntitySpec.legal_name", "AdminSpec.display_name"])
 def test_blank_names_are_refused_before_an_organisation_is_created(client, root, field, limit):
+    bodies = [_org_body(**{field: blank}) for blank in _blanks(limit)]
+    confirmed = _confirmed(client, root, "POST", "/api/platform/organisations", bodies)
     before = db_fingerprint()  # no organisation, entity, subject, account, credential, audit row or outbox event
-    for blank in _blanks(limit):
-        _refused(client.post("/api/platform/organisations", headers=root, json=_org_body(**{field: blank})),
-                 *field.split("."))
+    for body, headers in zip(bodies, confirmed):
+        _refused(client.post("/api/platform/organisations", headers=headers, json=body), *field.split("."))
     assert db_fingerprint() == before
 
 
 def test_a_blank_display_name_is_refused_before_an_admin_is_appointed(client, root):
     org = _org(client, root)
+    url = f"/api/platform/organisations/{org['tenant_id']}/admins"
+    bodies = [{"display_name": blank, "email": _addr()} for blank in _blanks(120)]
+    confirmed = _confirmed(client, root, "POST", url, bodies)
     before = db_fingerprint()
-    for blank in _blanks(120):
-        r = client.post(f"/api/platform/organisations/{org['tenant_id']}/admins", headers=root,
-                        json={"display_name": blank, "email": _addr()})
-        _refused(r, "display_name")
+    for body, headers in zip(bodies, confirmed):
+        _refused(client.post(url, headers=headers, json=body), "display_name")
     assert db_fingerprint() == before
 
 
 def test_a_blank_legal_name_is_refused_and_the_organisation_keeps_its_name(client, root):
     from app.models import Tenant
     org = _org(client, root)
+    url = f"/api/platform/organisations/{org['tenant_id']}"
+    bodies = [{"legal_name": blank} for blank in _blanks(200)]
+    confirmed = _confirmed(client, root, "PATCH", url, bodies)
     before = db_fingerprint()
-    for blank in _blanks(200):
-        _refused(client.patch(f"/api/platform/organisations/{org['tenant_id']}", headers=root,
-                              json={"legal_name": blank}), "legal_name")
+    for body, headers in zip(bodies, confirmed):
+        _refused(client.patch(url, headers=headers, json=body), "legal_name")
     assert db_fingerprint() == before
     assert _get(Tenant, org["tenant_id"]).legal_name == org["legal_name"]
 
@@ -161,19 +170,20 @@ def test_a_blank_status_reason_changes_no_status_session_or_audit(client, root, 
     from app.models import Tenant
     org = _org(client, root)
     t = org["tenant_id"]
-    admin = client.post("/api/auth/login", json={"email": org["admins"][0]["email"],
-                                                 "password": org["initial_admin_password"]})
+    email = org["admins"][0]["email"]
+    admin = client.post("/api/auth/login", json={"email": email, "password": enrol_admin(client, email)})
     assert admin.status_code == 200, admin.text
     session = {"Authorization": f"Bearer {admin.json()['token']}"}
+    url = f"/api/platform/organisations/{t}/status"
     if target == "ACTIVE":  # a reactivation needs a suspended organisation
-        r = client.post(f"/api/platform/organisations/{t}/status", headers=root,
-                        json={"status": "SUSPENDED", "reason": "Contract paused"})
+        r = post(client, root, url, json={"status": "SUSPENDED", "reason": "Contract paused"})
         assert r.status_code == 200, r.text
     prior = _get(Tenant, t).status
+    bodies = [{"status": target, "reason": blank} for blank in _blanks(500)]
+    confirmed = _confirmed(client, root, "POST", url, bodies)
     before = db_fingerprint()
-    for blank in _blanks(500):
-        _refused(client.post(f"/api/platform/organisations/{t}/status", headers=root,
-                             json={"status": target, "reason": blank}), "reason")
+    for body, headers in zip(bodies, confirmed):
+        _refused(client.post(url, headers=headers, json=body), "reason")
     assert db_fingerprint() == before  # no status change, no organisation.status_changed row, no session revoked
     assert _get(Tenant, t).status == prior != target
     if target == "SUSPENDED":
@@ -184,7 +194,7 @@ def test_a_blank_status_reason_changes_no_status_session_or_audit(client, root, 
 def test_padded_valid_platform_values_are_accepted_and_stored_trimmed(client, root):
     from app.models import Actor, LegalEntity, Subject, Tenant
     name = f"Padded Org {TAG}"
-    r = client.post("/api/platform/organisations", headers=root, json=_org_body(**{
+    r = post(client, root, "/api/platform/organisations", json=_org_body(**{
         "legal_name": f" \t{name}\n ", "entity.legal_name": "\n  Padded Ltd\t", "admin.display_name": "\t Pat Admin  "}))
     assert r.status_code == 201, r.text
     org = r.json()
@@ -197,24 +207,25 @@ def test_padded_valid_platform_values_are_accepted_and_stored_trimmed(client, ro
     assert _get(Actor, admin["actor_id"]).display_name == "Pat Admin"
     assert _audit_reasons("organisation.created", t) == [f"Organisation {name} provisioned in {entity['home_cell_id']}"]
 
-    # Appointing a second admin: AdminSpec on its own route.
-    r = client.post(f"/api/platform/organisations/{t}/admins", headers=root,
-                    json={"display_name": "  Sam Second\r\n", "email": _addr()})
-    assert r.status_code == 201, r.text
+    # Appointing a second admin: AdminSpec on its own route (requested, then approved by another Super Admin, D1).
+    r = appoint(client, root, t, _addr(), "  Sam Second\r\n")
+    assert r.status_code == 200, r.text
     assert sorted(a["display_name"] for a in r.json()["admins"]) == ["Pat Admin", "Sam Second"]
 
     # Editing: a padded new name is stored trimmed; the same name padded is no change at all.
-    r = client.patch(f"/api/platform/organisations/{t}", headers=root, json={"legal_name": f"\t{name} Renamed  "})
+    r = patch(client, root, f"/api/platform/organisations/{t}", json={"legal_name": f"\t{name} Renamed  "})
     assert (r.status_code, r.json()["legal_name"]) == (200, f"{name} Renamed"), r.text
     assert _audit_reasons("organisation.updated", t) == [f"Legal name changed from {name!r} to {name + ' Renamed'!r}"]
+    same = {"legal_name": f"  {name} Renamed\n"}
+    [headers] = _confirmed(client, root, "PATCH", f"/api/platform/organisations/{t}", [same])
     before = db_fingerprint()
-    r = client.patch(f"/api/platform/organisations/{t}", headers=root, json={"legal_name": f"  {name} Renamed\n"})
+    r = client.patch(f"/api/platform/organisations/{t}", headers=headers, json=same)
     assert (r.status_code, r.json()["legal_name"]) == (200, f"{name} Renamed"), r.text
     assert db_fingerprint() == before
 
     # Status: a padded reason is recorded trimmed (no live session here, so no revocation suffix).
-    r = client.post(f"/api/platform/organisations/{t}/status", headers=root,
-                    json={"status": "SUSPENDED", "reason": "\n  Contract paused\t "})
+    r = post(client, root, f"/api/platform/organisations/{t}/status",
+             json={"status": "SUSPENDED", "reason": "\n  Contract paused\t "})
     assert (r.status_code, r.json()["status"]) == (200, "SUSPENDED"), r.text
     assert _audit_reasons("organisation.status_changed", t) == ["Contract paused"]
 
@@ -223,14 +234,14 @@ def test_the_length_limits_apply_to_the_trimmed_value(client, root):
     from app.models import Tenant
     org = _org(client, root)
     url = f"/api/platform/organisations/{org['tenant_id']}"
-    _refused(client.patch(url, headers=root, json={"legal_name": "  A \t"}), "legal_name")  # 1 character
-    assert client.patch(url, headers=root, json={"legal_name": "\t AB  "}).json()["legal_name"] == "AB"
+    _refused(patch(client, root, url, json={"legal_name": "  A \t"}), "legal_name")  # 1 character
+    assert patch(client, root, url, json={"legal_name": "\t AB  "}).json()["legal_name"] == "AB"
     longest = "N" * 200
-    r = client.patch(url, headers=root, json={"legal_name": f"  {longest}  "})  # 200 characters once trimmed
+    r = patch(client, root, url, json={"legal_name": f"  {longest}  "})  # 200 characters once trimmed
     assert (r.status_code, r.json()["legal_name"]) == (200, longest), r.text
-    _refused(client.patch(url, headers=root, json={"legal_name": "N" * 201}), "legal_name", kind="string_too_long")
+    _refused(patch(client, root, url, json={"legal_name": "N" * 201}), "legal_name", kind="string_too_long")
     assert _get(Tenant, org["tenant_id"]).legal_name == longest
-    _refused(client.post(f"{url}/status", headers=root, json={"status": "SUSPENDED", "reason": " ab\n"}), "reason")
+    _refused(post(client, root, f"{url}/status", json={"status": "SUSPENDED", "reason": " ab\n"}), "reason")
     assert _get(Tenant, org["tenant_id"]).status == "ACTIVE"
 
 
@@ -283,11 +294,14 @@ def test_padded_valid_iam_reasons_are_stored_trimmed(client, team):
 
 # ------------------------------------------------------------------------------------- other fields: contract unchanged
 def test_padded_identifiers_and_codes_are_still_refused_not_trimmed(client, root, team):
+    status = f"/api/platform/organisations/{team['tenant_id']}/status"
+    padded_country, padded_status = _org_body(**{"entity.country": " GB "}), {"status": " SUSPENDED ", "reason": REASON}
+    [create] = _confirmed(client, root, "POST", "/api/platform/organisations", [padded_country])
+    [change] = _confirmed(client, root, "POST", status, [padded_status])
     before = db_fingerprint()
-    _refused(client.post("/api/platform/organisations", headers=root, json=_org_body(**{"entity.country": " GB "})),
+    _refused(client.post("/api/platform/organisations", headers=create, json=padded_country),
              "entity", "country", kind="string_too_long")
-    _refused(client.post(f"/api/platform/organisations/{team['tenant_id']}/status", headers=root,
-                         json={"status": " SUSPENDED ", "reason": REASON}), "status", kind="literal_error")
+    _refused(client.post(status, headers=change, json=padded_status), "status", kind="literal_error")
     r = _assign(client, team, REASON, role_code=" CONTROL_OWNER ")
     assert (r.status_code, r.json()["detail"]) == (422, "Unknown role ' CONTROL_OWNER '"), r.text
     # A 36-character ID padded to 38 is over the field's limit, as it is today; it is not trimmed into a valid one.

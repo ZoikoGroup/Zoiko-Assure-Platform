@@ -71,11 +71,25 @@ def people(client):
     return True
 
 
+_KEYS: dict = {}  # actor -> its software security key (tests/platform_helpers.py)
+
+
 def _login(client, actor_id) -> str:
+    """Sign in; a Super Admin then confirms the sign-in with its security key, as it must before reaching anything
+    (security review D2), which replaces the session."""
     from app.auth import DEMO_PASSWORD
     r = client.post("/api/auth/login", json={"email": f"{actor_id}@your-access.example", "password": DEMO_PASSWORD})
     assert r.status_code == 200, r.text
-    return r.json()["token"]
+    token = r.json()["token"]
+    if r.json()["mfa"]["required"]:
+        from platform_helpers import confirm_sign_in, enrol_key
+        who = {"id": actor_id, "headers": _bearer(token)}
+        if actor_id not in _KEYS:
+            _KEYS[actor_id] = enrol_key(client, who)
+        who["key"] = _KEYS[actor_id]
+        assert confirm_sign_in(client, who).status_code == 200
+        token = who["headers"]["Authorization"][7:]
+    return token
 
 
 def _bearer(token):

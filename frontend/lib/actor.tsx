@@ -7,6 +7,7 @@ import {
   isOnboardingHandoff, isPendingReview, isPublicAuthPath, isReturningDevice, markReturningDevice, reviewRedirect, signedOutDestination,
   type OnboardingHandoff,
 } from "./authFlow";
+import { mfaState, type MfaState } from "./webauthn";
 
 /** A role assignment in force for the signed-in principal, as the role registry reports it (backend app/iam.py
  *  `assignment_view`): the role at an explicit scope for a validity period, how it was granted, and the permissions it
@@ -48,8 +49,9 @@ export type SessionProblem = { kind: "timeout" | "unreachable" | "error" | "unre
  *  yet) the one-time hand-off to onboarding (app/registration.py pending_sign_in), which is not a session. */
 export type SignInResult = { kind: "signed_in"; me: Me } | { kind: "onboarding"; handoff: OnboardingHandoff };
 
-/** A session as the backend issues it (app/auth.py start_session): sign-in, onboarding and federated sign-in. */
-export type IssuedSession = { token: string; expires_at?: string | null; actor: Me };
+/** A session as the backend issues it (app/auth.py start_session): sign-in, onboarding and federated sign-in. `mfa`:
+ *  whether it must still be confirmed with a security key (security review D2; lib/webauthn.ts MfaState). */
+export type IssuedSession = { token: string; expires_at?: string | null; actor: Me; mfa?: unknown };
 
 type AuthCtx = {
   me: Me | null;
@@ -61,6 +63,10 @@ type AuthCtx = {
   /** Set when the session could be neither confirmed nor refused. `me` is null meanwhile, so nothing protected is shown
    *  or requested; the sign-in on this device is kept, and `refresh` checks again. */
   sessionProblem: SessionProblem | null;
+  /** The session's sign-in confirmation (security review D2): a platform Super Admin's session is refused everything but
+   *  setting up and confirming a security key until it is confirmed with one, so the Shell shows only that meanwhile.
+   *  null: not reported (signed out, or an older server). */
+  mfa: MfaState | null;
   /** Signs in with a password. Returns the server-verified account, or the onboarding hand-off for a verified
    *  registration that has no account yet; throws ApiError (status 0 = the server was unreachable). `linkTicket`
    *  connects a federated identity to this account once its password is verified (app/federation.py link_identity). */
@@ -76,7 +82,8 @@ type AuthCtx = {
   reloadAccess: () => Promise<void>;
   /** Takes over the session that replaced this one for the same account: a security-key step-up (POST /auth/step-up)
    *  ends the session it was made in and answers with a new token (ZA-IAM-001 §03, new session ID after step-up). The
-   *  account is unchanged, so nothing is read again; other tabs follow the stored token as they do after a sign-in. */
+   *  account is unchanged, so nothing is read again; other tabs follow the stored token as they do after a sign-in. The
+   *  new session has been confirmed with a key, so `mfa` says so. */
   adoptSession: (token: string, expiresAt: string | null) => void;
 };
 
@@ -88,7 +95,7 @@ export const SESSION_ENDED_KEY = "za-session-ended";
 const LOGOUT_TIMEOUT_MS = 5_000;
 
 const Ctx = createContext<AuthCtx>({
-  me: null, ready: false, actorId: "", sessionExpiresAt: null, sessionProblem: null,
+  me: null, ready: false, actorId: "", sessionExpiresAt: null, sessionProblem: null, mfa: null,
   login: async () => { throw new ApiError(0, "No auth provider"); },
   startSession: () => { throw new ApiError(0, "No auth provider"); },
   logout: async () => {}, refresh: async () => {}, reloadAccess: async () => {}, adoptSession: () => {},
@@ -106,7 +113,7 @@ function utcInstant(v: unknown): string | null {
  *  `valid`: the session and its account. `invalid`: a 401, which the backend answers for a missing, unknown, expired or
  *  revoked session and a suspended organisation (app/auth.py resolve_token) and for nothing else, so it is the only
  *  proof that a session is over. `unknown`: anything else (see SessionProblem), which proves nothing either way. */
-type Verdict = { kind: "valid"; actor: Me; expiresAt: string | null } | { kind: "invalid" } | { kind: "unknown"; problem: SessionProblem };
+type Verdict = { kind: "valid"; actor: Me; expiresAt: string | null; mfa: MfaState | null } | { kind: "invalid" } | { kind: "unknown"; problem: SessionProblem };
 
 /** Checks `token`, giving up after SESSION_CHECK_TIMEOUT_MS (reading the answer included): a server that accepts the
  *  connection but never answers would otherwise leave the check, and the page, pending for good. Never throws. */
@@ -121,7 +128,7 @@ async function checkSession(token: string): Promise<Verdict> {
     const body = await r.json().catch(() => null);
     if (timeout.signal.aborted) return unknown("timeout", new ApiError(0, null));
     if (typeof body?.actor?.actor_id !== "string") return unknown("unreadable", new ApiError(r.status, null));
-    return { kind: "valid", actor: body.actor as Me, expiresAt: utcInstant(body.expires_at) };
+    return { kind: "valid", actor: body.actor as Me, expiresAt: utcInstant(body.expires_at), mfa: mfaState(body.mfa) };
   } catch {
     return unknown(timeout.signal.aborted ? "timeout" : "unreachable", new ApiError(0, null));
   } finally {
@@ -133,6 +140,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
   const [sessionProblem, setSessionProblem] = useState<SessionProblem | null>(null);
+  const [mfa, setMfa] = useState<MfaState | null>(null);
   const [ready, setReady] = useState(false);
   const router = useRouter();
   const path = usePathname();
@@ -146,11 +154,12 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   const leaving = useRef<Promise<void> | null>(null);
 
   /** Signed in as `actor`, signed out (null without a problem) or unconfirmed (null with a problem): settled either way. */
-  const settle = useCallback((actor: Me | null, expiresAt: string | null, problem: SessionProblem | null) => {
+  const settle = useCallback((actor: Me | null, expiresAt: string | null, problem: SessionProblem | null, confirmation: MfaState | null = null) => {
     if (actor) markReturningDevice();  // from now on a signed-out visit opens sign-in, not registration
     setMe(actor);
     setSessionExpiresAt(expiresAt);
     setSessionProblem(problem);
+    setMfa(actor ? confirmation : null);
     setReady(true);
   }, []);
 
@@ -173,7 +182,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     if (!t) { settle(null, null, null); return; }
     const verdict = await checkSession(t);
     if (seq !== epoch.current || getToken() !== t) return;  // superseded: a newer check, sign-in or sign-out answers instead
-    if (verdict.kind === "valid") settle(verdict.actor, verdict.expiresAt, null);
+    if (verdict.kind === "valid") settle(verdict.actor, verdict.expiresAt, null, verdict.mfa);
     else if (verdict.kind === "invalid") { markEnded(); signedOut(); }
     // No verdict: keep the token, since nothing shows the session ended, but show no account, so nothing protected is
     // rendered or requested until a later check confirms it.
@@ -194,6 +203,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     if (verdict.kind === "unknown") throw verdict.problem.error;
     setMe(verdict.actor);
     setSessionExpiresAt(verdict.expiresAt);
+    setMfa(verdict.mfa);
   }, [signedOut]);
 
   // A 401 for the stored session from any API call (lib/api.ts drops late ones for an earlier session): sign in again.
@@ -214,6 +224,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
       setMe(null);
       setSessionExpiresAt(null);
       setSessionProblem(null);
+      setMfa(null);
       setReady(false);
       void loadSession();
     };
@@ -246,7 +257,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     epoch.current++;  // newer than any check still in flight, whose answer is about an earlier (or no) token
     setToken(session.token);
     held.current = session.token;
-    settle(session.actor, utcInstant(session.expires_at), null);
+    settle(session.actor, utcInstant(session.expires_at), null, mfaState(session.mfa));
     return session.actor;
   }, [settle]);
 
@@ -275,6 +286,8 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     setToken(token);
     held.current = token;
     setSessionExpiresAt(utcInstant(expiresAt));
+    // POST /auth/step-up confirms the new session with a key (app/step_up.py sets its step_up_at).
+    setMfa((m) => (m ? { ...m, verified: true, enrolled: m.required ? true : m.enrolled } : m));
   }, []);
 
   /* Signing out ends the session on the server, waiting at most LOGOUT_TIMEOUT_MS so that a server that does not answer
@@ -302,7 +315,7 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   }, [router, signedOut]);
 
   return (
-    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, login, startSession, logout, refresh: loadSession, reloadAccess, adoptSession }}>
+    <Ctx.Provider value={{ me, ready, actorId: me?.actor_id ?? "", sessionExpiresAt, sessionProblem, mfa, login, startSession, logout, refresh: loadSession, reloadAccess, adoptSession }}>
       {children}
     </Ctx.Provider>
   );

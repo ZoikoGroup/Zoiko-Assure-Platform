@@ -2,10 +2,15 @@
 
 Covers the one-time .env bootstrap, sign-in, role boundaries, organisation create/edit/suspend/reactivate, tenant
 isolation for a new organisation, and the audit trail. All passwords here are generated per run.
+
+Security review D1/D2 (migration 0020): the Super Admin signs in with a password and a security key and confirms every
+platform write with the key (tests/platform_helpers.py); an appointed Organisation Admin chooses a first password through
+the single-use link emailed to them, and no response carries a password.
 """
 import pytest
 from sqlalchemy import func, select
 
+import platform_helpers as helpers
 from conftest import H
 
 
@@ -26,13 +31,12 @@ def _bootstrap(env):
 
 @pytest.fixture(scope="module")
 def super_admin(client):
-    from app.auth import generate_password
-    pw = generate_password()
-    _bootstrap({"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": "platform.root@test.example", "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
-    r = _login(client, "platform.root@test.example", pw)
-    assert r.status_code == 200, r.text
-    assert r.json()["actor"]["permissions"] == ["manage_organisations"]
-    return r.json()["token"]
+    """The bootstrap Super Admin, signed in with its password and its security key: {"id", "email", "headers", ...}."""
+    who = helpers.super_admin(client, "platform.root@test.example")
+    me = client.get("/api/auth/session", headers=who["headers"]).json()
+    assert me["actor"]["permissions"] == ["manage_organisations"]
+    assert me["mfa"] == {"required": True, "verified": True, "enrolled": True}
+    return who
 
 
 def test_bootstrap_is_one_time_and_never_resets_passwords(client):
@@ -75,7 +79,7 @@ def test_bootstrap_fails_closed(client):
 
 
 def test_super_admin_manages_the_registry_but_never_customer_data(client, super_admin):
-    r = client.get("/api/platform/organisations", headers=_auth(super_admin))
+    r = client.get("/api/platform/organisations", headers=super_admin["headers"])
     assert r.status_code == 200
     cz = next(o for o in r.json() if o["tenant_id"] == "tenant-zoiko-group")
     assert cz["status"] == "ACTIVE" and cz["entities"] and cz["cells"]
@@ -83,12 +87,12 @@ def test_super_admin_manages_the_registry_but_never_customer_data(client, super_
                        "entities", "cells", "admins", "profile"}  # registry metadata only (profile: migration 0019)
     for path in ("/api/evidence", "/api/dashboard", "/api/obligations", "/api/audit", "/api/org/tenant",
                  "/api/applicability/evaluations", "/api/exceptions"):
-        assert client.get(path, headers=_auth(super_admin)).status_code == 403, path
+        assert client.get(path, headers=super_admin["headers"]).status_code == 403, path
     # A bootstrap appointment is part of the organisation's administrative history.
     from app.auth import generate_password
     _bootstrap({"ZA_BOOTSTRAP_ORG_ADMIN_EMAIL": "history.owner@test.example", "ZA_BOOTSTRAP_ORG_ADMIN_PASSWORD": generate_password(),
                 "ZA_BOOTSTRAP_ORG_TENANT_ID": "tenant-zoiko-group"})
-    detail = client.get("/api/platform/organisations/tenant-zoiko-group", headers=_auth(super_admin)).json()
+    detail = client.get("/api/platform/organisations/tenant-zoiko-group", headers=super_admin["headers"]).json()
     assert "account.bootstrap_created" in {e["action"] for e in detail["admin_events"]}
     assert "history.owner@test.example" in {a["email"] for a in detail["admins"]}
 
@@ -107,8 +111,8 @@ def test_no_api_path_grants_super_admin_or_chooses_placement(client, super_admin
     probes = [{**base, "admin": {**base["admin"], "roles": ["SUPER_ADMIN"]}},
               {**base, "entity": {**base["entity"], "home_cell_id": "uk-south-cell-b"}},
               {**base, "isolation_tier": "DEDICATED"}, {**base, "tenant_id": "tenant-zoiko-group"}]
-    for body in probes:
-        assert client.post("/api/platform/organisations", headers=_auth(super_admin), json=body).status_code == 422
+    for body in probes:  # each confirmed with the key, so the refusal is the body's
+        assert helpers.post(client, super_admin, "/api/platform/organisations", json=body).status_code == 422
 
 
 def test_organisation_lifecycle_isolation_and_audit(client, super_admin):
@@ -117,22 +121,21 @@ def test_organisation_lifecycle_isolation_and_audit(client, super_admin):
     body = {"legal_name": "Acme Fintech Holdings", "entity": {"legal_name": "Acme Payments Ltd", "country": "gb",
                                                              "registration_ref": "12345678"},
             "admin": {"display_name": "Ada Admin", "email": "Ada.Admin@Acme-Test.example"}}
-    r = client.post("/api/platform/organisations", headers=_auth(super_admin), json=body)
+    r = helpers.post(client, super_admin, "/api/platform/organisations", json=body)
     assert r.status_code == 201, r.text
     org = r.json()
-    tid, temp = org["tenant_id"], org["initial_admin_password"]
+    tid = org["tenant_id"]
+    assert "initial_admin_password" not in org and org["admin_enrolment"]["status"] == "LINK_SENT"  # D1: no password
     assert org["status"] == "ACTIVE" and org["isolation_tier"] == "POOLED" and org["cells"] == [CELL_ID]
     assert org["entities"][0]["country"] == "GB" and org["admins"][0]["email"] == "ada.admin@acme-test.example"
-    assert client.post("/api/platform/organisations", headers=_auth(super_admin), json=body).status_code == 409  # same admin email
+    assert helpers.post(client, super_admin, "/api/platform/organisations", json=body).status_code == 409  # same admin email
 
-    # The Organisation Admin must replace the temporary password before using anything else.
-    lr = _login(client, "ada.admin@acme-test.example", temp)
-    assert lr.status_code == 200 and lr.json()["must_change_password"] is True
+    # The Organisation Admin has no password until they choose one through the link emailed to them.
+    assert _login(client, "ada.admin@acme-test.example", generate_password()).status_code == 401
+    new_pw = helpers.enrol_admin(client, "ada.admin@acme-test.example")
+    lr = _login(client, "ada.admin@acme-test.example", new_pw)
+    assert lr.status_code == 200 and lr.json()["must_change_password"] is False
     tok = lr.json()["token"]
-    blocked = client.get("/api/org/tenant", headers=_auth(tok))
-    assert blocked.status_code == 403 and blocked.json()["detail"]["error"] == "PASSWORD_CHANGE_REQUIRED"
-    new_pw = generate_password()
-    assert client.post("/api/auth/password", headers=_auth(tok), json={"current_password": temp, "new_password": new_pw}).status_code == 200
     me = client.get("/api/auth/session", headers=_auth(tok)).json()["actor"]
     assert me["must_change_password"] is False and me["roles"] == ["TENANT_OWNER"] and me["tenant_id"] == tid
 
@@ -153,29 +156,30 @@ def test_organisation_lifecycle_isolation_and_audit(client, super_admin):
     assert not any(e["object_id"] == tid for e in client.get("/api/audit", headers=H("actor-cco")).json())
 
     # Edit
-    ed = client.patch(f"/api/platform/organisations/{tid}", headers=_auth(super_admin), json={"legal_name": "Acme Fintech Group"})
+    ed = helpers.patch(client, super_admin, f"/api/platform/organisations/{tid}", json={"legal_name": "Acme Fintech Group"})
     assert ed.status_code == 200 and ed.json()["legal_name"] == "Acme Fintech Group"
     assert "organisation.updated" in {e["action"] for e in ed.json()["admin_events"]}
 
     # Suspend: live sessions end, sign-in is refused, other organisations are unaffected.
-    s = client.post(f"/api/platform/organisations/{tid}/status", headers=_auth(super_admin),
-                    json={"status": "SUSPENDED", "reason": "Contract paused"})
+    s = helpers.post(client, super_admin, f"/api/platform/organisations/{tid}/status",
+                     json={"status": "SUSPENDED", "reason": "Contract paused"})
     assert s.status_code == 200 and s.json()["status"] == "SUSPENDED"
     assert client.get("/api/me", headers=_auth(tok)).status_code == 401
     assert _login(client, "ada.admin@acme-test.example", new_pw).status_code == 403
     assert client.get("/api/me", headers=H(me["actor_id"])).status_code == 403
     assert client.get("/api/me", headers=H("actor-cco")).status_code == 200
-    assert client.post(f"/api/platform/organisations/{tid}/status", headers=_auth(super_admin),
-                       json={"status": "SUSPENDED", "reason": "again"}).status_code == 409
+    assert helpers.post(client, super_admin, f"/api/platform/organisations/{tid}/status",
+                        json={"status": "SUSPENDED", "reason": "again"}).status_code == 409
     # Reactivate
-    a = client.post(f"/api/platform/organisations/{tid}/status", headers=_auth(super_admin),
-                    json={"status": "ACTIVE", "reason": "Contract resumed"})
+    a = helpers.post(client, super_admin, f"/api/platform/organisations/{tid}/status",
+                     json={"status": "ACTIVE", "reason": "Contract resumed"})
     assert a.status_code == 200 and a.json()["status"] == "ACTIVE"
     assert _login(client, "ada.admin@acme-test.example", new_pw).status_code == 200
     changes = [(e["prior_state"], e["new_state"]) for e in a.json()["admin_events"] if e["action"] == "organisation.status_changed"]
     assert ("ACTIVE", "SUSPENDED") in changes and ("SUSPENDED", "ACTIVE") in changes
 
-    # A further Organisation Admin can be appointed; it also starts with a one-time temporary password.
-    ap = client.post(f"/api/platform/organisations/{tid}/admins", headers=_auth(super_admin),
-                     json={"display_name": "Bo Backup", "email": "bo.backup@acme-test.example"})
-    assert ap.status_code == 201 and len(ap.json()["admins"]) == 2 and ap.json()["initial_admin_password"]
+    # A further Organisation Admin is requested, approved by another Super Admin (the organisation has an active admin)
+    # and enrolled through the emailed link; no password appears in any response.
+    ap = helpers.appoint(client, super_admin, tid, "bo.backup@acme-test.example", "Bo Backup")
+    assert ap.status_code == 200 and len(ap.json()["admins"]) == 2 and "initial_admin_password" not in ap.json()
+    assert helpers.enrolment_link_token("bo.backup@acme-test.example")

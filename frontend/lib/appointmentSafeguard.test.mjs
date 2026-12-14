@@ -28,13 +28,14 @@ function fn(src, name) {
   return src.slice(start, end < 0 ? undefined : start + 1 + end);
 }
 
-test("four statements, each naming the organisation where it applies", () => {
-  assert.equal(facts.length, 4);
+test("five statements, each naming the organisation where it applies", () => {
+  assert.equal(facts.length, 5);
   assert.match(facts[0], /^The person you appoint can read all of Acme Bank plc's regulatory records/);
   assert.match(facts[1], /recorded in Acme Bank plc's own audit trail/);
-  assert.match(facts[2], /appointing an email address you control, or signing in with that password yourself, is not permitted/);
-  assert.match(facts[3], /^Only a Super Admin can later remove an Organisation Admin \(confirmed with a security key\) or deactivate their account/);
-  assert.match(facts[3], /only active Organisation Admin: their replacement must be appointed first\./);
+  assert.match(facts[2], /appointing an email address you control is not permitted\.$/);
+  assert.match(facts[3], /^If Acme Bank plc already has an active Organisation Admin, the appointment takes effect only when another Super Admin approves it, and Acme Bank plc's active Organisation Admins are told by email\.$/);
+  assert.match(facts[4], /^Only a Super Admin can later remove an Organisation Admin \(confirmed with a security key\) or deactivate their account/);
+  assert.match(facts[4], /only active Organisation Admin: their replacement must be appointed first\./);
 });
 
 test("access: an Organisation Admin holds read, manage_tenant and delegate_admin (security.py TENANT_OWNER)", () => {
@@ -49,16 +50,52 @@ test("access: an Organisation Admin holds read, manage_tenant and delegate_admin
 
 test("audit: the appointment is recorded in the organisation's own trail with the Super Admin and the email, and its people can read it", () => {
   const appoint = PLATFORM.slice(PLATFORM.indexOf("def _appoint_admin"), PLATFORM.indexOf("class EntitySpec"));
-  assert.match(appoint, /audit\(ctx\.db, action="organisation\.admin_appointed", object_type="Actor", object_id=admin\.actor_id, actor=ctx\.actor,\n\s+tenant_id=tenant_id, new=ORG_ADMIN_ROLE, reason=f"Organisation Admin \{email\}"\)/);
+  assert.match(appoint, /audit\(ctx\.db, action="organisation\.admin_appointed", object_type="Actor", object_id=admin\.actor_id, actor=ctx\.actor,\n\s+tenant_id=t\.tenant_id, new=ORG_ADMIN_ROLE,\n\s+reason=\(f"Organisation Admin \{email\}; \{basis\}; enrolment link emailed to the appointee, expires "/);
+  // Security review D1: who initiated and who approved, and the outcome, are recorded with the organisation.
+  for (const [action, who] of [["organisation.admin_appointment_requested", /initiated by \{ctx\.actor\.actor_id\} \(session \{sid\}\)/],
+    ["organisation.admin_appointment_approved", /initiated by \{a\.requested_by\}[\s\S]*?approved by \{ctx\.actor\.actor_id\} \(session \{sid\}\)/],
+    ["organisation.admin_appointment_rejected", /initiated by \{a\.requested_by\}[\s\S]*?rejected by \{ctx\.actor\.actor_id\} \(session \{sid\}\)/]]) {
+    const at = PLATFORM.indexOf(`action="${action}"`);
+    assert.ok(at > 0, action);
+    const call = PLATFORM.slice(at, PLATFORM.indexOf("[:2000])", at));
+    assert.match(call, /actor=ctx\.actor, tenant_id=tenant_id/, `${action}: in the organisation's own trail`);
+    assert.match(call, who, `${action}: names the Super Admins`);
+  }
   // The organisation's people with read access see it: GET /audit-events is the organisation's own trail ...
   assert.match(read("../../backend/app/routers/core.py"), /def audit_events\([\s\S]*?ctx: Ctx = Depends\(authorize\(\*READ\)\)/);
   // ... and its Access Log offers the platform's administration of the organisation as a category.
   assert.match(read("../components/audit-reporting/AccessLog.tsx"), /\{ value: "organisation", label: "Platform administration of this organisation" \}/);
 });
 
-test("password: both appointment routes return the temporary password to the Super Admin", () => {
-  assert.equal((PLATFORM.match(/out\["initial_admin_password"\] = temp/g) ?? []).length, 2);
-  assert.match(facts[2], /^You will see their temporary password once\./);
+test("password (security review D1): no appointment creates, returns or shows a password; the appointee is emailed a link", () => {
+  assert.doesNotMatch(PLATFORM, /initial_admin_password|generate_temp_password|hash_password|AuthCredential/);
+  const appoint = PLATFORM.slice(PLATFORM.indexOf("def _appoint_admin"), PLATFORM.indexOf("def _active_owners"));
+  assert.match(appoint, /enrolment = send_admin_enrolment\(ctx\.db, tasks, admin, t\.legal_name\)/);
+  // Every appointment goes through _appoint_admin: create, an immediate appointment and an approved request.
+  assert.equal((PLATFORM.match(/= _appoint_admin\(ctx, /g) ?? []).length, 3);
+  assert.match(facts[2], /^They choose their own password through a single-use link emailed to that address, which expires; nobody at Zoiko sees it\./);
+  for (const [name, src] of [["PlatformAdmin.tsx", ADMIN], ["organisations/[id]/page.tsx", RECORD]]) {
+    assert.doesNotMatch(src, /initial_admin_password|OneTimePassword|temporary password/i, name);
+  }
+});
+
+test("second approval (security review D1): an organisation with an active admin gets a request another Super Admin decides", () => {
+  const appoint = PLATFORM.slice(PLATFORM.indexOf("def appoint_admin("), PLATFORM.indexOf("class DecisionIn"));
+  assert.match(appoint, /owners = _active_owners\(db, tenant_id\)\n\s+if not owners:\n\s+_, enrolment = _appoint_admin\(/);
+  assert.match(appoint, /status=APPOINTMENT_PENDING, requested_by=ctx\.actor\.actor_id/);
+  assert.match(appoint, /response\.status_code = 202/);
+  assert.match(PLATFORM, /if a\.requested_by == ctx\.actor\.actor_id:[^\n]*\n(?:\s+#[^\n]*\n)*\s+set_tenant_scope\(ctx\.db, ctx\.actor\.tenant_id\)\n\s+raise ctx\.deny\("SELF_APPROVAL"/);
+  // The organisation's active Organisation Admins are told of the request and of its outcome.
+  for (const kind of ["REQUESTED", "APPOINTED", "REJECTED"]) {
+    assert.match(PLATFORM, new RegExp(`notify_owners_of_appointment\\([\\s\\S]{0,200}?"${kind}"\\)`), kind);
+  }
+  // The page offers the decision to every Super Admin but the requester, and says why.
+  const requests = fn(RECORD, "AppointmentRequests");
+  assert.match(requests, /const mine = r\.requested_by === me\?\.actor_id;/);
+  assert.match(requests, /You requested this: another Super Admin must decide it\./);
+  const decide = fn(RECORD, "DecideAppointment");
+  assert.match(decide, /\/admin-appointments\/\$\{encodeURIComponent\(appointment\.appointment_id\)\}\/\$\{approving \? "approve" : "reject"\}`/);
+  assert.match(decide, /json: \{ reason: reason\.trim\(\) \}/);
 });
 
 test("removal: only a Super Admin removes an Organisation Admin or deactivates their account, never the last active one", () => {
@@ -73,15 +110,18 @@ test("removal: only a Super Admin removes an Organisation Admin or deactivates t
     assert.match(IAM_ROUTES.slice(IAM_ROUTES.indexOf(route), IAM_ROUTES.indexOf("\n\n\n", IAM_ROUTES.indexOf(route))), /p = iam\.account_target\(ctx, principal_id\)/, route);
   }
   assert.match(IAM, /rule = ASSIGNABILITY\.get\(a\.role_code\)\n\s+if rule is None or not _grantor_holds\(ctx, rule\):\n\s+raise ctx\.deny\("ACCOUNT_NOT_MANAGEABLE"/);
-  // The platform registry removes the role (SA5 BE-01, only after a security-key step-up) and deactivates the account (BE-02).
+  // The platform registry removes the role (SA5 BE-01) and deactivates the account (BE-02), each confirmed with a
+  // security key, as is every other write of the registry (security review D2).
   const routes = [...PLATFORM.matchAll(/@router\.(get|post|patch|put|delete)\("([^"]+)"/g)].map((m) => `${m[1].toUpperCase()} ${m[2]}`);
   assert.deepEqual(routes.sort(), ["GET /organisations", "GET /organisations/{tenant_id}", "PATCH /organisations/{tenant_id}",
-    "POST /organisations", "POST /organisations/{tenant_id}/admins", "POST /organisations/{tenant_id}/admins/{actor_id}/revoke",
-    "POST /organisations/{tenant_id}/review", "POST /organisations/{tenant_id}/status", "POST /principals/{principal_id}/deactivate",
-    "POST /principals/{principal_id}/reactivate"]);
-  assert.match(PLATFORM, /def review_organisation\([^)]*ctx: Ctx = Depends\(SUPER_ADMIN_ONLY\)\)/);
+    "POST /organisations", "POST /organisations/{tenant_id}/admin-appointments/{appointment_id}/approve",
+    "POST /organisations/{tenant_id}/admin-appointments/{appointment_id}/reject", "POST /organisations/{tenant_id}/admins",
+    "POST /organisations/{tenant_id}/admins/{actor_id}/revoke", "POST /organisations/{tenant_id}/review",
+    "POST /organisations/{tenant_id}/status", "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate"]);
+  assert.match(PLATFORM, /def review_organisation\([^)]*ctx: Ctx = Depends\(REVIEW_ORGANISATION\)\)/);
   assert.match(PLATFORM, /def revoke_organisation_admin\([^)]*ctx: Ctx = Depends\(SUPER_ADMIN_STEPPED_UP\)\)/);
-  assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
+  assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = _confirmed\("organisation\.revoke_admin", "actor_id", "Remove an Organisation Admin role", REASON\)$/m);
+  assert.match(PLATFORM, /^    return authorize\("manage_organisations", human=True, platform=True, step_up=action, step_up_subject=subject,\n\s+step_up_label=label, step_up_shows=shows\)$/m);
   // Neither leaves an ACTIVE organisation with no active Organisation Admin: the replacement is appointed first.
   assert.match(PLATFORM, /def revoke_org_admin\([\s\S]*?\n    _keep_an_admin\(db, t, p\.actor_id\)\n/);
   assert.match(PLATFORM, /def deactivate_principal\([\s\S]*?if p\.status == ACCOUNT_ACTIVE:\n\s+_keep_an_admin\(ctx\.db, t, p\.actor_id\)/);
@@ -111,7 +151,7 @@ test("the acknowledgement is given for one address: changing it withdraws the ac
   assert.equal(isAcknowledged("", ""), false);
   assert.equal(plausibleEmail("a@b.c"), true);
   assert.equal(plausibleEmail("a@b"), false);
-  assert.match(acknowledgementLabel("ada@acme.example"), /^I confirm that ada@acme\.example belongs to the person being appointed, that I do not control it/);
+  assert.match(acknowledgementLabel("ada@acme.example"), /^I confirm that ada@acme\.example belongs to the person being appointed and that I do not control it\.$/);
   assert.match(acknowledgementLabel(""), /^I confirm that this email address belongs/);
 });
 

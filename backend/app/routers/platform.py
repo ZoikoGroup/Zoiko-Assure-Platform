@@ -9,27 +9,37 @@ PostgreSQL RLS: writes stamp only the target organisation's tenant scope; the cr
 documented `system_scope` read of registry metadata. Every change is audited under the affected organisation, so that
 organisation's own audit trail shows what the platform did. There is no endpoint that grants SUPER_ADMIN
 (WF-IAM-01: no "make super admin" button).
+
+Security review D1/D2 (migration 0020):
+* Every write here needs a WebAuthn confirmation of that one action on that one target, for the request's exact body
+  (``authorize(step_up=...)``, app/step_up.py consume_action_proof), on top of the Super Admin's key-confirmed sign-in
+  (app/security.py get_ctx). The person is shown the action and the values it confirms first (``_confirmed``).
+* No password is ever generated for, or shown about, an Organisation Admin. An appointed admin's account is created
+  without one, and a single-use, expiring enrolment link is emailed to the admin's own address
+  (app/registration.py send_admin_enrolment); without deliverable email, appointing is refused (503 EMAIL_UNAVAILABLE).
+* Appointing an admin to an organisation that already has an active one is a request (org_admin_appointment) that only
+  a second, independent Super Admin can approve or reject; the organisation's active admins are emailed at each step.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from ..accounts import ORG_ADMIN_ROLE
-from ..auth import generate_password, hash_password
 from ..db import CELL_ID, capability, set_tenant_scope
 from ..engines.locks import xact_lock
 from ..iam import (close_assignment, end_sessions, is_current, provision_roles, set_account_status,
                    sync_role_cache)
-from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, ORG_ACTIVE, ORG_PENDING_REVIEW,
-                      ORG_REJECTED, Actor, AuditEvent, AuthCredential, AuthSession, Cell, LegalEntity, RoleAssignment,
-                      Subject, Tenant, new_id)
-from ..platform import audit, emit, sha256_hex
+from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, APPOINTMENT_APPROVED,
+                      APPOINTMENT_PENDING, APPOINTMENT_REJECTED, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor,
+                      AdminAppointment, AuditEvent, AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant,
+                      new_id)
+from ..platform import audit, emit, ensure_utc, sha256_hex
 from ..security import Ctx, Requirement, authorize, system_scope
 
 router = APIRouter(prefix="/platform")
@@ -41,8 +51,40 @@ STATUSES = ("PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED")
 StatusFilter = Literal["PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED"]
 
 
-# Reads and mutations: the deny-by-default route guard, so every refusal is one audited decision (Ctx.check).
+# Reads: the deny-by-default route guard, so every refusal is one audited decision (Ctx.check).
 SUPER_ADMIN_ONLY = authorize("manage_organisations", human=True, platform=True)
+
+
+def _confirmed(action: str, subject: str | None, label: str, *shows: tuple[str, str]):
+    """The guard of a Super Admin write: SUPER_ADMIN_ONLY plus a WebAuthn confirmation of `action` on the target named
+    by path parameter `subject`, for the request's exact body (security review D2; Requirement.step_up). `label` and
+    `shows` (label, dotted body path) are what the person is shown before their key confirms it (STEP_UP_DISPLAY)."""
+    return authorize("manage_organisations", human=True, platform=True, step_up=action, step_up_subject=subject,
+                     step_up_label=label, step_up_shows=shows)
+
+
+REASON = ("Reason", "reason")
+CREATE_ORGANISATION = _confirmed(
+    "organisation.create", None, "Create an organisation", ("Legal name", "legal_name"),
+    ("Legal entity", "entity.legal_name"), ("Country", "entity.country"),
+    ("Registration reference", "entity.registration_ref"), ("Organisation Admin", "admin.display_name"),
+    ("Organisation Admin email", "admin.email"))
+EDIT_ORGANISATION = _confirmed("organisation.edit", "tenant_id", "Rename an organisation", ("New legal name", "legal_name"))
+SET_ORGANISATION_STATUS = _confirmed("organisation.status", "tenant_id", "Change an organisation's status",
+                                     ("New status", "status"))
+REVIEW_ORGANISATION = _confirmed("organisation.review", "tenant_id", "Decide an organisation's registration review",
+                                 ("Decision", "decision"), REASON)
+APPOINT_ADMIN = _confirmed("organisation.appoint_admin", "tenant_id", "Appoint an Organisation Admin",
+                           ("Name", "display_name"), ("Email", "email"))
+APPROVE_APPOINTMENT = _confirmed("organisation.approve_admin_appointment", "appointment_id",
+                                 "Approve an Organisation Admin appointment request", REASON)
+REJECT_APPOINTMENT = _confirmed("organisation.reject_admin_appointment", "appointment_id",
+                                "Reject an Organisation Admin appointment request", REASON)
+DEACTIVATE_PRINCIPAL = _confirmed("principal.deactivate", "principal_id", "Deactivate an account", REASON)
+REACTIVATE_PRINCIPAL = _confirmed("principal.reactivate", "principal_id", "Reactivate an account", REASON)
+
+# How long a request to appoint an admin to an organisation that already has one waits for the second Super Admin.
+APPOINTMENT_APPROVAL_HOURS = 72
 
 
 def _admins(db, tenant_ids: list[str]) -> dict[str, list[dict]]:
@@ -98,7 +140,19 @@ def _detail(ctx: Ctx, t: Tenant) -> dict:
     view["admin_events"] = [{"action": e.action, "actor_id": e.actor_id, "prior_state": e.prior_state,
                              "new_state": e.new_state, "reason": e.reason, "recorded_at": e.recorded_at,
                              "record_seq": e.record_seq} for e in events]
+    now = datetime.now(timezone.utc)
+    view["admin_appointments"] = [_appointment_view(a, now) for a in db.execute(
+        select(AdminAppointment).where(AdminAppointment.tenant_id == t.tenant_id)
+        .order_by(AdminAppointment.requested_at.desc()).limit(20)).scalars()]
     return view
+
+
+def _appointment_view(a: AdminAppointment, now: datetime) -> dict:
+    expired = a.status == APPOINTMENT_PENDING and ensure_utc(a.expires_at) <= now
+    return {"appointment_id": a.appointment_id, "email": a.email, "display_name": a.display_name,
+            "status": "EXPIRED" if expired else a.status, "requested_by": a.requested_by,
+            "requested_at": a.requested_at, "expires_at": a.expires_at, "decided_by": a.decided_by,
+            "decided_at": a.decided_at, "decision_reason": a.decision_reason, "actor_id": a.actor_id}
 
 
 EMAIL_TAKEN = "An account with this email already exists"
@@ -135,22 +189,30 @@ def _email_index_violation(e: IntegrityError) -> bool:
     return name == ACTOR_EMAIL_INDEX or (name is None and ACTOR_EMAIL_INDEX in str(e.orig))  # SQLite names the index
 
 
-def _appoint_admin(ctx: Ctx, tenant_id: str, display_name: str, email: str) -> str:
-    """Create a TENANT_OWNER with a one-time temporary password (hash stored, change required at first sign-in)."""
-    temp = generate_password()
-    admin = Actor(tenant_id=tenant_id, actor_type="HUMAN", display_name=display_name.strip(), email=email,
+def _appoint_admin(ctx: Ctx, t: Tenant, display_name: str, email: str, tasks: BackgroundTasks, *,
+                   basis: str) -> tuple[Actor, dict]:
+    """Create a TENANT_OWNER account with no password and email its holder a single-use enrolment link (security
+    review D1: nobody but the appointee ever chooses or sees the password). `basis`: who initiated and who approved the
+    appointment, for the audit record. Returns the account and what may be shown about the link (never the link)."""
+    from ..registration import send_admin_enrolment
+    admin = Actor(tenant_id=t.tenant_id, actor_type="HUMAN", display_name=display_name.strip(), email=email,
                   roles=[], authority_basis=f"Organisation Admin appointed by {ctx.actor.display_name}")
     _add_account(ctx.db, admin)
-    # The organisation's first administrator, as a recorded TENANT-scope assignment (ZA-IAM-001 §22; Stage 4b). The
-    # Super Admin gains no role in the organisation by doing this.
+    # A recorded TENANT-scope assignment (ZA-IAM-001 §22; Stage 4b). The Super Admin gains no role in the organisation
+    # by doing this.
     provision_roles(ctx.db, admin, [ORG_ADMIN_ROLE], source="PLATFORM_APPOINTMENT", granted_by=ctx.actor,
                     authority=list(ctx.authority), reason=f"Organisation Admin appointed by {ctx.actor.display_name}")
-    with capability(ctx.db, "auth"):  # written now, while the identity tables are reachable
-        ctx.db.add(AuthCredential(actor_id=admin.actor_id, password_hash=hash_password(temp), must_change=True))
-        ctx.db.flush()
+    enrolment = send_admin_enrolment(ctx.db, tasks, admin, t.legal_name)
     audit(ctx.db, action="organisation.admin_appointed", object_type="Actor", object_id=admin.actor_id, actor=ctx.actor,
-          tenant_id=tenant_id, new=ORG_ADMIN_ROLE, reason=f"Organisation Admin {email}")
-    return temp
+          tenant_id=t.tenant_id, new=ORG_ADMIN_ROLE,
+          reason=(f"Organisation Admin {email}; {basis}; enrolment link emailed to the appointee, expires "
+                  f"{ensure_utc(enrolment['expires_at']).isoformat()}; session {ctx.db.info.get('auth_session_id')}")
+          [:2000])
+    return admin, enrolment
+
+
+def _active_owners(db, tenant_id: str) -> list[dict]:
+    return [a for a in _admins(db, [tenant_id])[tenant_id] if a["status"] == ACCOUNT_ACTIVE]
 
 
 # Names and reasons are trimmed before their length check, as AccountStatusIn is (TASK-059): whitespace alone is not a
@@ -273,24 +335,30 @@ def provision_organisation(db, cell: Cell, *, legal_name: str, entity: EntitySpe
 
 
 @router.post("/organisations", status_code=201)
-def create_organisation(body: OrganisationIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+def create_organisation(body: OrganisationIn, tasks: BackgroundTasks, response: Response,
+                        ctx: Ctx = Depends(CREATE_ORGANISATION)):
+    """Create an organisation and its first Organisation Admin. The admin gets no password from anyone: a single-use
+    enrolment link is emailed to them (`admin_enrolment` says where and until when). Needs deliverable email."""
+    from ..registration import _require_mail
+    _require_mail()
     db = ctx.db
     cell = provisioning_cell(db)
     email = body.admin.email.strip().lower()
     if _email_taken(db, email):
         raise HTTPException(409, EMAIL_TAKEN)
     t = provision_organisation(db, cell, legal_name=body.legal_name, entity=body.entity, actor=ctx.actor)
-    tenant_id = t.tenant_id
-    temp = _appoint_admin(ctx, tenant_id, body.admin.display_name, email)
+    # A new organisation has no admin to protect, so one Super Admin's confirmed action appoints its first.
+    _, enrolment = _appoint_admin(ctx, t, body.admin.display_name, email, tasks,
+                                  basis=f"first admin of a new organisation, appointed by {ctx.actor.actor_id}")
     db.commit()
     out = _detail(ctx, t)
-    # Shown once to the Super Admin for secure hand-over; only its hash is stored and it must be changed at first sign-in.
-    out["initial_admin_password"] = temp
+    out["admin_enrolment"] = enrolment
+    response.headers["Cache-Control"] = "no-store"
     return out
 
 
 @router.patch("/organisations/{tenant_id}")
-def edit_organisation(tenant_id: str, body: OrganisationEdit, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+def edit_organisation(tenant_id: str, body: OrganisationEdit, ctx: Ctx = Depends(EDIT_ORGANISATION)):
     t = _load(ctx, tenant_id)
     new_name = body.legal_name.strip()
     if new_name != t.legal_name:
@@ -302,7 +370,7 @@ def edit_organisation(tenant_id: str, body: OrganisationEdit, ctx: Ctx = Depends
 
 
 @router.post("/organisations/{tenant_id}/status")
-def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SET_ORGANISATION_STATUS)):
     db = ctx.db
     # ZA-BE02-ZA1, Option A (project-lead authorisation under the SA5 approval, 4 December 2026): an organisation is
     # reactivated only while it has an active Organisation Admin. Decided under the organisation's admin lock, which
@@ -350,7 +418,7 @@ class ReviewIn(BaseModel):
 
 @router.post("/organisations/{tenant_id}/review")
 def review_organisation(tenant_id: str, body: ReviewIn, tasks: BackgroundTasks,
-                        ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+                        ctx: Ctx = Depends(REVIEW_ORGANISATION)):
     """Decide a self-registered organisation's review (the project's instruction of 10 December 2026): APPROVE makes it
     ACTIVE, so its people reach the modules their roles permit; REJECT makes it REJECTED (final) and ends its people's
     sessions. Only while it is PENDING_REVIEW (409 otherwise), with a mandatory reason. Decided under the organisation's
@@ -376,16 +444,152 @@ def review_organisation(tenant_id: str, body: ReviewIn, tasks: BackgroundTasks,
     return out
 
 
+APPOINTMENT_PENDING_ALREADY = {"error": "APPOINTMENT_ALREADY_PENDING",
+                               "message": "An appointment of this person to this organisation is already waiting for a "
+                                          "second Super Admin's decision."}
+
+
 @router.post("/organisations/{tenant_id}/admins", status_code=201)
-def appoint_admin(tenant_id: str, body: AdminSpec, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
-    t = _load(ctx, tenant_id)
+def appoint_admin(tenant_id: str, body: AdminSpec, tasks: BackgroundTasks, response: Response,
+                  ctx: Ctx = Depends(APPOINT_ADMIN)):
+    """Appoint an Organisation Admin (security review D1). Never returns a password: the appointee is emailed a
+    single-use enrolment link. If the organisation has no active Organisation Admin, the appointment takes effect now
+    (201, `admin_enrolment`). If it has one, this is a request (202, `appointment`) that a second, independent Super
+    Admin approves or rejects (POST .../admin-appointments/{id}/approve | reject); the organisation's active admins are
+    emailed about it. Decided under the organisation's admin lock, so two requests cannot both see "no active admin"."""
+    from ..registration import _require_mail, notify_owners_of_appointment
+    _require_mail()
+    db = ctx.db
+    t = _lock_admins(ctx, tenant_id)
+    if t.status == ORG_REJECTED:
+        raise HTTPException(409, REJECTED_FINAL)
     email = body.email.strip().lower()
-    if _email_taken(ctx.db, email):
+    if _email_taken(db, email):
         raise HTTPException(409, EMAIL_TAKEN)
-    temp = _appoint_admin(ctx, tenant_id, body.display_name, email)
-    ctx.db.commit()
+    owners = _active_owners(db, tenant_id)
+    if not owners:
+        _, enrolment = _appoint_admin(ctx, t, body.display_name, email, tasks,
+                                      basis=f"initiated and approved by {ctx.actor.actor_id} (the organisation had no "
+                                            f"active Organisation Admin, so no second approval applies)")
+        db.commit()
+        out = _detail(ctx, t)
+        out["admin_enrolment"] = enrolment
+        response.headers["Cache-Control"] = "no-store"
+        return out
+    now = datetime.now(timezone.utc)
+    if any(a.email == email and ensure_utc(a.expires_at) > now for a in db.execute(select(AdminAppointment).where(
+            AdminAppointment.tenant_id == tenant_id, AdminAppointment.status == APPOINTMENT_PENDING)).scalars()):
+        raise HTTPException(409, APPOINTMENT_PENDING_ALREADY)
+    sid = db.info.get("auth_session_id")
+    a = AdminAppointment(tenant_id=tenant_id, email=email, display_name=body.display_name.strip(),
+                         status=APPOINTMENT_PENDING, requested_by=ctx.actor.actor_id, requested_session_id=sid,
+                         requested_at=now, expires_at=now + timedelta(hours=APPOINTMENT_APPROVAL_HOURS))
+    db.add(a)
+    db.flush()
+    notified = notify_owners_of_appointment(tasks, t.legal_name, owners, f"{a.display_name} ({email})", "REQUESTED")
+    audit(db, action="organisation.admin_appointment_requested", object_type="AdminAppointment",
+          object_id=a.appointment_id, actor=ctx.actor, tenant_id=tenant_id, new=APPOINTMENT_PENDING,
+          reason=(f"Organisation Admin {email}; initiated by {ctx.actor.actor_id} (session {sid}); needs a second "
+                  f"Super Admin's approval by {ensure_utc(a.expires_at).isoformat()} because the organisation has "
+                  f"{len(owners)} active Organisation Admin(s); {notified} of them notified")[:2000])
+    db.commit()
     out = _detail(ctx, t)
-    out["initial_admin_password"] = temp
+    out["appointment"] = _appointment_view(a, now)
+    response.status_code = 202
+    return out
+
+
+class DecisionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def _decidable_appointment(ctx: Ctx, tenant_id: str, appointment_id: str) -> tuple[Tenant, AdminAppointment]:
+    """The pending appointment request a Super Admin other than its requester may decide now, locked, under the
+    organisation's admin lock; or the refusal."""
+    t = _lock_admins(ctx, tenant_id)
+    a = ctx.db.get(AdminAppointment, appointment_id, with_for_update=True)
+    if a is None or a.tenant_id != tenant_id:
+        raise HTTPException(404, {"error": "APPOINTMENT_NOT_FOUND", "message": "No such appointment request."})
+    if a.requested_by == ctx.actor.actor_id:  # ZA-IAM-001 §18: cannot self-approve (also a CHECK in migration 0020)
+        # The refusal is recorded under the Super Admin's own (platform) scope, as every refusal is: under the
+        # organisation's scope taken above, row-level security would hide the Super Admin's own account (PostgreSQL).
+        set_tenant_scope(ctx.db, ctx.actor.tenant_id)
+        raise ctx.deny("SELF_APPROVAL", "An Organisation Admin appointment is decided by a Super Admin other than "
+                                        "the one who requested it.",
+                       public={"error": "SELF_APPROVAL_FORBIDDEN",
+                               "message": "Another Super Admin must decide an appointment you requested."})
+    if a.status != APPOINTMENT_PENDING:
+        raise HTTPException(409, {"error": "APPOINTMENT_DECIDED", "message": "This appointment has been decided."})
+    if ensure_utc(a.expires_at) <= datetime.now(timezone.utc):
+        raise HTTPException(409, {"error": "APPOINTMENT_EXPIRED",
+                                  "message": "This appointment request has expired; request it again."})
+    return t, a
+
+
+@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve")
+def approve_admin_appointment(tenant_id: str, appointment_id: str, body: DecisionIn, tasks: BackgroundTasks,
+                              response: Response, ctx: Ctx = Depends(APPROVE_APPOINTMENT)):
+    """The second, independent Super Admin approves an appointment request: the account is created without a password
+    and its holder is emailed a single-use enrolment link; the organisation's active admins are told. Audited under the
+    organisation as organisation.admin_appointment_approved and organisation.admin_appointed, naming the requester, the
+    approver and both sessions."""
+    from ..registration import _require_mail, notify_owners_of_appointment
+    _require_mail()
+    db = ctx.db
+    t, a = _decidable_appointment(ctx, tenant_id, appointment_id)
+    if t.status == ORG_REJECTED:
+        raise HTTPException(409, REJECTED_FINAL)
+    if _email_taken(db, a.email):
+        raise HTTPException(409, EMAIL_TAKEN)
+    owners = _active_owners(db, tenant_id)
+    sid = db.info.get("auth_session_id")
+    basis = (f"appointment {a.appointment_id} initiated by {a.requested_by} (session {a.requested_session_id}) and "
+             f"approved by {ctx.actor.actor_id}")
+    admin, enrolment = _appoint_admin(ctx, t, a.display_name, a.email, tasks, basis=basis)
+    now = datetime.now(timezone.utc)
+    a.status, a.decided_by, a.decided_at = APPOINTMENT_APPROVED, ctx.actor.actor_id, now
+    a.decided_session_id, a.decision_reason, a.actor_id = sid, body.reason, admin.actor_id
+    db.flush()
+    notified = notify_owners_of_appointment(tasks, t.legal_name, owners, f"{a.display_name} ({a.email})", "APPOINTED")
+    audit(db, action="organisation.admin_appointment_approved", object_type="AdminAppointment",
+          object_id=a.appointment_id, actor=ctx.actor, tenant_id=tenant_id, prior=APPOINTMENT_PENDING,
+          new=APPOINTMENT_APPROVED,
+          reason=(f"Organisation Admin {a.email} (account {admin.actor_id}); initiated by {a.requested_by} (session "
+                  f"{a.requested_session_id}); approved by {ctx.actor.actor_id} (session {sid}); {notified} active "
+                  f"Organisation Admin(s) notified; {body.reason}")[:2000])
+    db.commit()
+    out = _detail(ctx, t)
+    out["admin_enrolment"] = enrolment
+    out["appointment"] = _appointment_view(a, now)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/reject")
+def reject_admin_appointment(tenant_id: str, appointment_id: str, body: DecisionIn, tasks: BackgroundTasks,
+                             ctx: Ctx = Depends(REJECT_APPOINTMENT)):
+    """A Super Admin other than the requester rejects an appointment request; no account is created. Audited as
+    organisation.admin_appointment_rejected; the organisation's active admins are told."""
+    from ..registration import notify_owners_of_appointment
+    db = ctx.db
+    t, a = _decidable_appointment(ctx, tenant_id, appointment_id)
+    sid = db.info.get("auth_session_id")
+    now = datetime.now(timezone.utc)
+    a.status, a.decided_by, a.decided_at = APPOINTMENT_REJECTED, ctx.actor.actor_id, now
+    a.decided_session_id, a.decision_reason = sid, body.reason
+    db.flush()
+    notified = notify_owners_of_appointment(tasks, t.legal_name, _active_owners(db, tenant_id),
+                                            f"{a.display_name} ({a.email})", "REJECTED")
+    audit(db, action="organisation.admin_appointment_rejected", object_type="AdminAppointment",
+          object_id=a.appointment_id, actor=ctx.actor, tenant_id=tenant_id, prior=APPOINTMENT_PENDING,
+          new=APPOINTMENT_REJECTED,
+          reason=(f"Organisation Admin {a.email}; initiated by {a.requested_by} (session {a.requested_session_id}); "
+                  f"rejected by {ctx.actor.actor_id} (session {sid}); {notified} active Organisation Admin(s) "
+                  f"notified; {body.reason}")[:2000])
+    db.commit()
+    out = _detail(ctx, t)
+    out["appointment"] = _appointment_view(a, now)
     return out
 
 
@@ -466,7 +670,7 @@ def _org_admin_account(ctx: Ctx, principal_id: str) -> tuple[Actor, Tenant]:
 
 
 @router.post("/principals/{principal_id}/deactivate")
-def deactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+def deactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(DEACTIVATE_PRINCIPAL)):
     """SA5 BE-02: deactivate an Organisation Admin's account. Its sessions are revoked at once; it is refused at sign-in
     and on every request until reactivated. Its admin assignment stays (removing the role is BE-01). Refused if it is
     the last active admin of an ACTIVE organisation. Audited under the organisation as account.deactivated."""
@@ -480,7 +684,7 @@ def deactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = De
 
 
 @router.post("/principals/{principal_id}/reactivate")
-def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
+def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(REACTIVATE_PRINCIPAL)):
     """SA5 BE-02: reactivate a deactivated Organisation Admin's account (status only; no session is restored). Audited
     under the organisation as account.reactivated."""
     p, t = _org_admin_account(ctx, principal_id)
@@ -490,9 +694,9 @@ def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = De
     return _detail(ctx, t)
 
 
-# SA1 BE-01 permission: "manage_organisations + step-up". The step-up is a WebAuthn step-up of the caller's own session
-# within STEP_UP_MAX_AGE_SECONDS (app/step_up.py, migration 0016).
-SUPER_ADMIN_STEPPED_UP = authorize("manage_organisations", human=True, platform=True, step_up=True)
+# SA1 BE-01 permission: "manage_organisations + step-up". Since migration 0020 the step-up is a WebAuthn confirmation of
+# this one action on this one admin (app/step_up.py consume_action_proof), as for every other write here.
+SUPER_ADMIN_STEPPED_UP = _confirmed("organisation.revoke_admin", "actor_id", "Remove an Organisation Admin role", REASON)
 REVOKE_ORG_ADMIN: Requirement = SUPER_ADMIN_STEPPED_UP.za_requirement
 
 
@@ -502,8 +706,8 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
     as role.revoked (per assignment, with its history event) and organisation.admin_revoked. The caller commits.
 
     The authorization decision, step-up included, is made here as well as by the route guard, so this cannot be called
-    around it."""
-    ctx.check(REVOKE_ORG_ADMIN)
+    around it: the confirmation must name this very admin (one the route guard already consumed counts once)."""
+    ctx.check(REVOKE_ORG_ADMIN, params={"actor_id": principal_id})
     reason = (reason or "").strip()
     if not 3 <= len(reason) <= 500:
         raise HTTPException(422, "A reason of 3 to 500 characters is required")
@@ -529,7 +733,7 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
 def revoke_organisation_admin(tenant_id: str, actor_id: str, body: AccountStatusIn,
                               ctx: Ctx = Depends(SUPER_ADMIN_STEPPED_UP)):
     """SA5 BE-01: revoke an Organisation Admin (SA1: POST /platform/organisations/{id}/admins/{actor_id}/revoke
-    {reason}). Needs a WebAuthn step-up within the last few minutes (403 STEP_UP_REQUIRED otherwise). Returns the
+    {reason}). Needs a WebAuthn confirmation of this revocation (403 STEP_UP_REQUIRED otherwise). Returns the
     organisation as GET /platform/organisations/{id} does, with `revocation`: what was revoked."""
     out = revoke_org_admin(ctx, tenant_id, actor_id, body.reason)
     ctx.db.commit()

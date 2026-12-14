@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import secrets
 import sys
@@ -39,8 +40,11 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import ACCOUNT_ACTIVE, Actor, AuthEnrolmentCode, AuthWebauthnCredential
-from .platform import audit, ensure_utc
+if __name__ == "__main__":  # an operator tool, as app.migrate: backend/.env may supply DATABASE_ADMIN_URL. Must run
+    os.environ.setdefault("ZA_ADMIN_TOOL", "1")  # before app.db is first imported (by .models, below).
+
+from .models import ACCOUNT_ACTIVE, Actor, AuthEnrolmentCode, AuthWebauthnCredential  # noqa: E402
+from .platform import audit, ensure_utc  # noqa: E402
 
 FIRST_KEY, RECOVERY = "FIRST_KEY", "RECOVERY"
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"  # RFC 4648 base32: no 0/1/8/9, so no O/0 or I/1 confusion
@@ -203,7 +207,11 @@ def _main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="platform accounts, their keys and live codes")
     a = p.parse_args(argv)
 
-    from .db import AdminSession
+    from .db import AdminSession, admin_engine
+    if admin_engine is None:  # no migration-role URL: say so instead of failing on an unbound session
+        print("ERROR DATABASE_ADMIN_URL (the migration role) is not set. Run this command where migrations run, "
+              "with DATABASE_ADMIN_URL in backend/.env or the environment.", file=sys.stderr)
+        return 1
     try:
         with AdminSession() as db:
             if a.cmd == "status":

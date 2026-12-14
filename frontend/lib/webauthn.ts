@@ -1,4 +1,5 @@
-/* Security-key step-up (SA5 BE-01, SA1 BE-07 slice): what the browser and the API exchange. Pure functions only (no React,
+/* Security keys (SA5 BE-01, SA1 BE-07 slice; security review D2: a Super Admin confirms the sign-in and every platform
+   write with one): what the browser and the API exchange. Pure functions only (no React,
    no requests, no browser globals when imported), so lib/webauthn.test.mjs can check them, and the backend contract they
    rely on (backend/app/step_up.py, app/security.py), in Node.
 
@@ -109,14 +110,99 @@ export function assertionJSON(c: CredentialLike) {
 }
 
 /* ------------------------------------------------------------------------------------------------- refusals */
-/** The answer app/security.py gives an action guarded with a step-up (403 {"error": "STEP_UP_REQUIRED"}) when the
- *  session has none within the last few minutes. Only a principal who holds the permission ever gets it. */
+/** The answer app/security.py gives a platform write guarded with a step-up (403 {"error": "STEP_UP_REQUIRED", "action",
+ *  "subject_id", "message"}) when the request carries no confirmation of that action on that target (security review
+ *  D2). Only a principal who holds the permission ever gets it. */
 export const STEP_UP_REQUIRED = "STEP_UP_REQUIRED";
 export function isStepUpRequired(e: unknown): boolean {
   if (!e || typeof e !== "object") return false;
   const { status, detail } = e as { status?: unknown; detail?: unknown };
   return status === 403 && !!detail && typeof detail === "object" && (detail as { error?: unknown }).error === STEP_UP_REQUIRED;
 }
+
+/* ------------------------------------------------------------------------------- confirming one platform write */
+/** The request header that carries a confirmation (backend app/security.py STEP_UP_HEADER). */
+export const STEP_UP_HEADER = "X-Step-Up";
+/** What a STEP_UP_REQUIRED refusal asks to have confirmed: the action and its target (null when it has none, as for
+ *  creating an organisation). POST /auth/step-up/action-options takes exactly this. */
+export type ActionToConfirm = { action: string; subject_id: string | null };
+/** The action and target a refusal asks to have confirmed; null for any other error. STEP_UP_FAILED (a confirmation
+ *  was sent and refused: expired, used, for another action or target, or another session's) is not asked again. */
+export function actionToConfirm(e: unknown): ActionToConfirm | null {
+  if (!isStepUpRequired(e)) return null;
+  const d = (e as { detail: { action?: unknown; subject_id?: unknown } }).detail;
+  if (typeof d.action !== "string" || !d.action) return null;
+  return { action: d.action, subject_id: typeof d.subject_id === "string" ? d.subject_id : null };
+}
+/** The X-Step-Up value for an answered PLATFORM_ACTION challenge: base64url of the JSON {challenge_id, credential}
+ *  (backend app/step_up.py `_proof`). The server checks that the challenge is this session's, for this action, target
+ *  and exact request body, unused and unexpired, and that an enrolled key signed it. */
+export function stepUpProof(challenge_id: string, credential: unknown): string {
+  return bytesToB64url(new TextEncoder().encode(JSON.stringify({ challenge_id, credential })));
+}
+
+/** What a PLATFORM_ACTION challenge confirms, as POST /auth/step-up/action-options states it (backend app/step_up.py
+ *  action_options): the action in words, its target, the values in the request body, and the body's SHA-256 (hex),
+ *  which the challenge ends with, so the key signs it. Shown to the person before their key is asked. */
+export type ActionConfirmation = {
+  action: string;
+  label: string;
+  target: { kind: string; id: string } | null;
+  values: { label: string; value: string }[];
+  body_sha256: string;
+};
+/** `o` as an ActionConfirmation, or null when it is not one (nothing is then confirmed). */
+export function actionConfirmation(o: unknown): ActionConfirmation | null {
+  if (!o || typeof o !== "object") return null;
+  const { action, label, target, values, body_sha256 } = o as Record<string, unknown>;
+  if (typeof action !== "string" || !action || typeof label !== "string" || !label) return null;
+  if (typeof body_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(body_sha256) || !Array.isArray(values)) return null;
+  const shown = values.map((v) => (v && typeof v === "object" && typeof (v as { label?: unknown }).label === "string"
+    && typeof (v as { value?: unknown }).value === "string" ? { label: (v as { label: string }).label, value: (v as { value: string }).value } : null));
+  if (shown.some((v) => v === null)) return null;
+  let t: ActionConfirmation["target"] = null;
+  if (target !== null && target !== undefined) {
+    const { kind, id } = target as Record<string, unknown>;
+    if (typeof kind !== "string" || typeof id !== "string") return null;
+    t = { kind, id };
+  }
+  return { action, label, target: t, values: shown as ActionConfirmation["values"], body_sha256 };
+}
+
+/** How long the browser waits for a confirmation, in milliseconds from when the challenge's options arrived: the options'
+ *  relative `timeout` (app/step_up.py: CHALLENGE_SECONDS * 1000), else two minutes, and never more than ten. Never
+ *  `expires_at` against this browser's clock: that time is on the server's clock, so a browser clock a few minutes ahead
+ *  would see a fresh challenge as expired, and one behind would wait for an answer the server already refuses. The server
+ *  checks the expiry itself; this only stops the browser waiting past it (the dialog closes, the key prompt is withdrawn). */
+export const CONFIRMATION_WINDOW_MS = 120_000;
+export function confirmationWindowMs(o: { timeout?: unknown } | null | undefined): number {
+  const t = o?.timeout;
+  return typeof t === "number" && Number.isFinite(t) && t > 0 ? Math.min(t, 600_000) : CONFIRMATION_WINDOW_MS;
+}
+
+/** SHA-256 (lower-case hex) of `text`'s UTF-8 bytes, as the server digests a request body (app/step_up.py
+ *  body_digest), so the browser can check that the challenge is for the body it is about to send. */
+export async function bodyDigestHex(text: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return Array.from(d, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/* ---------------------------------------------------------------------------------------- sign-in confirmation */
+/** A session's sign-in confirmation, as sign-in and GET /auth/session report it (`mfa`, backend app/auth.py
+ *  mfa_state): `required`: the account signs in with a security key as well as its password (a platform Super Admin);
+ *  `verified`: this session has been confirmed with one; `enrolled`: the account has a key to do it with (null when not
+ *  required). Until a required confirmation is given, the server refuses the session everything but setting up and
+ *  confirming a key (403 MFA_REQUIRED / MFA_ENROLMENT_REQUIRED). */
+export type MfaState = { required: boolean; verified: boolean; enrolled: boolean | null };
+/** `value` as an MfaState, or null when it is not one (an older server, or no session). */
+export function mfaState(value: unknown): MfaState | null {
+  if (!value || typeof value !== "object") return null;
+  const { required, verified, enrolled } = value as Record<string, unknown>;
+  if (typeof required !== "boolean" || typeof verified !== "boolean") return null;
+  return { required, verified, enrolled: typeof enrolled === "boolean" ? enrolled : null };
+}
+/** Whether the session must still be confirmed with a security key before anything else is shown. */
+export const needsKeyConfirmation = (m: MfaState | null | undefined): boolean => !!m?.required && !m.verified;
 
 /** GET /auth/step-up. */
 export type StepUpStatus = {
@@ -145,6 +231,7 @@ export function browserKeyProblem(e: unknown, registering = false): string | nul
   switch (name) {
     case "NotAllowedError":
     case "AbortError":
+    case "TimeoutError":  // the prompt withdrawn when the challenge ran out (lib/api.ts confirmAction)
       return "The security key prompt was closed or timed out before a key answered. Nothing was changed; try again when your key is ready.";
     case "InvalidStateError":
       return registering

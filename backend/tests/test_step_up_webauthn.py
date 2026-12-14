@@ -32,7 +32,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import select, text
 
 from conftest import H, add_principal
-from test_account_lifecycle import LAST_ADMIN, _audit, _live, _member, _org, _owner_assignments, _token
+from platform_helpers import SoftKey, organisation, post, proof
+from test_account_lifecycle import LAST_ADMIN, _audit, _live, _member, _owner_assignments, _token
 from test_authorization import db_fingerprint, denials
 
 TAG = secrets.token_hex(3)
@@ -60,46 +61,10 @@ def _b64(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
-class SoftKey:
-    """A WebAuthn authenticator in software: an ES256 key pair, a credential ID and a signature counter."""
-
-    def __init__(self):
-        self.key = ec.generate_private_key(ec.SECP256R1())
-        self.cred_id = os.urandom(32)
-        self.counter = 0
-
-    def _cose(self) -> bytes:
-        n = self.key.public_key().public_numbers()
-        return cbor2.dumps({1: 2, 3: -7, -1: 1, -2: n.x.to_bytes(32, "big"), -3: n.y.to_bytes(32, "big")})
-
-    @staticmethod
-    def _client_data(kind: str, challenge: str, origin: str) -> bytes:
-        return json.dumps({"type": kind, "challenge": challenge, "origin": origin, "crossOrigin": False}).encode()
-
-    def create(self, options: dict, *, origin=ORIGIN, rp_id=None, uv=True, challenge=None) -> dict:
-        pk = options["public_key"]
-        cdj = self._client_data("webauthn.create", challenge or pk["challenge"], origin)
-        auth = (hashlib.sha256((rp_id or pk["rp"]["id"]).encode()).digest() + bytes([0x01 | (0x04 if uv else 0) | 0x40])
-                + struct.pack(">I", self.counter) + b"\0" * 16 + struct.pack(">H", len(self.cred_id)) + self.cred_id
-                + self._cose())
-        att = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth})
-        return {"id": _b64(self.cred_id), "rawId": _b64(self.cred_id), "type": "public-key",
-                "response": {"clientDataJSON": _b64(cdj), "attestationObject": _b64(att)}}
-
-    def get(self, options: dict, *, origin=ORIGIN, rp_id=None, uv=True, advance=1, signer=None, challenge=None) -> dict:
-        pk = options["public_key"]
-        self.counter += advance
-        cdj = self._client_data("webauthn.get", challenge or pk["challenge"], origin)
-        auth = (hashlib.sha256((rp_id or pk["rpId"]).encode()).digest() + bytes([0x01 | (0x04 if uv else 0)])
-                + struct.pack(">I", self.counter))
-        sig = (signer or self.key).sign(auth + hashlib.sha256(cdj).digest(), ec.ECDSA(hashes.SHA256()))
-        return {"id": _b64(self.cred_id), "rawId": _b64(self.cred_id), "type": "public-key",
-                "response": {"clientDataJSON": _b64(cdj), "authenticatorData": _b64(auth), "signature": _b64(sig)}}
-
-
 # ------------------------------------------------------------------------------------------------------------ helpers
 def _super_admin(client) -> dict:
-    """A Super Admin of its own, signed in (each test enrols its own keys)."""
+    """A Super Admin of its own, signed in with its password only (each test enrols its own keys). Its bootstrap
+    password is temporary, so it is changed first (security review D2)."""
     from app.accounts import bootstrap_accounts
     from app.auth import generate_password
     from app.db import AdminSession
@@ -108,8 +73,12 @@ def _super_admin(client) -> dict:
         bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
     who = {"email": email, "pw": pw}
     r = client.post("/api/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200 and r.json()["must_change_password"], r.text
     who.update(id=r.json()["actor"]["actor_id"], headers={"Authorization": f"Bearer {r.json()['token']}"})
+    new = generate_password()
+    r = client.post("/api/auth/password", headers=who["headers"], json={"current_password": pw, "new_password": new})
+    assert r.status_code == 200, r.text
+    who["pw"] = new
     return who
 
 
@@ -166,7 +135,13 @@ def _stepped_up(client) -> tuple[dict, SoftKey]:
     who = _super_admin(client)
     key = _enrol(client, who)
     assert _step_up(client, who, key).status_code == 200
+    who["key"] = key
     return who, key
+
+
+def _org(client, who, admins: int = 1) -> dict:
+    """A fresh organisation with enrolled admins (tests/platform_helpers.py), created by `who` (key-confirmed)."""
+    return organisation(client, who, admins=admins)
 
 
 def _session_of(headers: dict):
@@ -213,8 +188,8 @@ def _age_step_up(headers: dict, seconds: int) -> None:
 
 
 def _revoke(client, who, org, pid, reason="Left the company", **body):
-    return client.post(REVOKE.format(t=org["tenant_id"], a=pid), headers=who["headers"],
-                       json={"reason": reason, **body})
+    """The revocation, confirmed with `who`'s key for exactly this admin."""
+    return post(client, who, REVOKE.format(t=org["tenant_id"], a=pid), json={"reason": reason, **body})
 
 
 # ================================================================================== enrolment and step-up (both engines)
@@ -236,8 +211,9 @@ def test_enrolment_and_step_up_replace_the_session_and_are_audited(client, root)
     st = client.get("/api/auth/step-up", headers=root["headers"]).json()
     assert st["fresh"] is True and [k["label"] for k in st["credentials"]] == ["YubiKey 5C"]
     assert _keys(root["id"])[0].sign_count == 1 and _keys(root["id"])[0].last_used_at is not None
-    assert [a for a, _ in _actions(root["id"], "auth.")] == ["auth.login", "auth.enrolment_code_issued",
-                                                            "auth.mfa_enrolled", "auth.step_up"]
+    assert [a for a, _ in _actions(root["id"], "auth.")] == ["auth.login", "auth.password_changed",
+                                                            "auth.enrolment_code_issued", "auth.mfa_enrolled",
+                                                            "auth.step_up"]
     assert _actions(root["id"], "auth.step_up")[0][1] == (f"credential {row.id}; session {before.session_id} replaced "
                                                           f"by {after.session_id}")
 
@@ -348,7 +324,7 @@ def test_another_key_needs_an_enrolled_one_not_a_step_up_and_a_key_registers_onc
 
 
 def test_only_signed_in_human_platform_principals_enrol_or_step_up(client, root):
-    org = _org(client, root)
+    org = _org(client, _stepped_up(client)[0])
     tenant_headers = _token(client, _member(org["tenant_id"], ["TENANT_OWNER"], password="Tenant-pass-123"))
     analyst = _member(None, ["CONTENT_ANALYST"], password="Analyst-pass-123")
     for path in ("/api/auth/webauthn/registration/options", "/api/auth/step-up/options"):
@@ -364,23 +340,25 @@ def test_only_signed_in_human_platform_principals_enrol_or_step_up(client, root)
 
 
 # ============================================================================================= BE-01 route (both engines)
-def test_the_revocation_route_needs_a_fresh_step_up_and_a_refusal_writes_nothing(client):
-    who = _super_admin(client)
+def test_the_revocation_route_needs_a_confirmation_of_this_revocation_and_a_refusal_writes_nothing(client):
+    """Since migration 0020 a fresh session step-up is not enough: the revocation needs a WebAuthn confirmation of
+    revoking this very admin (security review D2). Confirmations themselves: test_platform_admin_security.py."""
+    who, _ = _stepped_up(client)
     org = _org(client, who, admins=2)
-    b = org["admins"][1]["id"]
+    a, b = (x["id"] for x in org["admins"])
+    wrong = proof(client, who, "organisation.revoke_admin", a, json={"reason": "Left"})  # of revoking the other admin
     before, refused = db_fingerprint(), denials(who["id"])
-    r = _revoke(client, who, org, b)  # signed in, no step-up
-    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=b), headers=who["headers"], json={"reason": "Left"})
+    assert r.json()["detail"] == {"error": "STEP_UP_REQUIRED", "action": "organisation.revoke_admin", "subject_id": b,
+                                  "message": r.json()["detail"]["message"]}  # a fresh step-up, but no confirmation
     r = client.post(REVOKE.format(t=org["tenant_id"], a=b), headers=H(who["id"]), json={"reason": "Left"})
-    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")  # no session, so no step-up
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")  # no session, so no confirmation
     assert db_fingerprint() == before and denials(who["id"]) == refused + 2
-    key = _enrol(client, who)
-    assert _step_up(client, who, key).status_code == 200
-    _age_step_up(who["headers"], 301)  # five minutes and a second ago
-    before = db_fingerprint()
-    r = _revoke(client, who, org, b)
-    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")
-    assert db_fingerprint() == before and [a.status for a in _owner_assignments(b)] == ["ACTIVE"]
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=b), headers={**who["headers"], "X-Step-Up": wrong},
+                    json={"reason": "Left"})
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_FAILED")
+    assert _failures(who["id"], "auth.step_up_failed")[-1] == "WRONG_ACTION"
+    assert [x.status for x in _owner_assignments(b)] == ["ACTIVE"]
 
 
 def test_revocation_after_step_up_closes_the_role_ends_sessions_and_returns_the_organisation(client):
@@ -412,8 +390,10 @@ def test_revocation_after_step_up_closes_the_role_ends_sessions_and_returns_the_
 def test_revocation_route_validates_its_body(client, body):
     who, _ = _stepped_up(client)
     org = _org(client, who, admins=2)
+    x = proof(client, who, "organisation.revoke_admin", org["admins"][1]["id"], json=body)
     before = db_fingerprint()
-    r = client.post(REVOKE.format(t=org["tenant_id"], a=org["admins"][1]["id"]), headers=who["headers"], json=body)
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=org["admins"][1]["id"]),
+                    headers={**who["headers"], "X-Step-Up": x}, json=body)
     assert r.status_code == 422 and db_fingerprint() == before
 
 
@@ -422,13 +402,20 @@ def test_revocation_route_keeps_an_admin_and_masks_what_it_cannot_reach(client):
     org, other = _org(client, who), _org(client, who, admins=2)
     only = org["admins"][0]["id"]
     member = _member(org["tenant_id"], ["CONTROL_OWNER"])
+
+    def confirmed(pid):
+        return {**who["headers"], "X-Step-Up": proof(client, who, "organisation.revoke_admin", pid,
+                                                     json={"reason": "Left the company"})}
+    cases = [(tenant, pid, confirmed(pid)) for tenant, pid in (
+        (other["tenant_id"], only), (org["tenant_id"], member["id"]), (org["tenant_id"], "nobody"))]
+    h_only, h_unknown = confirmed(only), confirmed(only)
     before = db_fingerprint()
-    r = _revoke(client, who, org, only)
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=only), headers=h_only, json={"reason": "Left the company"})
     assert (r.status_code, r.json()["detail"]) == (409, LAST_ADMIN)
-    for tenant, pid in ((other["tenant_id"], only), (org["tenant_id"], member["id"]), (org["tenant_id"], "nobody")):
-        r = client.post(REVOKE.format(t=tenant, a=pid), headers=who["headers"], json={"reason": "Left the company"})
+    for tenant, pid, headers in cases:
+        r = client.post(REVOKE.format(t=tenant, a=pid), headers=headers, json={"reason": "Left the company"})
         assert (r.status_code, r.json()["detail"]) == (404, "Organisation Admin not found")
-    r = client.post(REVOKE.format(t="no-such-organisation", a=only), headers=who["headers"],
+    r = client.post(REVOKE.format(t="no-such-organisation", a=only), headers=h_unknown,
                     json={"reason": "Left the company"})
     assert (r.status_code, r.json()["detail"]) == (404, "Organisation not found")
     assert db_fingerprint() == before
@@ -446,9 +433,11 @@ def test_no_other_principal_reaches_the_revocation_and_none_is_told_about_step_u
     plain = _member(None, ["CONTENT_ANALYST"], password="Analyst-pass-123")  # no step-up either
     callers = {"org admin": _token(client, owner), "stepped-up analyst": analyst_headers["headers"],
                "analyst": _token(client, plain), "agent": H("actor-agent")}
+    x = proof(client, who, "organisation.revoke_admin", b, json={"reason": "Left the company"})  # helps nobody else
     before = db_fingerprint()
     for name, headers in callers.items():
-        r = client.post(REVOKE.format(t=org["tenant_id"], a=b), headers=headers, json={"reason": "Left the company"})
+        r = client.post(REVOKE.format(t=org["tenant_id"], a=b), headers={**headers, "X-Step-Up": x},
+                        json={"reason": "Left the company"})
         assert r.status_code == 403 and isinstance(r.json()["detail"], str), name  # never STEP_UP_REQUIRED
         assert "lacks permission" in r.json()["detail"] or name in ("org admin", "agent"), (name, r.json())
     assert client.post(REVOKE.format(t=org["tenant_id"], a=b), json={"reason": "Left"}).status_code == 401
@@ -456,14 +445,18 @@ def test_no_other_principal_reaches_the_revocation_and_none_is_told_about_step_u
 
 
 def test_the_replaced_token_cannot_be_used_for_the_revocation(client):
-    who = _super_admin(client)
+    who, key = _stepped_up(client)
     org = _org(client, who, admins=2)
-    key = _enrol(client, who)
     old = dict(who["headers"])
-    assert _step_up(client, who, key).status_code == 200
-    r = client.post(REVOKE.format(t=org["tenant_id"], a=org["admins"][1]["id"]), headers=old,
+    x = proof(client, who, "organisation.revoke_admin", org["admins"][1]["id"])
+    assert _step_up(client, who, key).status_code == 200  # the session is replaced again
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=org["admins"][1]["id"]), headers={**old, "X-Step-Up": x},
                     json={"reason": "Left the company"})
     assert r.status_code == 401 and [x.status for x in _owner_assignments(org["admins"][1]["id"])] == ["ACTIVE"]
+    # nor does the old session's confirmation work with the new token
+    r = client.post(REVOKE.format(t=org["tenant_id"], a=org["admins"][1]["id"]),
+                    headers={**who["headers"], "X-Step-Up": x}, json={"reason": "Left the company"})
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_FAILED")
 
 
 def test_the_route_and_the_operation_registry_declare_the_step_up():
@@ -472,12 +465,15 @@ def test_the_route_and_the_operation_registry_declare_the_step_up():
     ops = {(o.method, o.path): o for o in operations(ROUTERS)}
     op = ops[("POST", "/api/platform/organisations/{tenant_id}/admins/{actor_id}/revoke")]
     assert op.operation_id == "platform.revoke_organisation_admin"
-    assert (op.requirement.permissions, op.requirement.human, op.requirement.platform, op.requirement.step_up) == (
-        ("manage_organisations",), True, True, True)
-    assert [k for k, o in ops.items() if o.requirement is not None and o.requirement.step_up] == [
-        ("POST", "/api/platform/organisations/{tenant_id}/admins/{actor_id}/revoke")]
+    assert (op.requirement.permissions, op.requirement.human, op.requirement.platform, op.requirement.step_up,
+            op.requirement.step_up_action, op.requirement.step_up_subject) == (
+        ("manage_organisations",), True, True, True, "organisation.revoke_admin", "actor_id")
+    # Since migration 0020 every Super Admin write needs a confirmation (test_platform_admin_security.py lists them).
+    stepped = {k for k, o in ops.items() if o.requirement is not None and o.requirement.step_up}
+    assert ("POST", "/api/platform/organisations/{tenant_id}/admins/{actor_id}/revoke") in stepped
+    assert all(p.startswith("/api/platform/") and m == "POST" or m == "PATCH" for m, p in stepped)
     for path in ("/api/auth/webauthn/registration/options", "/api/auth/webauthn/registration",
-                 "/api/auth/step-up/options", "/api/auth/step-up"):
+                 "/api/auth/step-up/options", "/api/auth/step-up", "/api/auth/step-up/action-options"):
         r = ops[("POST", path)].requirement
         assert (r.self_service, r.human, r.platform) == (True, True, True), path
     assert ops[("GET", "/api/auth/step-up")].requirement.self_service

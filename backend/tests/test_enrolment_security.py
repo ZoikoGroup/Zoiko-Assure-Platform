@@ -9,6 +9,12 @@ approval fields are blank, so each value is a constant here (app/enrolment.py) t
 F1 as reproduced on 7 December 2026: a copied token of a keyless Super Admin enrolled a key (201), stepped up (200) and
 removed an Organisation Admin (200); the planted key outlived a password change and could not be removed. Every test
 below names the scenario of the implementation brief it covers (S1 to S14).
+
+Security review D2 (migration 0020): a Super Admin's password-only session reaches only the key-setup and recovery-request
+routes (app/security.py MFA_SETUP_ROUTES) until it is confirmed with an enrolled key. Approving another Super Admin's
+recovery, revoking a key and changing a password therefore need a confirmed session too; organisations used as fixtures
+are created by a separate, fully signed-in Super Admin (tests/platform_helpers.py) so each test's own account keeps the
+keys and codes it expects.
 """
 from __future__ import annotations
 
@@ -19,6 +25,7 @@ import pytest
 from sqlalchemy import select, text
 
 from test_account_lifecycle import _audit, _live, _member, _org, _owner_assignments, _token, _wait_until_blocked
+from platform_helpers import super_admin
 from test_authorization import denials
 from test_step_up_webauthn import (SoftKey, _actions, _code, _enrol, _failures, _keys, _options, _revoke, _session_of,
                                    _step_up, _super_admin, pg, relying_party)  # noqa: F401 - fixtures
@@ -77,10 +84,20 @@ def _error(r) -> str:
 
 
 def _two_keys(client) -> tuple[dict, SoftKey, SoftKey]:
+    """A Super Admin with two keys, its sign-in confirmed with the first (D2)."""
     who = _super_admin(client)
     first = _enrol(client, who, label="Primary")
     second = _enrol(client, who, label="Backup", with_key=first)
+    assert _step_up(client, who, first).status_code == 200
     return who, first, second
+
+
+def _approver(client) -> tuple[dict, SoftKey]:
+    """Another Super Admin with a key, its sign-in confirmed with it: a recovery approver (D2)."""
+    who = _super_admin(client)
+    key = _enrol(client, who)
+    assert _step_up(client, who, key).status_code == 200
+    return who, key
 
 
 def _approve(client, approver: dict, key: SoftKey, request_id: str, reason="Identity checked on a video call"):
@@ -100,7 +117,7 @@ def _every_audit_reason() -> str:
 # =============================================================== S1 / S3: the first key (operator code, both engines)
 def test_s1_a_copied_session_alone_cannot_enrol_the_first_key_step_up_or_revoke(client):
     victim = _super_admin(client)
-    org = _org(client, victim, admins=2)
+    org = _org(client, super_admin(client), admins=2)
     attacker = _copy(victim)
     before = denials(victim["id"])
     o = client.post(OPTIONS, headers=attacker["headers"])  # F1 step 1: refused without the code
@@ -120,11 +137,13 @@ def test_s1_a_copied_session_alone_cannot_enrol_the_first_key_step_up_or_revoke(
     assert _keys(victim["id"]) == []
     assert _failures(victim["id"], "auth.mfa_enrolment_failed") == ["CODE_INVALID", "ENROLMENT_CODE_REQUIRED",
                                                                      "CODE_INVALID"]
-    # F1 steps 2 and 3: no key, so no step-up and no revocation.
+    # F1 steps 2 and 3: no key, so no step-up and no revocation. Since D2 the keyless session is refused before the
+    # revocation's own confirmation is asked for: it must enrol a key first.
     so = _options(client, attacker, "step-up")
     assert (so.status_code, _error(so)) == (409, "MFA_NOT_ENROLLED")
-    rv = _revoke(client, attacker, org, org["admins"][0]["id"])
-    assert (rv.status_code, _error(rv)) == (403, "STEP_UP_REQUIRED")
+    rv = client.post(f"/api/platform/organisations/{org['tenant_id']}/admins/{org['admins'][0]['id']}/revoke",
+                     headers=attacker["headers"], json={"reason": "Left the company"})
+    assert (rv.status_code, _error(rv)) == (403, "MFA_ENROLMENT_REQUIRED")
     assert all([x.status for x in _owner_assignments(a["id"])] == ["ACTIVE"] for a in org["admins"])  # both kept
 
 
@@ -138,7 +157,7 @@ def test_s1_a_stolen_password_alone_cannot_enrol_the_first_key_either(client):
 def test_s3_the_first_super_admin_enrols_with_the_operator_code_then_steps_up_and_revokes(client, capsys):
     from app.enrolment import DEFAULT_MINUTES, _main, canonical, code_hash
     sa = _super_admin(client)
-    org = _org(client, sa, admins=2)
+    org = _org(client, super_admin(client), admins=2)
     assert _main(["issue", "--email", sa["email"].upper(), "--issued-by", "Alice Operator",
                   "--reason", "First key for the bootstrap Super Admin"]) == 0
     out = capsys.readouterr().out
@@ -158,7 +177,8 @@ def test_s3_the_first_super_admin_enrols_with_the_operator_code_then_steps_up_an
     used = _code_row(row.code_id)
     assert (used.used_session_id, used.used_credential_id) == (sid, r.json()["id"]) and used.used_at is not None
     assert _step_up(client, sa, key).status_code == 200
-    assert _revoke(client, sa, org, org["admins"][1]["id"]).status_code == 200  # BE-01 unchanged
+    sa["key"] = key
+    assert _revoke(client, sa, org, org["admins"][1]["id"]).status_code == 200  # BE-01, confirmed with the key (D2)
     issued = _audit("auth.enrolment_code_issued", sa["id"])
     assert issued[0][0] is None and issued[0][3] == "FIRST_KEY"  # the operator, not a principal
     assert issued[0][4].startswith(f"code {row.code_id}; issued by operator Alice Operator; valid 30 minutes; ")
@@ -331,8 +351,7 @@ def test_s8_a_key_is_revoked_only_with_another_and_never_the_last(client):
     assert (r.status_code, _error(r)) == (409, "LAST_KEY")
     r = client.post(f"/api/auth/webauthn/credentials/{k1.id}/revocation/options", headers=who["headers"])
     assert (r.status_code, _error(r)) == (404, "KEY_NOT_FOUND")  # already revoked
-    stranger = _super_admin(client)
-    _enrol(client, stranger)
+    stranger, _ = _approver(client)
     r = client.post(f"/api/auth/webauthn/credentials/{k2.id}/revocation/options", headers=stranger["headers"])
     assert (r.status_code, _error(r)) == (404, "KEY_NOT_FOUND")  # someone else's key
 
@@ -354,6 +373,7 @@ def test_s9_lost_key_recovery_needs_another_super_admins_key_and_replaces_the_lo
     approver = _super_admin(client)
     approver_key = _enrol(client, approver)
     other_session = _second_session(client, victim)
+    # The requester has lost the key, so its session is the password-only one: it can still ask for recovery (D2).
     r = client.post(RECOVERY, headers=victim["headers"], json={"reason": "Lost my key on a flight"})
     assert r.status_code == 201, r.text
     req = r.json()
@@ -365,7 +385,11 @@ def test_s9_lost_key_recovery_needs_another_super_admins_key_and_replaces_the_lo
     mine = client.get(RECOVERY, headers=victim["headers"]).json()
     assert req["request_id"] in [x["request_id"] for x in mine["own"]]
     assert req["request_id"] not in [x["request_id"] for x in mine["awaiting_decision"]]  # never offered to its requester
-    # an approver's copied session cannot approve without the approver's key
+    # an approver signed in with the password only cannot even ask to approve (D2) ...
+    r = client.post(f"{RECOVERY}/{req['request_id']}/approval/options", headers=approver["headers"])
+    assert (r.status_code, _error(r)) == (403, "MFA_REQUIRED")
+    assert _step_up(client, approver, approver_key).status_code == 200
+    # ... and an approver's copied session cannot approve without the approver's key
     o = client.post(f"{RECOVERY}/{req['request_id']}/approval/options", headers=_copy(approver)["headers"]).json()
     r = client.post(f"{RECOVERY}/{req['request_id']}/approve", headers=approver["headers"],
                     json={"challenge_id": o["challenge_id"], "credential": SoftKey().get(o), "reason": "Checked"})
@@ -405,9 +429,9 @@ def test_s9_recovery_is_for_a_lost_key_and_a_request_is_decided_once(client):
     keyless = _super_admin(client)
     r = client.post(RECOVERY, headers=keyless["headers"], json={"reason": "No key yet"})
     assert (r.status_code, _error(r)) == (409, "NO_KEY_TO_RECOVER")  # a first key comes from the operator (D1)
-    victim, approver = _super_admin(client), _super_admin(client)
+    victim = _super_admin(client)
     _enrol(client, victim)
-    _enrol(client, approver)
+    approver, _ = _approver(client)
     req = client.post(RECOVERY, headers=victim["headers"], json={"reason": "Lost it"}).json()
     r = client.post(f"{RECOVERY}/{req['request_id']}/reject", headers=approver["headers"],
                     json={"reason": "Could not confirm identity"})
@@ -468,6 +492,7 @@ def test_s13_each_record_names_the_actor_the_session_and_what_authorised_it(clie
     key = _enrol(client, sa)
     assert _step_up(client, sa, key).status_code == 200
     sid1 = _session_of(sa["headers"]).session_id
+    sa["key"] = key
     org = _org(client, sa, admins=2)
     assert _revoke(client, sa, org, org["admins"][1]["id"]).status_code == 200
     [k] = _keys(sa["id"])
@@ -487,6 +512,13 @@ def test_s14_a_password_change_ends_other_sessions_and_keeps_keys_recovery_repla
     sa = _super_admin(client)
     key = _enrol(client, sa)
     other = _second_session(client, sa)
+    # a password-only session of an account with a key cannot change the password: a stolen password alone does not
+    # lock the holder out (D2)
+    r = client.post("/api/auth/password", headers=other["headers"],
+                    json={"current_password": sa["pw"], "new_password": sa["pw"] + "-Rotated-7"})
+    assert (r.status_code, _error(r)) == (403, "MFA_REQUIRED")
+    assert _actions(sa["id"], "auth.password_change_failed")[-1:] == [("auth.password_change_failed", "MFA_REQUIRED")]
+    assert _step_up(client, sa, key).status_code == 200
     r = client.post("/api/auth/password", headers=sa["headers"],
                     json={"current_password": sa["pw"], "new_password": sa["pw"] + "-Rotated-7"})
     assert r.status_code == 200
@@ -523,7 +555,7 @@ def test_the_operator_command_refuses_what_policy_does_not_allow(client, capsys)
     assert _main(["issue", "--email", "nobody@step-up.example", "--issued-by", "Alice", "--reason", "Nobody"]) == 2
     assert _main(base + ["--recovery", "--second-operator", "Bob", "--incident", "INC-1"]) == 2  # no key to recover
     assert _main(base + ["--second-operator", "Bob"]) == 2  # dual-control options belong to recovery only
-    org = _org(client, sa)
+    org = _org(client, super_admin(client))
     owner = org["admins"][0]
     assert _main(["issue", "--email", owner["email"], "--issued-by", "Alice", "--reason", "Tenant user"]) == 2
     err = capsys.readouterr().err
@@ -548,7 +580,7 @@ def test_codes_are_issued_only_for_active_human_platform_accounts(client):
     from app.enrolment import EnrolmentError, issue_code
     from app.models import Actor
     sa = _super_admin(client)
-    owner = _org(client, sa)["admins"][0]
+    owner = _org(client, super_admin(client))["admins"][0]
     leaver = _super_admin(client)
     with AdminSession() as db:
         db.get(Actor, leaver["id"]).status = "DEACTIVATED"
@@ -654,8 +686,7 @@ def test_s11_two_approvers_racing_on_one_request_approve_it_once(client, pg, mon
     import app.step_up as su
     victim = _super_admin(client)
     _enrol(client, victim)
-    a, b = _super_admin(client), _super_admin(client)
-    ka, kb = _enrol(client, a), _enrol(client, b)
+    (a, ka), (b, kb) = _approver(client), _approver(client)
     req = client.post(RECOVERY, headers=victim["headers"], json={"reason": "Lost"}).json()["request_id"]
     opts = {n: client.post(f"{RECOVERY}/{req}/approval/options", headers=w["headers"]).json() for n, w in (("a", a), ("b", b))}
     held, release, state = threading.Event(), threading.Event(), {}
@@ -696,9 +727,10 @@ def test_the_0017_tables_are_reachable_only_under_the_auth_capability_and_rows_c
     from sqlalchemy.exc import ProgrammingError
     from app.db import engine
     from conftest import stamp
-    victim, approver = _super_admin(client), _super_admin(client)
+    victim = _super_admin(client)
     _enrol(client, victim)
-    _approve(client, approver, _enrol(client, approver),
+    approver, approver_key = _approver(client)
+    _approve(client, approver, approver_key,
              client.post(RECOVERY, headers=victim["headers"], json={"reason": "Lost"}).json()["request_id"])
     code = _codes_of(victim["id"])[-1]
     with engine.connect() as c:
