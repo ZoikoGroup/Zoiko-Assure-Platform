@@ -4,6 +4,11 @@ import { type SetStateAction, useCallback, useEffect, useLayoutEffect, useRef, u
 import { useActor } from "./actor";
 
 import { ApiError, isWriteMethod, noAnswerError, temporaryFailure, type ErrorReference } from "./errors";
+import {
+  STEP_UP_HEADER, actionConfirmation, actionToConfirm, assertionJSON, bodyDigestHex, browserKeyProblem, confirmationWindowMs,
+  requestOptions, stepUpProof, webauthnAvailable, type ActionToConfirm, type Challenge, type RequestOptionsJSON,
+} from "./webauthn";
+import { askToConfirm } from "./actionConfirmation";
 
 /* The error class and every classification and wording of failures live in lib/errors.ts (no React, so they can be
    tested in Node). They are re-exported here, so callers keep importing them from "@/lib/api". */
@@ -135,10 +140,64 @@ export async function api<T = any>(path: string, opts: RequestInit & { json?: un
   }
   if (!res.ok) {
     unauthorized(res.status, sent);
-    throw new ApiError(res.status, data?.detail ?? data, referenceOf(res.headers, readable ? data : null), method);
+    const error = new ApiError(res.status, data?.detail ?? data, referenceOf(res.headers, readable ? data : null), method);
+    // A platform write the server refused for want of a security-key confirmation of exactly this action (security
+    // review D2): the person is shown what it confirms, their key is asked once, then the very same bytes are sent again
+    // with it (the confirmation is bound to the exact body). Never for a request that already carried one
+    // (STEP_UP_FAILED is shown as it is), and only for a body that can be sent twice.
+    const wanted = isWriteMethod(method) ? actionToConfirm(error) : null;
+    if (wanted && !carriesConfirmation(opts.headers) && resendable(opts)) {
+      const text = typeof body === "string" ? body : "";
+      const proof = await confirmAction(wanted, error, text);
+      const again: Record<string, string> = { ...(opts.headers as Record<string, string>), [STEP_UP_HEADER]: proof };
+      if (opts.json !== undefined) again["Content-Type"] = "application/json";
+      return api<T>(path, { ...opts, json: undefined, body: text || undefined, headers: again });
+    }
+    throw error;
   }
   if (!readable) throw new ApiError(0, null, referenceOf(res.headers, null), method, "malformed");
   return data as T;
+}
+
+const carriesConfirmation = (headers: RequestInit["headers"]) =>
+  !!headers && Object.keys(headers as Record<string, string>).some((k) => k.toLowerCase() === STEP_UP_HEADER.toLowerCase());
+const resendable = (opts: RequestInit) => opts.body === undefined || opts.body === null || typeof opts.body === "string";
+
+/** Has the person confirm `want`, a platform write the server refused with 403 STEP_UP_REQUIRED (`refused`), whose
+ *  body is exactly `text`, and returns the X-Step-Up value to send it again with: a challenge for exactly that action,
+ *  target and body (POST /auth/step-up/action-options, bound by the server to this session and lasting two minutes);
+ *  what it confirms, shown to the person (lib/actionConfirmation.ts), after checking that the server bound the body
+ *  this browser will send; then the browser's key prompt, and its answer. Cancelling, a browser that cannot use
+ *  security keys, a prompt closed or timed out, or a challenge that ran out before it was answered, ends with the
+ *  refusal itself, worded for the person: nothing was changed, and sending the write again asks again. */
+async function confirmAction(want: ActionToConfirm, refused: ApiError, text: string): Promise<string> {
+  const refusal = (message: string) =>
+    new ApiError(403, { ...(refused.detail as Record<string, unknown>), message }, refused.reference, refused.method);
+  if (typeof window === "undefined" || !webauthnAvailable(window)) {
+    throw refusal("This change must be confirmed with your security key, and this browser cannot use security keys. Nothing was changed. Open Zoiko Assure in a current version of Chrome, Edge, Firefox or Safari, then try again.");
+  }
+  const o = await api<Challenge<RequestOptionsJSON>>("/auth/step-up/action-options", { method: "POST", json: { ...want, body: text } });
+  // The challenge's lifetime, counted from now with its relative timeout (lib/webauthn.ts confirmationWindowMs; never
+  // expires_at against this browser's clock). When it runs out the dialog closes and the key prompt is withdrawn, so the
+  // page never waits on an answer the server would refuse. The server checks the expiry itself.
+  const expiry = AbortSignal.timeout(confirmationWindowMs(o?.public_key));
+  const what = actionConfirmation(o);
+  if (!what || what.action !== want.action || what.body_sha256 !== await bodyDigestHex(text)) {
+    throw refusal("What this change would confirm could not be shown, so your security key was not asked. Nothing was changed; try again.");
+  }
+  if (!(await askToConfirm(what, expiry))) {
+    throw refusal(expiry.aborted
+      ? "The confirmation expired before your security key was used (it lasts two minutes). Nothing was changed; try again for a new one."
+      : "You did not confirm the change with your security key. Nothing was changed.");
+  }
+  let got: Credential | null;
+  try {
+    got = await navigator.credentials.get({ publicKey: requestOptions(o.public_key), signal: expiry });
+  } catch (e) {
+    throw refusal(browserKeyProblem(e) ?? "The security key could not be used. Nothing was changed; try again.");
+  }
+  if (!got) throw refusal(browserKeyProblem(new DOMException("No credential", "NotAllowedError")) as string);
+  return stepUpProof(o.challenge_id, assertionJSON(got as unknown as Parameters<typeof assertionJSON>[0]));
 }
 
 /** POSTs multipart `form` to `path`, reporting the share of bytes sent through `onProgress` (0–1). `fetch` cannot

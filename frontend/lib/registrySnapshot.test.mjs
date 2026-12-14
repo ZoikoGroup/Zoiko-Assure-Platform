@@ -84,6 +84,17 @@ test("registryRow keeps the registry row and drops the history and any one-time 
   assert.equal(record.initial_admin_password, "Once-Only-1!", "the caller's record is not modified");
 });
 
+test("registryRow also drops what an appointment answers (security review D1): requests, the link notice, the request", () => {
+  const record = {
+    ...ROWS[0], admin_events: [], admin_appointments: [{ appointment_id: "a-1", status: "PENDING" }],
+    admin_enrolment: { email: "ada@acme.example", status: "LINK_SENT", expires_at: "2026-12-14T00:00:00Z" },
+    appointment: { appointment_id: "a-1", status: "PENDING" },
+  };
+  const r = registryRow(record);
+  assert.deepEqual(r, ROWS[0]);
+  for (const k of ["admin_appointments", "admin_enrolment", "appointment"]) assert.equal(k in r, false, k);
+});
+
 test("upsertRegistry replaces an organisation in place, or inserts a new one in creation order, never mutating", () => {
   const frozen = Object.freeze([...ROWS]);
   const renamed = { ...ROWS[1], legal_name: "Northwind Group" };

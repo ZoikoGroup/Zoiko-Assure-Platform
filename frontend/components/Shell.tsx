@@ -9,11 +9,14 @@ import { api, errText } from "@/lib/api";
 import { SESSION_CHECK_TIMEOUT_MS, personaOf, useAuth, type SessionProblem } from "@/lib/actor";
 import { APPROVAL_STATUS_PATH, isPendingReview, isPublicAuthPath, publicPageTitle } from "@/lib/authFlow";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
+import { needsKeyConfirmation } from "@/lib/webauthn";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
 import { AccessDenied } from "./AccessDenied";
+import { ActionConfirmationHost } from "./ActionConfirmation";
 import { IdleSignOut } from "./IdleSignOut";
 import { PLATFORM_SCREENS, PlatformFrame } from "./PlatformShell";
+import { StepUpPanel } from "./StepUp";
 import { ThemeToggle } from "./ThemeToggle";
 import {
   Breadcrumb, Drawer, Dropdown, DropdownItem, ErrorBox, Field, IconButton, Modal, PageTitleProvider, SearchInput, ToastProvider,
@@ -45,6 +48,10 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     <ToastProvider>
       <PageTitleProvider>
         <Frame>{children}</Frame>
+        {/* What a security key is about to confirm, shown before it is asked (security review D2, lib/api.ts). It draws
+            itself in a layer above every page dialog (components/ActionConfirmation.tsx: being placed after the frame
+            is not enough). It shows nothing until a platform write asks. */}
+        <ActionConfirmationHost />
       </PageTitleProvider>
     </ToastProvider>
   );
@@ -52,7 +59,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
 function Frame({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const { me, ready, sessionProblem } = useAuth();
+  const { me, ready, sessionProblem, mfa } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
   const [synthetic, setSynthetic] = useState(false);
@@ -95,6 +102,9 @@ function Frame({ children }: { children: React.ReactNode }) {
   if (sessionProblem) return <SessionUnconfirmed />;
   if (!ready || !me) return <ShellSkeleton narrow={collapsed} />;
   if (me.must_change_password) return <ForcedPasswordChange />;
+  // A platform Super Admin's password opens nothing until the sign-in is confirmed with a security key (security review
+  // D2); the backend refuses the session every other route meanwhile.
+  if (needsKeyConfirmation(mfa)) return <SignInKeyConfirmation />;
   // An organisation awaiting review (a self-registration): its review status page alone, drawn like the account pages,
   // and nothing of the app (lib/actor.tsx sends every other address there). The review page of an approved organisation
   // is left at once for the dashboard. The backend refuses a pending organisation's people every module route.
@@ -673,6 +683,26 @@ function ForcedPasswordChange() {
           <p className="mb-4 mt-1 text-[13px] text-slate-600">{shortName(me?.display_name)}, you signed in with a temporary password. Choose a new one to continue.</p>
           <PasswordForm currentLabel="Temporary password" submitLabel="Set password and continue" onChanged={refresh} />
           <button type="button" className="btn-ghost mt-3 w-full justify-center" onClick={logout}>Sign out</button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/** Shown instead of the app until a platform Super Admin's sign-in is confirmed with a security key (or, with none yet,
+ *  one is registered with the operator's enrolment code and then used). The session is then replaced by the confirmed
+ *  one and the app opens; the account is read again so what the server says is what is shown. */
+function SignInKeyConfirmation() {
+  const { me, reloadAccess, logout } = useAuth();
+  const [busy, setBusy] = useState(false);
+  return (
+    <main className="flex min-h-screen items-center justify-center px-4">
+      <div className="w-full max-w-md">
+        <div className="mb-5 flex justify-center"><Logo /></div>
+        <div className="card space-y-3 p-5">
+          <h1 className="text-base font-semibold text-slate-900">One more step, {shortName(me?.display_name)}</h1>
+          <StepUpPanel onBusy={setBusy} onConfirmed={() => { void reloadAccess().catch(() => {}); }} />
+          <button type="button" className="btn-ghost w-full justify-center" disabled={busy} onClick={() => void logout()}>Sign out</button>
         </div>
       </div>
     </main>

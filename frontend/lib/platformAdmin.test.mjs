@@ -75,20 +75,39 @@ test("the registry filters are the list route's own: status and a 1-100 characte
 
 test("every registry route is the Super Admin's only (manage_organisations, a human platform principal)", () => {
   assert.match(PLATFORM, /^SUPER_ADMIN_ONLY = authorize\("manage_organisations", human=True, platform=True\)$/m);
-  assert.match(PLATFORM, /^SUPER_ADMIN_STEPPED_UP = authorize\("manage_organisations", human=True, platform=True, step_up=True\)$/m);
+  // Security review D2: every write also needs a WebAuthn confirmation of that one action on that one target.
+  assert.match(PLATFORM, /^    return authorize\("manage_organisations", human=True, platform=True, step_up=action, step_up_subject=subject,\n\s+step_up_label=label, step_up_shows=shows\)$/m);
   const routes = [...PLATFORM.matchAll(/^@router\.(get|post|patch)\("([^"]+)"/gm)].map((m) => [`${m[1].toUpperCase()} ${m[2]}`, m[0]]);
-  assert.deepEqual(routes.map(([r]) => r), ["GET /organisations", "GET /organisations/{tenant_id}", "POST /organisations",
-    "PATCH /organisations/{tenant_id}", "POST /organisations/{tenant_id}/status", "POST /organisations/{tenant_id}/review",
-    "POST /organisations/{tenant_id}/admins",
-    "POST /principals/{principal_id}/deactivate", "POST /principals/{principal_id}/reactivate",
-    "POST /organisations/{tenant_id}/admins/{actor_id}/revoke"]);
-  // Removing an Organisation Admin (SA5 BE-01) also needs a security-key step-up within the last few minutes.
-  const STEPPED_UP = new Set(["POST /organisations/{tenant_id}/admins/{actor_id}/revoke"]);
+  const GUARD = {
+    "GET /organisations": "SUPER_ADMIN_ONLY",
+    "GET /organisations/{tenant_id}": "SUPER_ADMIN_ONLY",
+    "POST /organisations": "CREATE_ORGANISATION",
+    "PATCH /organisations/{tenant_id}": "EDIT_ORGANISATION",
+    "POST /organisations/{tenant_id}/status": "SET_ORGANISATION_STATUS",
+    "POST /organisations/{tenant_id}/review": "REVIEW_ORGANISATION",
+    "POST /organisations/{tenant_id}/admins": "APPOINT_ADMIN",
+    "POST /organisations/{tenant_id}/admin-appointments/{appointment_id}/approve": "APPROVE_APPOINTMENT",
+    "POST /organisations/{tenant_id}/admin-appointments/{appointment_id}/reject": "REJECT_APPOINTMENT",
+    "POST /principals/{principal_id}/deactivate": "DEACTIVATE_PRINCIPAL",
+    "POST /principals/{principal_id}/reactivate": "REACTIVATE_PRINCIPAL",
+    "POST /organisations/{tenant_id}/admins/{actor_id}/revoke": "SUPER_ADMIN_STEPPED_UP",
+  };
+  assert.deepEqual(routes.map(([r]) => r), Object.keys(GUARD));
   for (const [route, decorator] of routes) {
     const guard = block(PLATFORM, decorator).match(/ctx: Ctx = Depends\((\w+)\)/);
     assert.ok(guard, `${route} takes the request's Ctx`);
-    assert.equal(guard[1], STEPPED_UP.has(route) ? "SUPER_ADMIN_STEPPED_UP" : "SUPER_ADMIN_ONLY", route);
+    assert.equal(guard[1], GUARD[route], route);
+    if (route.startsWith("GET ")) continue;
+    // Each write's guard confirms its own action, on the target its path names.
+    const param = route.match(/\{(\w+)\}(?:\/(?:approve|reject|revoke|status|review|admins|deactivate|reactivate))?$/)?.[1];
+    // _confirmed(action, subject parameter or None, what the person is shown, the body values shown ...)
+    const def = PLATFORM.match(new RegExp(`^${GUARD[route]} = _confirmed\\(\\s*"([a-z_.]+)",\\s*(?:"(\\w+)"|None),\\s*"([^"]+)"`, "m"));
+    assert.ok(def, `${GUARD[route]} is a confirmed guard`);
+    assert.equal(def[2], param, `${route}: confirmed on {${param}}`);
+    assert.match(def[3], /^[A-Z][^.]+$/, `${route}: says in words what is confirmed`);
   }
+  const actions = [...PLATFORM.matchAll(/^\w+ = _confirmed\(\s*"([a-z_.]+)"/gm)].map((m) => m[1]);
+  assert.equal(new Set(actions).size, actions.length, "one action per write");
   // The role holds that one permission, so nothing else on the platform is served to it.
   assert.match(SECURITY, /"SUPER_ADMIN": \{"manage_organisations"\}/);
 });

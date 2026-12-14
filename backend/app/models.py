@@ -195,6 +195,39 @@ class Actor(Base):
     job_title: Mapped[str | None] = mapped_column(String(120))
 
 
+APPOINTMENT_PENDING, APPOINTMENT_APPROVED, APPOINTMENT_REJECTED = "PENDING", "APPROVED", "REJECTED"
+
+
+class AdminAppointment(Base):
+    """A Super Admin's request to appoint an Organisation Admin (TENANT_OWNER) to an organisation that already has an
+    active one, and the independent decision on it by another Super Admin (migration 0020; ZA-IAM-001 §18 "cannot
+    self-approve"). Nothing here confers access: the account and its role are created only when the request is
+    APPROVED (``actor_id``). The decider can never be the requester (CHECK). Organisation-scoped (tenant_isolation), so
+    a request is written and decided under the target organisation's scope, as every other Super Admin write is."""
+    __tablename__ = "org_admin_appointment"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'APPROVED', 'REJECTED')", name="ck_org_admin_appointment_status"),
+        CheckConstraint("(status = 'PENDING') = (decided_at IS NULL)", name="ck_org_admin_appointment_decided"),
+        CheckConstraint("decided_by IS NULL OR decided_by <> requested_by", name="ck_org_admin_appointment_independent"),
+        CheckConstraint("(status = 'APPROVED') = (actor_id IS NOT NULL)", name="ck_org_admin_appointment_account"),
+        CheckConstraint("expires_at > requested_at", name="ck_org_admin_appointment_expiry"),
+    )
+    appointment_id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("org_tenant.tenant_id"), index=True)
+    email: Mapped[str] = mapped_column(String(200))
+    display_name: Mapped[str] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(16), default=APPOINTMENT_PENDING)
+    requested_by: Mapped[str] = mapped_column(String(36))
+    requested_session_id: Mapped[str] = mapped_column(String(36))
+    requested_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    decided_by: Mapped[str | None] = mapped_column(String(36))
+    decided_at: Mapped[datetime | None] = mapped_column(TS)
+    decided_session_id: Mapped[str | None] = mapped_column(String(36))
+    decision_reason: Mapped[str | None] = mapped_column(Text)
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+
+
 class AuthCredential(Base):
     """Interactive sign-in credential (scrypt). Only HUMAN / EXTERNAL_AUDITOR actors hold one;
     agents and services authenticate with workload identity, never passwords."""
@@ -247,10 +280,15 @@ class AuthWebauthnCredential(Base):
 class AuthWebauthnChallenge(Base):
     """A single-use WebAuthn challenge, bound to the principal and the session that asked for it, with a short life.
     ADD_KEY, REVOKE_KEY and APPROVE_RECOVERY challenges authorise one operation with an enrolled key; ``subject_id``
-    names what that operation acts on (migration 0017)."""
+    names what that operation acts on (migration 0017). PLATFORM_ACTION challenges (migration 0020) authorise one
+    platform write: ``action`` names the operation (app/security.py STEP_UP_ACTIONS) and ``subject_id`` its target, and
+    the answer is consumed in the same transaction as that write (app/step_up.py consume_action_proof)."""
     __tablename__ = "auth_webauthn_challenge"
-    __table_args__ = (CheckConstraint("purpose IN ('REGISTER', 'STEP_UP', 'ADD_KEY', 'REVOKE_KEY', 'APPROVE_RECOVERY')",
-                                      name="ck_auth_webauthn_challenge_purpose"),)
+    __table_args__ = (
+        CheckConstraint("purpose IN ('REGISTER', 'STEP_UP', 'ADD_KEY', 'REVOKE_KEY', 'APPROVE_RECOVERY', "
+                        "'PLATFORM_ACTION')", name="ck_auth_webauthn_challenge_purpose"),
+        CheckConstraint("(purpose = 'PLATFORM_ACTION') = (action IS NOT NULL)", name="ck_auth_webauthn_challenge_action"),
+    )
     challenge_id: Mapped[str] = _id()
     actor_id: Mapped[str] = mapped_column(String(36), index=True)
     session_id: Mapped[str] = mapped_column(String(36))
@@ -260,6 +298,7 @@ class AuthWebauthnChallenge(Base):
     expires_at: Mapped[datetime] = mapped_column(TS)
     used_at: Mapped[datetime | None] = mapped_column(TS)
     subject_id: Mapped[str | None] = mapped_column(String(36))
+    action: Mapped[str | None] = mapped_column(String(64))
 
 
 class AuthEnrolmentCode(Base):
@@ -314,7 +353,7 @@ class AuthRecoveryRequest(Base):
 
 # ---------------------------------------------------------------- self-registration and federated sign-in (0018)
 # Identity tables, like auth_session: reachable only under the signed `auth` capability (FORCE RLS, migration 0018).
-AUTH_TOKEN_PURPOSES = ("VERIFY_EMAIL", "ONBOARDING", "RESET_PASSWORD")
+AUTH_TOKEN_PURPOSES = ("VERIFY_EMAIL", "ONBOARDING", "RESET_PASSWORD", "ADMIN_ENROLMENT")
 FEDERATION_OUTCOMES = ("SIGNED_IN", "ONBOARDING", "VERIFY_EMAIL", "LINK_REQUIRED", "REFUSED")
 
 
@@ -355,11 +394,14 @@ class AuthRegistration(Base):
 
 
 class AuthToken(Base):
-    """A single-use, short-lived token sent by email (VERIFY_EMAIL, RESET_PASSWORD) or returned once to the person who
-    proved who they are (ONBOARDING). Only the SHA-256 of the token is held; it names a registration or an account."""
+    """A single-use, short-lived token sent by email (VERIFY_EMAIL, RESET_PASSWORD, ADMIN_ENROLMENT) or returned once to
+    the person who proved who they are (ONBOARDING). Only the SHA-256 of the token is held; it names a registration or an
+    account. ADMIN_ENROLMENT (migration 0020): the link an appointed Organisation Admin sets their first password with;
+    the platform never sees or returns a password for them (app/routers/platform.py)."""
     __tablename__ = "auth_token"
     __table_args__ = (
-        CheckConstraint("purpose IN ('VERIFY_EMAIL', 'ONBOARDING', 'RESET_PASSWORD')", name="ck_auth_token_purpose"),
+        CheckConstraint("purpose IN ('VERIFY_EMAIL', 'ONBOARDING', 'RESET_PASSWORD', 'ADMIN_ENROLMENT')",
+                        name="ck_auth_token_purpose"),
         CheckConstraint("(registration_id IS NULL) <> (actor_id IS NULL)", name="ck_auth_token_subject"),
         CheckConstraint("expires_at > created_at", name="ck_auth_token_expiry"),
     )

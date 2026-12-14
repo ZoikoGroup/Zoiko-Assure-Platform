@@ -33,7 +33,8 @@ const SECURITY_PY = read("../../backend/app/security.py");
 /* ---------------------------------------------------------------------------------------------- public pages */
 test("the public account pages are exactly these, each has a page, and nothing else is public", () => {
   assert.deepEqual([...flow.PUBLIC_AUTH_PATHS].sort(), [
-    "/forgot-password", "/legal/privacy", "/legal/terms", "/login", "/login/sso", "/onboarding", "/register", "/reset-password", "/verify-email",
+    "/admin-enrolment", "/forgot-password", "/legal/privacy", "/legal/terms", "/login", "/login/sso", "/onboarding", "/register",
+    "/reset-password", "/verify-email",
   ]);
   for (const p of flow.PUBLIC_AUTH_PATHS) {
     assert.ok(flow.isPublicAuthPath(p), p);
@@ -49,6 +50,7 @@ test("the public account pages are exactly these, each has a page, and nothing e
 test("every link the backend emails or redirects to opens a public page", () => {
   for (const [source, page] of [
     [REGISTRATION_PY, "/verify-email?token="], [REGISTRATION_PY, "/reset-password?token="], [REGISTRATION_PY, "/forgot-password"],
+    [REGISTRATION_PY, "/admin-enrolment?token="],
     [REGISTRATION_PY, "/login"], [FEDERATION_PY, "/login/sso?"],
   ]) {
     assert.ok(source.includes(`{app_url()}${page}`), `backend links to ${page}`);
@@ -58,7 +60,7 @@ test("every link the backend emails or redirects to opens a public page", () => 
 
 test("every endpoint the account pages call is a public route on the backend", () => {
   for (const path of ["/register", "/register/resend", "/register/verify", "/onboarding", "/password-reset/request",
-    "/password-reset/confirm", "/sso/{provider_id}/start", "/sso/exchange"]) {
+    "/password-reset/confirm", "/admin-enrolment/confirm", "/sso/{provider_id}/start", "/sso/exchange"]) {
     assert.ok(SECURITY_PY.includes(`"/api/auth${path}"`), `PUBLIC_MUTATIONS lists /api/auth${path}`);
   }
   assert.ok(SECURITY_PY.includes('"/api/auth/options"'), "GET /auth/options is a public read");
@@ -303,4 +305,16 @@ test("the demo account list is development-only, on both sides", () => {
   assert.match(login, /if \(!DEMO_LIST\) return;\n\s+fetch\(`\$\{API\}\/auth\/demo-accounts`\)/);
   assert.doesNotMatch(read("../app/register/page.tsx"), /demo/i);
   assert.match(AUTH_PY, /DEMO_LIST_ENVIRONMENTS/);
+});
+
+/* ------------------------------------------------------------------------- Organisation Admin enrolment (D1) */
+test("an appointed admin's enrolment link: a public page that sets the first password and keeps the token out of the address bar", () => {
+  const page = read("../app/admin-enrolment/page.tsx");
+  assert.match(page, /publicPost\("\/auth\/admin-enrolment\/confirm", \{ token, new_password: password \}\)/);
+  assert.match(page, /window\.history\.replaceState\(null, "", "\/admin-enrolment"\)/, "the token leaves the address bar once read");
+  assert.equal(flow.publicPageTitle("/admin-enrolment"), "Set up your account");
+  // The backend half: the link is single-use, expiring and stored only as a hash (app/registration.py).
+  assert.match(REGISTRATION_PY, /link = f"\{app_url\(\)\}\/admin-enrolment\?token=\{raw\}"/);
+  assert.match(REGISTRATION_PY, /_live_token\(db, body\.token, "ADMIN_ENROLMENT"\)/);
+  assert.match(REGISTRATION_PY, /tok\.used_at = now/);
 });

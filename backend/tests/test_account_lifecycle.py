@@ -17,7 +17,9 @@ characters on every status change; a deactivated account gets the generic sign-i
 account's status; the tenant route reaches only accounts whose every role the caller could revoke; the zero-admin rule
 counts ACTIVE accounts only and covers deactivation too; tenant-less staff accounts are refused (no runtime policy can
 update their rows). BE-01 is tested here at the service, under a session that has stepped up; its route and the step-up
-itself (app/step_up.py, migration 0016) are tested in test_step_up_webauthn.py.
+itself (app/step_up.py, migrations 0016 and 0020) are tested in test_step_up_webauthn.py and
+test_platform_admin_security.py; here each platform write carries a WebAuthn confirmation from the module's Super Admin
+(tests/platform_helpers.py), and refused requests are fingerprinted after that confirmation was issued.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
 from conftest import H, add_principal
+from platform_helpers import post
 from test_authorization import db_fingerprint, denials
 
 TAG = secrets.token_hex(3)
@@ -43,25 +46,44 @@ _n = iter(range(10_000))
 
 @pytest.fixture(scope="module")
 def root(client):
-    """A Super Admin bootstrapped for this module and signed in."""
-    from app.accounts import bootstrap_accounts
-    from app.auth import generate_password
+    """A Super Admin bootstrapped for this module and signed in with its password and security key (security review
+    D2: tests/platform_helpers.py). Each platform write below carries a WebAuthn confirmation of that action."""
+    from platform_helpers import super_admin
+    who = super_admin(client, f"root.{TAG}@{DOMAIN}")
+    _ROOT.update(who, client=client)
+    _SESSIONS[who["id"]] = _session_of(who["headers"])
+    return who
+
+
+_ROOT: dict = {}
+
+
+def _session_of(headers: dict) -> str:
+    from app.auth import token_hash
     from app.db import AdminSession
-    email, pw = f"root.{TAG}@{DOMAIN}", generate_password()
+    from app.models import AuthSession
     with AdminSession() as db:
-        bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
-    r = client.post("/api/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
-    _SESSIONS[r.json()["actor"]["actor_id"]] = _session(r.json()["actor"]["actor_id"], stepped_up=True)
-    return {"id": r.json()["actor"]["actor_id"], "headers": {"Authorization": f"Bearer {r.json()['token']}"}}
+        return db.execute(select(AuthSession.session_id).where(
+            AuthSession.token_hash == token_hash(headers["Authorization"][7:]))).scalar_one()
 
 
-@pytest.fixture(autouse=True)
-def step_up_validity(monkeypatch):
-    """BE-01 is tested here at the service, under one session that stepped up when the module started; how long a
-    step-up stays valid is tested in test_step_up_webauthn.py, so it does not expire while this module runs."""
-    from app import security
-    monkeypatch.setattr(security, "STEP_UP_MAX_AGE_SECONDS", 24 * 3600)
+_DEFAULT_REASON = {"principal.deactivate": REASON, "principal.reactivate": "Returned from leave"}
+
+
+def _confirm(c, action: str, subject: str | None, reason: str | None = None, *, body: dict | None = None) -> dict:
+    """The module Super Admin's headers with a WebAuthn confirmation of `action` on `subject`, for the request body
+    `body` (default: {"reason": `reason`}, which defaults as _deactivate and _reactivate do). Taken before a fingerprint:
+    issuing the challenge is a write of its own (POST /auth/step-up/action-options)."""
+    from platform_helpers import proof
+    body = body if body is not None else {"reason": reason if reason is not None else _DEFAULT_REASON[action]}
+    return {**_ROOT["headers"], "X-Step-Up": proof(c, _ROOT, action, subject, json=body)}
+
+
+def _with_confirmation(c, headers: dict, action: str, subject: str, reason: str) -> dict:
+    """`headers`, with a confirmation added when they are the module Super Admin's and carry none yet."""
+    if headers.get("X-Step-Up") or headers.get("Authorization") != _ROOT.get("headers", {}).get("Authorization"):
+        return headers
+    return _confirm(c, action, subject, reason)
 
 
 @pytest.fixture
@@ -78,24 +100,11 @@ def _addr() -> str:
 
 
 def _org(client, root, admins: int = 1) -> dict:
-    """A fresh organisation and its admins: [{"id", "email", "pw"}], the first created with it."""
-    email = _addr()
-    r = client.post("/api/platform/organisations", headers=root["headers"],
-                    json={"legal_name": f"Lifecycle Org {TAG} {next(_n)}",
-                          "entity": {"legal_name": "Lifecycle Ltd", "country": "GB"},
-                          "admin": {"display_name": "First Admin", "email": email}})
-    assert r.status_code == 201, r.text
-    org = {"tenant_id": r.json()["tenant_id"], "admins": []}
-    org["admins"].append({"id": r.json()["admins"][0]["actor_id"], "email": email,
-                          "pw": r.json()["initial_admin_password"]})
-    for _ in range(admins - 1):
-        email = _addr()
-        rr = client.post(f"/api/platform/organisations/{org['tenant_id']}/admins", headers=root["headers"],
-                         json={"display_name": "Another Admin", "email": email})
-        assert rr.status_code == 201, rr.text
-        org["admins"].append({"id": next(a["actor_id"] for a in rr.json()["admins"] if a["email"] == email),
-                              "email": email, "pw": rr.json()["initial_admin_password"]})
-    return org
+    """A fresh organisation and its admins: [{"id", "email", "pw"}], the first created with it, the others appointed
+    and approved by a second Super Admin; each chose their password through the enrolment link emailed to them."""
+    from platform_helpers import organisation
+    return organisation(client, root, admins=admins, legal_name=f"Lifecycle Org {TAG} {next(_n)}", email=_addr,
+                        entity={"legal_name": "Lifecycle Ltd", "country": "GB"})
 
 
 def _member(tenant_id: str | None, roles: list[str], *, password: str | None = None) -> dict:
@@ -122,11 +131,15 @@ def _token(client, who: dict) -> dict:
 
 
 def _deactivate(c, headers, pid, reason=REASON, *, platform=True):
+    if platform:
+        headers = _with_confirmation(c, headers, "principal.deactivate", pid, reason)
     return c.post(f"/api/{'platform/' if platform else ''}principals/{pid}/deactivate", headers=headers,
                   json={"reason": reason})
 
 
 def _reactivate(c, headers, pid, reason="Returned from leave", *, platform=True):
+    if platform:
+        headers = _with_confirmation(c, headers, "principal.reactivate", pid, reason)
     return c.post(f"/api/{'platform/' if platform else ''}principals/{pid}/reactivate", headers=headers,
                   json={"reason": reason})
 
@@ -214,29 +227,32 @@ def test_repeated_requests_are_409_and_change_nothing(client, root):
     org = _org(client, root, admins=2)
     b = org["admins"][1]["id"]
     assert _deactivate(client, root["headers"], b).status_code == 200
+    h = _confirm(client, "principal.deactivate", b)
     before = db_fingerprint()
-    r = _deactivate(client, root["headers"], b)
+    r = _deactivate(client, h, b)
     assert (r.status_code, r.json()["detail"]) == (409, "Account is already DEACTIVATED")
     assert db_fingerprint() == before
     assert _reactivate(client, root["headers"], b).status_code == 200
+    h = _confirm(client, "principal.reactivate", b)
     before = db_fingerprint()
-    r = _reactivate(client, root["headers"], b)
+    r = _reactivate(client, h, b)
     assert (r.status_code, r.json()["detail"]) == (409, "Account is already ACTIVE")
     assert db_fingerprint() == before
 
 
 def test_an_active_organisation_keeps_an_active_admin(client, root):
     single = _org(client, root)
+    h = _confirm(client, "principal.deactivate", single["admins"][0]["id"])
     before = db_fingerprint()
-    r = _deactivate(client, root["headers"], single["admins"][0]["id"])
+    r = _deactivate(client, h, single["admins"][0]["id"])
     assert (r.status_code, r.json()["detail"]) == (409, LAST_ADMIN)
     assert db_fingerprint() == before
     pair = _org(client, root, admins=2)
     a, b = (x["id"] for x in pair["admins"])
     assert _deactivate(client, root["headers"], b).status_code == 200
     assert _deactivate(client, root["headers"], a).status_code == 409  # a deactivated admin does not count
-    assert client.post(f"/api/platform/organisations/{pair['tenant_id']}/status", headers=root["headers"],
-                       json={"status": "SUSPENDED", "reason": "Contract paused"}).status_code == 200
+    assert post(client, root, f"/api/platform/organisations/{pair['tenant_id']}/status",
+                json={"status": "SUSPENDED", "reason": "Contract paused"}).status_code == 200
     assert _deactivate(client, root["headers"], a).status_code == 200  # the rule is for ACTIVE organisations
 
 
@@ -244,13 +260,15 @@ def test_the_platform_routes_reach_organisation_admins_only(client, root):
     org = _org(client, root)
     member = _member(org["tenant_id"], ["CONTROL_OWNER"])
     staff = _member(None, ["CONTENT_ANALYST"])
+    cases = [(pid, status, detail, call, _confirm(client, f"principal.{call.__name__[1:]}", pid))
+             for pid, status, detail in (("no-such-principal", 404, "principal not found"),
+                                         (member["id"], 404, "principal not found"),  # INV-14: not the Super Admin's
+                                         (staff["id"], 409, STAFF), (root["id"], 409, STAFF))
+             for call in (_deactivate, _reactivate)]
     before = db_fingerprint()
-    for pid, status, detail in (("no-such-principal", 404, "principal not found"),
-                                (member["id"], 404, "principal not found"),  # INV-14: not the Super Admin's to manage
-                                (staff["id"], 409, STAFF), (root["id"], 409, STAFF)):
-        for call in (_deactivate, _reactivate):
-            r = call(client, root["headers"], pid)
-            assert (r.status_code, r.json()["detail"]) == (status, detail), (pid, call.__name__)
+    for pid, status, detail, call, h in cases:
+        r = call(client, h, pid)
+        assert (r.status_code, r.json()["detail"]) == (status, detail), (pid, call.__name__)
     assert db_fingerprint() == before
     assert _status(member["id"]) == _status(staff["id"]) == "ACTIVE"
 
@@ -258,8 +276,9 @@ def test_the_platform_routes_reach_organisation_admins_only(client, root):
 @pytest.mark.parametrize("body", [{}, {"reason": "ab"}, {"reason": "x" * 501}, {"reason": REASON, "status": "x"}])
 def test_invalid_requests_are_refused_before_anything_is_written(client, root, body):
     org = _org(client, root, admins=2)
+    h = _confirm(client, "principal.deactivate", org["admins"][1]["id"], body=body)
     before = db_fingerprint()
-    r = client.post(f"/api/platform/principals/{org['admins'][1]['id']}/deactivate", headers=root["headers"], json=body)
+    r = client.post(f"/api/platform/principals/{org['admins'][1]['id']}/deactivate", headers=h, json=body)
     assert r.status_code == 422, r.text
     assert db_fingerprint() == before
 
@@ -314,8 +333,9 @@ def test_a_failure_after_the_status_change_rolls_everything_back(client, root, m
             raise RuntimeError("probe: failure after the status change and session revocation")
         return real(db, **kw)
     monkeypatch.setattr(iam, "audit", failing)
+    h = _confirm(client, "principal.deactivate", b["id"])
     before = db_fingerprint()
-    r = _deactivate(TestClient(client.app, raise_server_exceptions=False), root["headers"], b["id"])
+    r = _deactivate(TestClient(client.app, raise_server_exceptions=False), h, b["id"])
     assert r.status_code == 500
     assert db_fingerprint() == before
     assert _status(b["id"]) == "ACTIVE" and _live(b["id"]) == 1
@@ -374,14 +394,17 @@ def test_blank_or_padded_reasons_are_refused_on_every_status_route(client, root,
     org = _org(client, root, admins=2)
     admin, tsa = org["admins"][1]["id"], _member(org["tenant_id"], ["TENANT_SECURITY_ADMIN"])
     member = _member(org["tenant_id"], ["CONTROL_OWNER"])["id"]
-    routes = ((root["headers"], admin, True), (H(tsa["id"]), member, False))
+    routes = ((_confirm(client, "principal.deactivate", admin, reason), admin, True), (H(tsa["id"]), member, False))
     before = db_fingerprint()
-    for headers, pid, platform in routes:
-        r = _deactivate(client, headers, pid, reason, platform=platform)
-        assert r.status_code == 422, r.text
+    for _ in range(2):  # a refused request does not spend its confirmation: the same request is refused the same way
+        for headers, pid, platform in routes:  # again, never as a confirmation already used
+            r = _deactivate(client, headers, pid, reason, platform=platform)
+            assert r.status_code == 422, r.text
     assert db_fingerprint() == before
-    for headers, pid, platform in routes:
+    # the confirmation is for that body only (security review D2), so the valid request gets its own
+    for headers, pid, platform in ((root["headers"], admin, True), (H(tsa["id"]), member, False)):
         assert _deactivate(client, headers, pid, platform=platform).status_code == 200
+    routes = ((_confirm(client, "principal.reactivate", admin, reason), admin, True), (H(tsa["id"]), member, False))
     before = db_fingerprint()
     for headers, pid, platform in routes:
         r = _reactivate(client, headers, pid, reason, platform=platform)
@@ -418,7 +441,8 @@ def test_deactivation_and_sign_in_serialise_on_the_credential(client, root, monk
         monkeypatch.setattr(auth, "check_password", hold)
     c = TestClient(app, raise_server_exceptions=False)
     out: dict = {}
-    t_deact = threading.Thread(target=lambda: out.__setitem__("deact", _deactivate(c, root["headers"], b["id"])),
+    h = _confirm(client, "principal.deactivate", b["id"])
+    t_deact = threading.Thread(target=lambda: out.__setitem__("deact", _deactivate(c, h, b["id"])),
                                daemon=True)
     t_login = threading.Thread(target=lambda: out.__setitem__("login", _login(c, b)), daemon=True)
     first_t, second_t = (t_deact, t_login) if first == "deactivation" else (t_login, t_deact)
@@ -470,8 +494,14 @@ def test_two_deactivations_cannot_leave_an_active_organisation_without_an_admin(
     monkeypatch.setattr(plat, "set_account_status", hold)
     c = TestClient(app, raise_server_exceptions=False)
     out: dict = {}
-    ta = threading.Thread(target=lambda: out.__setitem__("a", _deactivate(c, root["headers"], a)), daemon=True)
-    tb = threading.Thread(target=lambda: out.__setitem__("b", _deactivate(c, root["headers"], b)), daemon=True)
+    # The second removal comes from another Super Admin: one Super Admin's writes already queue on its own security
+    # key's row, which would hide the organisation lock under test.
+    from platform_helpers import proof, second_super_admin
+    other = second_super_admin(client)
+    ha = _confirm(client, "principal.deactivate", a)
+    hb = {**other["headers"], "X-Step-Up": proof(client, other, "principal.deactivate", b, json={"reason": REASON})}
+    ta = threading.Thread(target=lambda: out.__setitem__("a", _deactivate(c, ha, a)), daemon=True)
+    tb = threading.Thread(target=lambda: out.__setitem__("b", _deactivate(c, hb, b)), daemon=True)
     try:
         ta.start()
         assert held.wait(60)
@@ -487,7 +517,7 @@ def test_two_deactivations_cannot_leave_an_active_organisation_without_an_admin(
 
 
 # ==================================================================================== BE-01: revocation (service level)
-_SESSIONS: dict[str, str] = {}  # actor -> a session that stepped up (the module's Super Admin)
+_SESSIONS: dict[str, str] = {}  # actor -> its key-confirmed session (the module's Super Admin)
 
 
 def _session(actor_id: str, *, stepped_up: bool) -> str:
@@ -504,9 +534,10 @@ def _session(actor_id: str, *, stepped_up: bool) -> str:
         return sess.session_id
 
 
-def _ctx(actor_id: str, *, session_id: str | None = None):
-    """The request context get_ctx builds for `actor_id`: under `session_id`, or the stepped-up session made for the
-    module's Super Admin, or (anyone else) no session, as the development identity header gives."""
+def _ctx(actor_id: str, *, session_id: str | None = None, step_up_proof: str | None = None):
+    """The request context get_ctx builds for `actor_id`: under `session_id`, or the key-confirmed session of the
+    module's Super Admin, or (anyone else) no session, as the development identity header gives; with the request's
+    X-Step-Up confirmation, if any."""
     from app.db import SessionLocal, capability, set_principal
     from app.models import Actor
     from app.security import Ctx
@@ -515,12 +546,21 @@ def _ctx(actor_id: str, *, session_id: str | None = None):
     with capability(db, "auth"):
         actor = db.get(Actor, actor_id)
     set_principal(db, actor.tenant_id, actor.actor_id, sid)
-    return Ctx(db=db, actor=actor, route="TEST platform.revoke_org_admin")
+    return Ctx(db=db, actor=actor, route="TEST platform.revoke_org_admin", step_up_proof=step_up_proof)
 
 
-def _revoke(actor_id: str, tenant_id: str, principal_id: str, reason: str = "Left the company"):
+def _revocation_proof(principal_id: str) -> str:
+    """The module Super Admin's WebAuthn confirmation of revoking `principal_id` (taken before a fingerprint)."""
+    from platform_helpers import proof
+    return proof(_ROOT["client"], _ROOT, "organisation.revoke_admin", principal_id)
+
+
+def _revoke(actor_id: str, tenant_id: str, principal_id: str, reason: str = "Left the company", *,
+            proof: str | None = None):
     from app.routers.platform import revoke_org_admin
-    ctx = _ctx(actor_id)
+    if proof is None and actor_id == _ROOT.get("id"):
+        proof = _revocation_proof(principal_id)
+    ctx = _ctx(actor_id, step_up_proof=proof)
     try:
         out = revoke_org_admin(ctx, tenant_id, principal_id, reason)
         ctx.db.commit()
@@ -567,19 +607,21 @@ def test_revocation_closes_the_role_ends_sessions_and_is_audited(client, root):
 @pytest.mark.parametrize("reason", [None, "", "   ", "ab", "x" * 501])
 def test_revocation_needs_a_reason(client, root, reason):
     org = _org(client, root, admins=2)
+    x = _revocation_proof(org["admins"][1]["id"])
     before = db_fingerprint()
-    assert _code(lambda: _revoke(root["id"], org["tenant_id"], org["admins"][1]["id"], reason))[0] == 422
+    assert _code(lambda: _revoke(root["id"], org["tenant_id"], org["admins"][1]["id"], reason, proof=x))[0] == 422
     assert db_fingerprint() == before
 
 
 def test_revocation_keeps_an_admin_in_an_active_organisation(client, root):
     org = _org(client, root)
     a = org["admins"][0]["id"]
+    x = _revocation_proof(a)
     before = db_fingerprint()
-    assert _code(lambda: _revoke(root["id"], org["tenant_id"], a)) == (409, LAST_ADMIN)
+    assert _code(lambda: _revoke(root["id"], org["tenant_id"], a, proof=x)) == (409, LAST_ADMIN)
     assert db_fingerprint() == before
-    assert client.post(f"/api/platform/organisations/{org['tenant_id']}/status", headers=root["headers"],
-                       json={"status": "SUSPENDED", "reason": "Offboarding"}).status_code == 200
+    assert post(client, root, f"/api/platform/organisations/{org['tenant_id']}/status",
+                json={"status": "SUSPENDED", "reason": "Offboarding"}).status_code == 200
     assert _revoke(root["id"], org["tenant_id"], a)["sessions_revoked"] == 0
 
 
@@ -588,12 +630,15 @@ def test_revocation_authorisation_and_scope(client, root):
     b = org["admins"][1]["id"]
     member = _member(org["tenant_id"], ["CONTROL_OWNER"])
     analyst = _member(None, ["CONTENT_ANALYST"])
+    cases = [(tenant, pid, _revocation_proof(pid)) for tenant, pid in (
+        (other["tenant_id"], b), (org["tenant_id"], member["id"]), (org["tenant_id"], "nobody"))]
+    x = _revocation_proof(b)
     before = db_fingerprint()
     assert _code(lambda: _revoke(org["admins"][0]["id"], org["tenant_id"], b))[0] == 403  # PLATFORM_FUNCTION
     assert _code(lambda: _revoke(analyst["id"], org["tenant_id"], b))[0] == 403  # no manage_organisations
-    for tenant, pid in ((other["tenant_id"], b), (org["tenant_id"], member["id"]), (org["tenant_id"], "nobody")):
-        assert _code(lambda: _revoke(root["id"], tenant, pid)) == (404, "Organisation Admin not found")
-    assert _code(lambda: _revoke(root["id"], "no-such-organisation", b)) == (404, "Organisation not found")
+    for tenant, pid, proof in cases:
+        assert _code(lambda: _revoke(root["id"], tenant, pid, proof=proof)) == (404, "Organisation Admin not found")
+    assert _code(lambda: _revoke(root["id"], "no-such-organisation", b, proof=x)) == (404, "Organisation not found")
     assert db_fingerprint() == before
     assert [a.status for a in _owner_assignments(b)] == ["ACTIVE"]
 
@@ -607,9 +652,10 @@ def test_a_revocation_failure_rolls_everything_back(client, root, monkeypatch):
     def failing(db, principal_id):
         raise RuntimeError("probe: failure after the role was closed")
     monkeypatch.setattr(plat, "end_sessions", failing)
+    x = _revocation_proof(b["id"])
     before = db_fingerprint()
     with pytest.raises(RuntimeError, match="probe"):
-        _revoke(root["id"], org["tenant_id"], b["id"])
+        _revoke(root["id"], org["tenant_id"], b["id"], proof=x)
     assert db_fingerprint() == before and _live(b["id"]) == 1
 
 
@@ -628,10 +674,15 @@ def test_concurrent_revocations_keep_one_admin(client, root, monkeypatch, pg):
         return real(db, assignment, **kw)
     monkeypatch.setattr(plat, "close_assignment", hold)
     out: dict = {}
+    # The second revocation comes from another Super Admin (its own key row; see above).
+    from platform_helpers import proof, second_super_admin
+    other = second_super_admin(client)
+    _SESSIONS[other["id"]] = _session_of(other["headers"])
+    by = {a: (root["id"], _revocation_proof(a)), b: (other["id"], proof(client, other, "organisation.revoke_admin", b))}
 
     def run(key, pid):
         try:
-            out[key] = _revoke(root["id"], org["tenant_id"], pid)
+            out[key] = _revoke(by[pid][0], org["tenant_id"], pid, proof=by[pid][1])
         except Exception as e:  # noqa: BLE001 - the refusal is the expected outcome for one of them
             out[key] = e
     ta, tb = threading.Thread(target=run, args=("a", a), daemon=True), threading.Thread(target=run, args=("b", b),
@@ -653,18 +704,30 @@ def test_concurrent_revocations_keep_one_admin(client, root, monkeypatch, pg):
 
 def test_the_service_refuses_without_a_step_up_and_writes_nothing(client, root):
     """SA1 BE-01 "manage_organisations + step-up": the service makes the decision too, so it cannot be called around
-    its route. The route and the step-up itself are tested in test_step_up_webauthn.py."""
+    its route. Since migration 0020 that decision needs a WebAuthn confirmation of revoking this very admin: a stepped-up
+    session alone, or a confirmation of revoking someone else, is refused. The route is tested in
+    test_step_up_webauthn.py, the confirmation itself in test_platform_admin_security.py."""
     from app.routers.platform import REVOKE_ORG_ADMIN, revoke_org_admin
     assert REVOKE_ORG_ADMIN.step_up and REVOKE_ORG_ADMIN.permissions == ("manage_organisations",)
+    assert (REVOKE_ORG_ADMIN.step_up_action, REVOKE_ORG_ADMIN.step_up_subject) == ("organisation.revoke_admin",
+                                                                                   "actor_id")
     org = _org(client, root, admins=2)
-    b = org["admins"][1]
+    a, b = org["admins"]
     _token(client, b)
-    ctx = _ctx(root["id"], session_id=_session(root["id"], stepped_up=False))
+    ctx = _ctx(root["id"], session_id=_session(root["id"], stepped_up=True))
     try:
         before, refused = db_fingerprint(), denials(root["id"])
         status, detail = _code(lambda: revoke_org_admin(ctx, org["tenant_id"], b["id"], "Left the company"))
     finally:
         ctx.db.close()
-    assert (status, detail["error"]) == (403, "STEP_UP_REQUIRED")
+    assert (status, detail["error"], detail["action"], detail["subject_id"]) == (
+        403, "STEP_UP_REQUIRED", "organisation.revoke_admin", b["id"])
     assert db_fingerprint() == before and denials(root["id"]) == refused + 1
-    assert [a.status for a in _owner_assignments(b["id"])] == ["ACTIVE"] and _live(b["id"]) == 1
+    # a confirmation of revoking another admin does not revoke this one
+    ctx = _ctx(root["id"], step_up_proof=_revocation_proof(a["id"]))
+    try:
+        status, detail = _code(lambda: revoke_org_admin(ctx, org["tenant_id"], b["id"], "Left the company"))
+    finally:
+        ctx.db.close()
+    assert (status, detail["error"]) == (403, "STEP_UP_FAILED")
+    assert [x.status for x in _owner_assignments(b["id"])] == ["ACTIVE"] and _live(b["id"]) == 1

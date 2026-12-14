@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Copy, Landmark, Plus, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Landmark, Plus, Search } from "lucide-react";
 import { ApiError, api, errText } from "@/lib/api";
 import { appointmentFacts, acknowledgementLabel, isAcknowledged, normaliseEmail, plausibleEmail } from "@/lib/appointmentSafeguard";
 import { fmtDate } from "@/lib/format";
@@ -16,7 +16,7 @@ import {
   Alert, Button, Checkbox, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody,
   THead, Table, Td, TextInput, Th, Tr, buttonClasses,
 } from "./ds";
-import { STATUS_ICON, STATUS_SURFACE, STATUS_TONE, type StatusKey } from "./ds/Status";
+import { STATUS_ICON, STATUS_TONE, type StatusKey } from "./ds/Status";
 import { CLASSIFICATION, ClassificationBadge, count, organisationItems, type QueueItem } from "./platformQueue";
 import { RegistryReadStamp, useRegistrySnapshot } from "./RegistrySnapshot";
 import { useAction, usePageTitle, useSortedRows } from "./ui";
@@ -57,8 +57,22 @@ export type AdminEvent = {
   action: string; actor_id: string | null; prior_state: string | null; new_state: string | null; reason: string | null;
   recorded_at: string; record_seq: number;
 };
+/** An Organisation Admin appointment request to an organisation that already has an active one: requested by one Super
+ *  Admin, decided by another (security review D1; routers/platform.py `_appointment_view`). EXPIRED: still pending when
+ *  its approval window closed. */
+export type AdminAppointment = {
+  appointment_id: string; email: string; display_name: string; status: "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
+  requested_by: string; requested_at: string; expires_at: string; decided_by: string | null; decided_at: string | null;
+  decision_reason: string | null; actor_id: string | null;
+};
+/** What a create or appointment says about the appointee's enrolment link (security review D1): it was emailed to them,
+ *  and when it expires. The link itself and any password are never in an answer. */
+export type AdminEnrolment = { email: string; status: "LINK_SENT"; expires_at: string };
 /** One organisation's record (GET /platform/organisations/{id}, and every change's response). */
-export type RegistryRecord = RegistryOrg & { admin_events: AdminEvent[] };
+export type RegistryRecord = RegistryOrg & { admin_events: AdminEvent[]; admin_appointments?: AdminAppointment[] };
+/** What a create or an appointment answers: the record, and what happened to the appointee (an enrolment link sent at
+ *  once, or an appointment request awaiting another Super Admin). */
+export type AppointmentResult = RegistryRecord & { admin_enrolment?: AdminEnrolment; appointment?: AdminAppointment };
 
 /* ------------------------------------------------------------------------------------------------- shared pieces */
 const PANEL = "rounded-panel border border-line bg-surface-card p-5 shadow-panel sm:p-6";  // as on the Action Queue
@@ -411,11 +425,11 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
   const [ackFor, setAckFor] = useState<string | null>(null);
   const a = useAction();
   const formId = useId();
-  const created = a.result as (RegistryRecord & { initial_admin_password?: string }) | null;
+  const created = a.result as AppointmentResult | null;
   const ready = f.legal_name.trim().length >= 2 && f.entity_name.trim().length >= 2 && /^[A-Za-z]{2}$/.test(f.country.trim())
     && f.admin_name.trim().length >= 2 && /.+@.+\..+/.test(f.admin_email.trim()) && isAcknowledged(ackFor, f.admin_email);
-  // The answer to the create carries the admin's one-time password, shown only in this dialog, so while the request runs
-  // nothing closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. A ref, as in ConfirmDialog
+  // While the request runs (and the security-key prompt that confirms it, lib/api.ts) nothing closes this dialog
+  // (Cancel, Close, Escape, the backdrop) and a second submit is ignored, so its outcome is always shown. A ref, as in ConfirmDialog
   // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened, and a second
   // submit (Enter in a field) can arrive before `a.busy` re-renders.
   const busy = useRef(false);
@@ -433,13 +447,13 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
     busy.current = true;
     void a.run(async () => {
       try {
-        // The new organisation's record (routers/platform.py `_detail`) with the admin's one-time password.
-        const r: RegistryRecord & { initial_admin_password?: string } = await api("/platform/organisations", { method: "POST", json: {
+        // The new organisation's record (routers/platform.py `_detail`), and the enrolment link emailed to its admin.
+        const r: AppointmentResult = await api("/platform/organisations", { method: "POST", json: {
           legal_name: f.legal_name.trim(),
           entity: { legal_name: f.entity_name.trim(), country: f.country.trim().toUpperCase(), registration_ref: f.registration_ref.trim() || null },
           admin: { display_name: f.admin_name.trim(), email: f.admin_email.trim() },
         } });
-        onCreated(r);  // the list behind this dialog, which stays open with the password, shows the new organisation at once
+        onCreated(r);  // the list behind this dialog, which stays open with the outcome, shows the new organisation at once
         return r;
       } catch (err) {
         if (outcomeUnknown(err)) { unconfirmed.current = true; onUncertain(); }  // it may exist now: the list shows whether it does
@@ -451,7 +465,7 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
   };
   return (
     <Modal open onClose={close} title={created ? "Organisation created" : "Create organisation"}
-      description={created ? undefined : "The server assigns the cell and isolation tier. The Organisation Admin receives a one-time temporary password and must change it at first sign-in."}
+      description={created ? undefined : "The server assigns the cell and isolation tier. The Organisation Admin is emailed a single-use link to choose their own password; nobody else ever sees it."}
       footer={created ? (
         <>
           <Link href={`/organisations/${created.tenant_id}`} className={buttonClasses({ variant: "secondary" })}>Open organisation</Link>
@@ -466,15 +480,15 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
       {created ? (
         <>
           <p className="mb-3"><b className="text-fg">{created.legal_name}</b> is active in {created.cells.join(", ")} ({created.isolation_tier}).</p>
-          <OneTimePassword email={created.admins[0]?.email ?? undefined} password={created.initial_admin_password} />
+          <AdminEnrolmentSent enrolment={created.admin_enrolment} />
         </>
       ) : (
         <form id={formId} onSubmit={submit} className="space-y-4">
           {!!a.error && (outcomeUnknown(a.error) ? (
             <Alert tone="warning" live="assertive" title="The organisation may have been created">
               {unconfirmedReason(a.error)} It may have been created before then. The organisation list has been read again:
-              check it before trying again, so the organisation is not created twice. If it was created, its admin&apos;s
-              one-time password could not be shown here.
+              check it before trying again, so the organisation is not created twice. If it was created, its admin was
+              emailed their enrolment link.
             </Alert>
           ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
           <div className="grid gap-4 sm:grid-cols-2">
@@ -514,20 +528,16 @@ export function AppointmentAcknowledgement({ organisation, email, ackFor, onAck,
   );
 }
 
-/** A temporary password returned once by the backend: shown here only, never stored, logged or toasted. */
-export function OneTimePassword({ email, password }: { email?: string; password?: string }) {
-  const [copied, setCopied] = useState(false);
-  if (!password) return null;
+/** Said once an Organisation Admin is appointed (security review D1): no password exists for anyone to see; the appointee
+ *  was emailed a single-use link to choose one, which expires. An unused, expired link is replaced by "Forgot password"
+ *  on the sign-in page, which emails the same address. */
+export function AdminEnrolmentSent({ enrolment }: { enrolment?: AdminEnrolment | null }) {
+  if (!enrolment) return null;
   return (
-    <div className={`rounded-card border p-3 ${STATUS_SURFACE.warning}`}>
-      <p className="type-caption font-semibold text-fg">One-time temporary password for {email}</p>
-      <div className="mt-2 flex items-center gap-2">
-        <code className="min-w-0 flex-1 select-all break-all rounded-control border border-line bg-surface-card px-2 py-1 type-code text-fg">{password}</code>
-        <Button size="sm" variant="secondary" icon={Copy} onClick={async () => { try { await navigator.clipboard.writeText(password); setCopied(true); } catch {} }}>
-          {copied ? "Copied" : "Copy"}
-        </Button>
-      </div>
-      <p className="mt-2 type-caption text-fg-secondary">It is shown once and cannot be retrieved later. Hand it over through a secure channel; the admin must replace it at first sign-in.</p>
-    </div>
+    <Alert tone="verified" title={`Enrolment link sent to ${enrolment.email}`}>
+      They choose their own password through the single-use link in that email; it expires {fmtDate(enrolment.expires_at, true)}.
+      No password is shown to you or to anyone else. If the link expires unused, they can use &ldquo;Forgot password&rdquo; on the
+      sign-in page.
+    </Alert>
   );
 }

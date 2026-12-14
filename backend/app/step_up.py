@@ -27,13 +27,24 @@ What this slice is:
 * POST /auth/step-up verifies an assertion against a single-use challenge bound to the principal and the session that
   asked for it, then replaces the session with a new one (new ID and token, same expiry) marked as stepped up. The old
   token stops working at once.
-* A route guarded with ``authorize(..., step_up=True)`` is refused (403 STEP_UP_REQUIRED) unless the caller's session
-  stepped up within STEP_UP_MAX_AGE_SECONDS (app/security.py). Authority is still read on every request (IAM-REQ-036).
+* Sign-in MFA (security review D2, migration 0020): a Super Admin's password-only session reaches nothing but these
+  set-up routes until POST /auth/step-up has confirmed it with an enrolled key (app/security.py get_ctx, auth.py
+  mfa_required). There is no password-only fallback; lost keys go through the recovery below.
+* Every platform write (a route guarded with ``authorize(..., step_up="<action>")``) also needs a confirmation of that
+  one action: POST /auth/step-up/action-options takes the action, its target and the exact text of the request body,
+  and issues a single-use PLATFORM_ACTION challenge bound to the principal, the session, the action and its target,
+  which expires after CHALLENGE_SECONDS. The challenge itself is 32 random bytes followed by the SHA-256 digest of that
+  body, so the key's signature covers the body; the answer also says what the person is about to confirm (the action
+  in words and the values in the body, security.STEP_UP_DISPLAY), which the browser shows before asking for the key.
+  The assertion travels in the request's X-Step-Up header and is consumed in the request's own transaction
+  (consume_action_proof), only if the request's body has exactly that digest. A missing, failed, expired, reused, other
+  session's, other action's or other body's confirmation authorises nothing (403 STEP_UP_REQUIRED / STEP_UP_FAILED).
+  Authority is still read on every request (IAM-REQ-036).
 * Audit records of these operations name the session that made them and the key or code that authorised them (D5).
 
-Not in this slice: TOTP, step-up for every platform write, tenant principals, password re-entry at enrolment (D3, not
-approved), notifications (D10: the platform has no channel), and approver roles granted for a limited time or apart
-from Super Admin (SA1 BE-19).
+Not in this slice: TOTP, tenant principals, password re-entry at enrolment (D3, not approved), and approver roles
+granted for a limited time or apart from Super Admin (SA1 BE-19). What body binding does not cover: see
+consume_action_proof.
 
 Configuration: ZA_WEBAUTHN_RP_ID (the site's registrable domain, default: the first origin's host),
 ZA_WEBAUTHN_ORIGINS (comma-separated, default: ZA_CORS), ZA_WEBAUTHN_RP_NAME, read and checked by
@@ -42,11 +53,15 @@ identity tables under the signed `auth` capability only (migrations 0016, 0017).
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from webauthn import (generate_authentication_options, generate_registration_options, verify_authentication_response,
@@ -117,7 +132,7 @@ def _credentials(ctx: Ctx) -> list[AuthWebauthnCredential]:
 
 
 def _new_challenge(ctx: Ctx, sid: str, purpose: str, challenge: bytes,
-                   subject_id: str | None = None) -> AuthWebauthnChallenge:
+                   subject_id: str | None = None, action: str | None = None) -> AuthWebauthnChallenge:
     db, now = ctx.db, _now()
     # Spent and expired challenges of this principal are cleared as new ones are issued.
     db.execute(delete(AuthWebauthnChallenge).where(
@@ -125,7 +140,8 @@ def _new_challenge(ctx: Ctx, sid: str, purpose: str, challenge: bytes,
         or_(AuthWebauthnChallenge.used_at.is_not(None), AuthWebauthnChallenge.expires_at <= now)))
     ch = AuthWebauthnChallenge(actor_id=ctx.actor.actor_id, session_id=sid, purpose=purpose,
                                challenge=bytes_to_base64url(challenge), created_at=now,
-                               expires_at=now + timedelta(seconds=CHALLENGE_SECONDS), subject_id=subject_id)
+                               expires_at=now + timedelta(seconds=CHALLENGE_SECONDS), subject_id=subject_id,
+                               action=action)
     db.add(ch)
     db.flush()
     return ch
@@ -157,10 +173,10 @@ def _take_challenge(ctx: Ctx, challenge_id: str, purpose: str, sid: str, action:
     return ch
 
 
-def _verify_assertion(ctx: Ctx, ch: AuthWebauthnChallenge, credential: dict[str, Any], *, failed: str, error: str,
-                      exclude: str | None = None) -> AuthWebauthnCredential:
+def _check_assertion(ctx: Ctx, ch: AuthWebauthnChallenge, credential: Any,
+                     exclude: str | None = None) -> tuple[AuthWebauthnCredential | None, str]:
     """Verify navigator.credentials.get()'s result against `ch` with one of the caller's enrolled keys (never the key
-    `exclude`), advance that key's signature counter and return it. Every failure is recorded and answered alike."""
+    `exclude`). On success advance that key's signature counter and return (key, ""); otherwise (None, reason class)."""
     rp_id, _, origins = relying_party()
     try:
         presented = bytes_to_base64url(base64url_to_bytes(str(credential.get("rawId") or "")))
@@ -173,7 +189,7 @@ def _verify_assertion(ctx: Ctx, ch: AuthWebauthnChallenge, credential: dict[str,
         q = q.where(AuthWebauthnCredential.id != exclude)
     key = ctx.db.execute(q.with_for_update()).scalars().first() if presented else None
     if key is None:
-        raise _failed(ctx, failed, "UNKNOWN_CREDENTIAL", error=error)
+        return None, "UNKNOWN_CREDENTIAL"
     try:
         v = verify_authentication_response(credential=credential, expected_challenge=base64url_to_bytes(ch.challenge),
                                            expected_rp_id=rp_id, expected_origin=origins,
@@ -181,21 +197,32 @@ def _verify_assertion(ctx: Ctx, ch: AuthWebauthnChallenge, credential: dict[str,
                                            credential_current_sign_count=key.sign_count,
                                            require_user_verification=True)
     except BAD_CREDENTIAL:  # includes a signature counter that did not advance (a cloned authenticator)
-        raise _failed(ctx, failed, "INVALID_ASSERTION", error=error) from None
+        return None, "INVALID_ASSERTION"
     if bytes_to_base64url(v.credential_id) != key.credential_id:
-        raise _failed(ctx, failed, "CREDENTIAL_MISMATCH", error=error)
+        return None, "CREDENTIAL_MISMATCH"
     key.sign_count, key.last_used_at = v.new_sign_count, _now()
+    return key, ""
+
+
+def _verify_assertion(ctx: Ctx, ch: AuthWebauthnChallenge, credential: dict[str, Any], *, failed: str, error: str,
+                      exclude: str | None = None) -> AuthWebauthnCredential:
+    """_check_assertion, with every failure recorded and answered alike."""
+    key, why = _check_assertion(ctx, ch, credential, exclude)
+    if key is None:
+        raise _failed(ctx, failed, why, error=error)
     return key
 
 
 def _authorisation(ctx: Ctx, sid: str, purpose: str, keys: list[AuthWebauthnCredential],
-                   subject_id: str | None = None) -> dict:
-    """Options for navigator.credentials.get() that authorise one operation (`purpose`, on `subject_id`) with `keys`."""
+                   subject_id: str | None = None, action: str | None = None, challenge: bytes | None = None) -> dict:
+    """Options for navigator.credentials.get() that authorise one operation (`purpose`, on `subject_id`) with `keys`.
+    `challenge`: the challenge to sign (default: random)."""
     rp_id, _, _ = relying_party()
     opts = generate_authentication_options(
-        rp_id=rp_id, timeout=CHALLENGE_SECONDS * 1000, user_verification=UserVerificationRequirement.REQUIRED,
+        rp_id=rp_id, challenge=challenge, timeout=CHALLENGE_SECONDS * 1000,
+        user_verification=UserVerificationRequirement.REQUIRED,
         allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c.credential_id)) for c in keys])
-    ch = _new_challenge(ctx, sid, purpose, opts.challenge, subject_id)
+    ch = _new_challenge(ctx, sid, purpose, opts.challenge, subject_id, action)
     return {"challenge_id": ch.challenge_id, "expires_at": ch.expires_at, "public_key": options_to_json_dict(opts)}
 
 
@@ -406,6 +433,197 @@ def step_up(body: AssertionIn, request: Request, ctx: Ctx = Depends(PLATFORM_SEL
     return {"token": token, "expires_at": new.expires_at, "step_up_at": now,
             "fresh_until": now + timedelta(seconds=security.STEP_UP_MAX_AGE_SECONDS),
             "max_age_seconds": security.STEP_UP_MAX_AGE_SECONDS}
+
+
+# ================================================================ confirmation of one platform write (D2, migration 0020)
+PLATFORM_ACTION = "PLATFORM_ACTION"
+MAX_PROOF_CHARS = 16_384  # an assertion is well under 2 KiB; anything far larger is refused unread
+
+
+# A platform write's body, as confirmed: at most this many characters (the largest, creating an organisation, is well
+# under 2,000). The challenge of a PLATFORM_ACTION is NONCE_BYTES random bytes and then the 32-byte SHA-256 digest of
+# the body's UTF-8 bytes.
+BODY_MAX_CHARS = 16_384
+NONCE_BYTES = 32
+# What the target of each kind of action is called where the person is shown it (by the route parameter naming it).
+TARGET_KIND = {"tenant_id": "Organisation", "actor_id": "Organisation Admin", "principal_id": "Account",
+               "appointment_id": "Appointment request"}
+BODY_MISMATCH_MESSAGE = ("The security key confirmed different values from the ones sent, so nothing was changed. "
+                         "Check the values and confirm again.")
+
+
+def body_digest(body: bytes | None) -> bytes:
+    """SHA-256 of a request body's exact bytes (none: the empty body)."""
+    return hashlib.sha256(body or b"").digest()
+
+
+def _body_matches(ch: AuthWebauthnChallenge, body: bytes | None) -> bool:
+    """Whether a PLATFORM_ACTION challenge was issued for exactly `body` (constant-time comparison)."""
+    try:
+        raw = base64url_to_bytes(ch.challenge)
+    except (ValueError, TypeError):
+        return False
+    return len(raw) == NONCE_BYTES + 32 and hmac.compare_digest(raw[NONCE_BYTES:], body_digest(body))
+
+
+def _shown_values(action: str, text: str) -> list[dict]:
+    """The values of `action`'s request body the person is shown before confirming it (security.STEP_UP_DISPLAY), read
+    from that exact body as the API will read it. A field the body does not give is left out; a body that is not a JSON
+    object shows none (the route then refuses it, 422)."""
+    _, shows = security.STEP_UP_DISPLAY[action]
+    try:
+        data = json.loads(text) if text else None
+    except ValueError:
+        data = None
+    out = []
+    for label, path in shows:
+        value: Any = data
+        for part in path.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if value is not None:
+            out.append({"label": label, "value": value if isinstance(value, str) else json.dumps(value)})
+    return out
+
+
+class ActionOptionsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    subject_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)] | None = None
+    # The exact text of the request body the confirmation is for, as it will be sent (never trimmed).
+    body: str = Field(max_length=BODY_MAX_CHARS)
+
+
+@router.post("/step-up/action-options")
+def action_options(body: ActionOptionsIn, ctx: Ctx = Depends(PLATFORM_SELF)):
+    """Options for navigator.credentials.get() that confirm one platform write: `action` (a name a route guard
+    requires, e.g. organisation.status) on `subject_id` (the target it names, e.g. the organisation; none for an action
+    without a target yet), with `body`, the exact text of that request's body. The answer goes in the X-Step-Up header
+    of that request, as base64url of the JSON {"challenge_id", "credential"}. The challenge is single-use, bound to this
+    principal, this session, the action and the target, expires after CHALLENGE_SECONDS, and is itself NONCE_BYTES
+    random bytes followed by the SHA-256 digest of the body, so the key signs the digest and only a request with exactly
+    that body is accepted. The answer also gives what the person is about to confirm, for the browser to show before
+    asking for the key: `label` (the action in words), `target` and `values` (security.STEP_UP_DISPLAY), and
+    `body_sha256`. The session itself must already have been confirmed with a key at sign-in (app/security.py
+    get_ctx)."""
+    sid, db = _session_id(ctx), ctx.db
+    if body.action not in security.STEP_UP_ACTIONS:
+        raise HTTPException(422, {"error": "UNKNOWN_ACTION", "message": "No platform action of that name needs a "
+                                                                        "confirmation."})
+    if (security.STEP_UP_ACTIONS[body.action] is None) != (body.subject_id is None):
+        raise HTTPException(422, {"error": "SUBJECT_MISMATCH",
+                                  "message": "Name the target of this action, and only for an action that has one."})
+    try:
+        digest = body_digest(body.body.encode("utf-8"))
+    except UnicodeEncodeError:  # a lone surrogate: no request can carry it as sent
+        raise HTTPException(422, {"error": "BODY_INVALID", "message": "The request body is not valid text."})
+    with capability(db, "auth"):
+        keys = _credentials(ctx)
+        if not keys:
+            raise HTTPException(409, {"error": "MFA_NOT_ENROLLED",
+                                      "message": "Enrol a security key before confirming a privileged action."})
+        out = _authorisation(ctx, sid, PLATFORM_ACTION, keys, subject_id=body.subject_id, action=body.action,
+                             challenge=secrets.token_bytes(NONCE_BYTES) + digest)
+        db.commit()
+    param = security.STEP_UP_ACTIONS[body.action]
+    return {**out, "action": body.action, "subject_id": body.subject_id,
+            "label": security.STEP_UP_DISPLAY[body.action][0],
+            "target": None if param is None else {"kind": TARGET_KIND.get(param, param), "id": body.subject_id},
+            "values": _shown_values(body.action, body.body), "body_sha256": digest.hex()}
+
+
+def _proof(text: str) -> tuple[str, dict] | None:
+    """(challenge_id, credential) from an X-Step-Up header, or None if it is not one."""
+    if len(text) > MAX_PROOF_CHARS:
+        return None
+    try:
+        data = json.loads(base64url_to_bytes(text.strip()))
+    except (ValueError, TypeError):
+        return None
+    cid, credential = (data.get("challenge_id"), data.get("credential")) if isinstance(data, dict) else (None, None)
+    if not (isinstance(cid, str) and 0 < len(cid) <= 36 and isinstance(credential, dict)):
+        return None
+    return cid, credential
+
+
+def consume_action_proof(ctx: Ctx, action: str, subject_id: str | None) -> None:
+    """Called by Ctx.check for a route guarded with ``authorize(..., step_up=<action>)``, after the permission check.
+    Accept the request's X-Step-Up confirmation only if it answers a PLATFORM_ACTION challenge issued to this principal
+    and this session for exactly `action` on `subject_id`, not yet used and not expired, with a valid user-verified
+    assertion from one of the principal's enrolled keys. The challenge is marked used in the request's own transaction
+    and auth.step_up_action is recorded as it commits, so both happen with the action and one confirmation authorises
+    at most one committed action. Anything else is refused (403 STEP_UP_REQUIRED or STEP_UP_FAILED, naming the action
+    and target to confirm); a presented challenge of this principal is spent even then, and the failure recorded.
+
+    The confirmation is also bound to this request's exact body (Ctx.step_up_body, read by the route guard): the
+    challenge ends with the SHA-256 digest of the body it was issued for, which the key signed, and a request whose body
+    has another digest is refused (BODY_MISMATCH), even for the same action, target and session. Byte for byte: the
+    same values written differently (spacing, key order) are another body.
+
+    What this does not cover (remaining limitations, security review D2): the browser's own key prompt does not show
+    the action or the values; the page shows them first (action-options `label`, `target`, `values`), so the person
+    is trusting that page. Code running in the Super Admin's signed-in page (XSS, a malicious extension) could still
+    show one thing and have the key confirm another request of its own making. The target is shown by kind and ID,
+    not by name."""
+    db = ctx.db
+    sid = db.info.get("auth_session_id")
+    target = f"action {action}" + (f" on {subject_id}" if subject_id is not None else "")
+    if sid is None or not ctx.step_up_proof:  # the development identity header has no session to bind a proof to
+        raise ctx.deny("STEP_UP_REQUIRED", f"{target} needs a WebAuthn confirmation of this action.",
+                       public=security.step_up_required(action, subject_id))
+    parsed = _proof(ctx.step_up_proof)
+    ch, why, now = None, "", _now()
+    with capability(db, "auth"):
+        if parsed is not None:
+            ch = db.get(AuthWebauthnChallenge, parsed[0], with_for_update=True)
+            if ch is not None and (ch.actor_id != ctx.actor.actor_id or ch.purpose != PLATFORM_ACTION):
+                ch = None  # someone else's challenge, or another kind: never touched
+        if ch is None:
+            why = "UNKNOWN_CHALLENGE"
+        elif ch.session_id != sid:
+            why = "WRONG_SESSION"
+        elif ch.action != action or ch.subject_id != subject_id:
+            why = "WRONG_ACTION"
+        elif ch.used_at is not None:
+            why = "CHALLENGE_ALREADY_USED"
+        elif ensure_utc(ch.expires_at) <= now:
+            why = "CHALLENGE_EXPIRED"
+        elif not _body_matches(ch, ctx.step_up_body):
+            why = "BODY_MISMATCH"
+        else:
+            ch.used_at = now
+            key, why = _check_assertion(ctx, ch, parsed[1])
+            if key is not None:
+                db.flush()  # the challenge is spent and the counter advanced, in this transaction (auth capability)
+                # Recorded when this transaction commits, i.e. only with the action (app/security.py STEP_UP_AUDITS).
+                db.info.setdefault(security.STEP_UP_AUDITS, []).append(dict(
+                    action="auth.step_up_action", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
+                    tenant_id=None, new="WEBAUTHN",
+                    reason=(f"{target}; body sha256 {body_digest(ctx.step_up_body).hex()}; credential {key.id}; "
+                            f"challenge {ch.challenge_id}; session {sid}")[:2000]))
+                return
+        spent = ch.challenge_id if ch is not None else None
+    raise _action_refused(ctx, action, subject_id, why, spent, target, sid)
+
+
+def _action_refused(ctx: Ctx, action: str, subject_id: str | None, why: str, spent: str | None, target: str,
+                    sid: str) -> HTTPException:
+    """Record a refused confirmation (reason class only, never the assertion), spend the presented challenge so it can
+    never be tried again, and return the refusal (also recorded as authorization.denied)."""
+    db = ctx.db
+    db.rollback()  # nothing the request did so far survives
+    with capability(db, "auth"):
+        if spent is not None:
+            ch = db.get(AuthWebauthnChallenge, spent, with_for_update=True)
+            if ch is not None and ch.used_at is None:
+                ch.used_at = _now()
+        audit(db, action="auth.step_up_failed", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
+              tenant_id=None, reason=f"{why}; {target}; session {sid}"[:2000])
+        db.commit()
+    return ctx.deny("STEP_UP_FAILED", f"{target}: the WebAuthn confirmation was refused ({why}).",
+                    public=security.step_up_required(
+                        action, subject_id, error="STEP_UP_FAILED",
+                        message=BODY_MISMATCH_MESSAGE if why == "BODY_MISMATCH" else
+                        "The security key confirmation was not accepted. Confirm the action again."))
 
 
 # ======================================================================================= key revocation (D4, migration 0017)

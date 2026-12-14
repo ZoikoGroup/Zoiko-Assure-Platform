@@ -306,7 +306,8 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         policies = c.execute(text("SELECT tablename, policyname, cmd, roles::text, coalesce(qual, ''), "
                                   "coalesce(with_check, '') FROM pg_policies WHERE schemaname = 'public'")).all()
     # 42 + 6 Stage 3c governance event tables + 2 Stage 4b role registry tables + the 0011 authority grant event table
-    assert len(tenant_tables) == 51
+    # + the 0020 Organisation Admin appointment requests (security review D1)
+    assert len(tenant_tables) == 52
     for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY):
         assert flags[t] == (True, True), t  # RLS enabled and forced (DAT-REQ-003, TEN-REQ-022)
     by_table: dict[str, set] = {}

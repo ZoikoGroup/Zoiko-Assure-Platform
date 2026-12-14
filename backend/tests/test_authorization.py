@@ -121,6 +121,9 @@ CONTENT_AUTHOR_ROUTES = {
     ("POST", "/api/rules/drafts/{draft_id}/validate"), ("POST", "/api/rules/drafts/{draft_id}/test"),
     ("POST", "/api/rules/drafts/{draft_id}/sandbox"), ("POST", "/api/rules/drafts/{draft_id}/submit-review"),
     ("POST", "/api/rules/drafts/{draft_id}/shadow")}
+# Security review D2 (migration 0020): each of these needs a WebAuthn confirmation of that action and target, which the
+# development identity header cannot carry (it has no session). Through the header even the Super Admin reaches none of
+# them: each answers 403 STEP_UP_REQUIRED and is recorded, as the matrix below checks for authz-super.
 ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/api/platform/organisations/{tenant_id}"),
                          ("POST", "/api/platform/organisations/{tenant_id}/status"),
                          ("POST", "/api/platform/organisations/{tenant_id}/admins"),
@@ -128,12 +131,17 @@ ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/ap
                          ("POST", "/api/platform/organisations/{tenant_id}/review"),
                          # SA5 BE-02: Organisation Admin account status
                          ("POST", "/api/platform/principals/{principal_id}/deactivate"),
-                         ("POST", "/api/platform/principals/{principal_id}/reactivate")}
+                         ("POST", "/api/platform/principals/{principal_id}/reactivate"),
+                         # D1: appointing to an organisation with an active admin is decided by another Super Admin
+                         ("POST", "/api/platform/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve"),
+                         ("POST", "/api/platform/organisations/{tenant_id}/admin-appointments/{appointment_id}/reject"),
+                         # SA5 BE-01
+                         ("POST", "/api/platform/organisations/{tenant_id}/admins/{actor_id}/revoke")}
 # SA1 BE-07 slice (app/step_up.py): any HUMAN platform principal enrols a security key and steps up, on its own identity
-# only. The BE-01 revocation is not here: through the development identity header there is no session to step up, so
-# even the Super Admin is refused it (403 STEP_UP_REQUIRED, recorded).
+# only, and asks for a challenge to confirm a platform action with it (migration 0020; refused 422 for an unknown action).
 STEP_UP_SELF_SERVICE = {("POST", "/api/auth/webauthn/registration/options"), ("POST", "/api/auth/webauthn/registration"),
                         ("POST", "/api/auth/step-up/options"), ("POST", "/api/auth/step-up"),
+                        ("POST", "/api/auth/step-up/action-options"),
                         # BE-01 F1 (migration 0017): revoking one's own key with another, and asking for recovery
                         ("POST", "/api/auth/webauthn/credentials/{key_id}/revocation/options"),
                         ("POST", "/api/auth/webauthn/credentials/{key_id}/revoke"),
@@ -156,8 +164,19 @@ ALLOWED = {
     "actor-admin": READ_ONLY_CHECKS | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},  # tenant PLATFORM_ADMIN
     "actor-content-analyst": CONTENT_AUTHOR_ROUTES | STEP_UP_SELF_SERVICE,
-    "authz-super": ORGANISATION_REGISTRY | STEP_UP_SELF_SERVICE | RECOVERY_APPROVAL,
+    "authz-super": STEP_UP_SELF_SERVICE | RECOVERY_APPROVAL,  # ORGANISATION_REGISTRY: needs a confirmation (D2)
 }
+
+
+def test_every_organisation_registry_write_and_nothing_else_needs_a_key_confirmation():
+    """Security review D2: the routes whose guard asks for a WebAuthn confirmation are exactly the Super Admin's
+    registry writes, each naming its own action."""
+    from app.main import ROUTERS
+    from app.security import operations
+    confirmed = {(o.method, o.path): o.requirement.step_up_action for o in operations(ROUTERS)
+                 if o.requirement is not None and o.requirement.step_up}
+    assert set(confirmed) == ORGANISATION_REGISTRY
+    assert len(set(confirmed.values())) == len(confirmed) and all(confirmed.values())
 
 
 def test_every_state_changing_route_is_guarded_or_explicitly_public():
@@ -172,7 +191,9 @@ def test_every_state_changing_route_is_guarded_or_explicitly_public():
                                      "/api/auth/password-reset/confirm",
                                      # federated sign-in (OpenID Connect, migration 0018)
                                      "/api/auth/sso/{provider_id}/start", "/api/auth/sso/{provider_id}/callback",
-                                     "/api/auth/sso/exchange"}
+                                     "/api/auth/sso/exchange",
+                                     # an appointed Organisation Admin's emailed enrolment link (security review D1)
+                                     "/api/auth/admin-enrolment/confirm"}
     assert len(mutating_routes()) >= 60
 
 

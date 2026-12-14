@@ -2,12 +2,10 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { CircleCheck, CirclePause, CirclePlay, CircleX, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
+import { CircleCheck, CirclePause, CirclePlay, CircleX, Hourglass, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
-import { isStepUpRequired } from "@/lib/webauthn";
-import { StepUpPanel } from "@/components/StepUp";
 import { isAcknowledged } from "@/lib/appointmentSafeguard";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
@@ -23,8 +21,8 @@ import {
 } from "@/components/ds";
 import { ClassificationBadge } from "@/components/platformQueue";
 import {
-  AppointmentAcknowledgement, OneTimePassword, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
-  outcomeUnknown, unconfirmedReason, type AdminEvent, type RegistryAdmin, type RegistryRecord,
+  AdminEnrolmentSent, AppointmentAcknowledgement, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
+  outcomeUnknown, unconfirmedReason, type AdminAppointment, type AdminEvent, type AppointmentResult, type RegistryAdmin, type RegistryRecord,
 } from "@/components/PlatformAdmin";
 import { PlatformOnly } from "@/components/PlatformOnly";
 import { useRegistrySnapshot } from "@/components/RegistrySnapshot";
@@ -62,6 +60,11 @@ function OrganisationRecord() {
   // The Organisation Admin being removed (SA5 BE-01), while its dialog is open.
   const [removing, setRemoving] = useState<RegistryAdmin | null>(null);
   const openRemove = (a: RegistryAdmin) => { setNotice(null); setDialog(null); setRemoving(a); };
+  // An appointment request being approved or rejected (security review D1), while its dialog is open.
+  const [deciding, setDeciding] = useState<{ appointment: AdminAppointment; decision: AppointmentDecision } | null>(null);
+  const openDecision = (appointment: AdminAppointment, decision: AppointmentDecision) => {
+    setNotice(null); setDialog(null); setRemoving(null); setDeciding({ appointment, decision });
+  };
   const close = () => setDialog(null);
   // A change's own returned record (or the record read again to confirm one) also updates the shared registry snapshot
   // (SA4 · FE-04), so the other Super Admin screens show it without reading the registry again.
@@ -199,6 +202,7 @@ function OrganisationRecord() {
                   ))}
                 </ul>
               )}
+              {(o.admin_appointments?.length ?? 0) > 0 && <AppointmentRequests requests={o.admin_appointments ?? []} onDecide={openDecision} />}
             </RegistrySection>
           </div>
 
@@ -216,6 +220,10 @@ function OrganisationRecord() {
       )}
       {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => { org.reload(); registry.invalidate(); }} />}
       {o && removing && <RemoveAdmin org={o} admin={removing} onClose={() => setRemoving(null)} onSaved={saved} onDone={setNotice} />}
+      {o && deciding && (
+        <DecideAppointment org={o} appointment={deciding.appointment} decision={deciding.decision} onClose={() => setDeciding(null)}
+          onSaved={saved} onDone={setNotice} />
+      )}
     </div>
   );
 }
@@ -244,6 +252,9 @@ const EVENT_LABEL: Record<string, string> = {
   "organisation.rejected": "Registration rejected",
   "organisation.updated": "Organisation details updated",
   "organisation.admin_appointed": "Organisation Admin appointed",
+  "organisation.admin_appointment_requested": "Organisation Admin appointment requested",
+  "organisation.admin_appointment_approved": "Organisation Admin appointment approved",
+  "organisation.admin_appointment_rejected": "Organisation Admin appointment rejected",
   "organisation.admin_revoked": "Organisation Admin removed",
   "account.bootstrap_created": "Account created at start-up",
 };
@@ -582,10 +593,10 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
   const [ackFor, setAckFor] = useState<string | null>(null);
   const a = useAction();
   const formId = useId();
-  const result = a.result as { initial_admin_password?: string } | null;
+  const result = a.result as AppointmentResult | null;
   const valid = name.trim().length >= 2 && /.+@.+\..+/.test(email.trim()) && isAcknowledged(ackFor, email);
-  // The answer carries the new admin's one-time password, shown only in this dialog, so while the request runs nothing
-  // closes it (Cancel, Close, Escape, the backdrop) and a second submit is ignored. Refs, as in ConfirmDialog
+  // While the request runs (and the security-key prompt that confirms it, lib/api.ts) nothing closes this dialog (Cancel,
+  // Close, Escape, the backdrop) and a second submit is ignored, so its outcome is always shown. Refs, as in ConfirmDialog
   // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened.
   const busy = useRef(false);
   // An attempt in this dialog had an unknown outcome (outcomeUnknown; kept for the dialog's life, as a later refusal such
@@ -603,8 +614,10 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
     busy.current = true;
     void a.run(async () => {
       try {
-        const r = await api<RegistryRecord & { initial_admin_password: string }>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json: { display_name: name.trim(), email: email.trim() } });
-        const { initial_admin_password: _shownOnce, ...record } = r;  // the page keeps the record, not the password
+        // 201: appointed, and the appointee emailed an enrolment link. 202: the organisation already has an active
+        // Organisation Admin, so the appointment is a request that another Super Admin decides (security review D1).
+        const r = await api<AppointmentResult>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json: { display_name: name.trim(), email: email.trim() } });
+        const { admin_enrolment: _link, appointment: _requested, ...record } = r;
         onSaved(record);  // the server's own updated record, so the page is current without a second read
         return r;
       } catch (err) {
@@ -621,17 +634,24 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
       <Button type="submit" form={formId} variant="primary" disabled={!valid} loading={a.busy}>Appoint</Button>
     </>}>
       {result ? (
-        <OneTimePassword email={email.trim().toLowerCase()} password={result.initial_admin_password} />
+        result.appointment ? (
+          <Alert tone="info" title="Appointment requested: another Super Admin must approve it">
+            {org.legal_name} already has an active Organisation Admin, so {result.appointment.display_name} ({result.appointment.email}) is
+            appointed only when a Super Admin other than you approves the request, by {fmtDate(result.appointment.expires_at, true)}.
+            The organisation&apos;s active Organisation Admins have been told by email. No account exists until then.
+          </Alert>
+        ) : <AdminEnrolmentSent enrolment={result.admin_enrolment} />
       ) : (
         <form id={formId} onSubmit={submit} className="space-y-4">
           {!!a.error && (outcomeUnknown(a.error) ? (
             <Alert tone="warning" live="assertive" title="The admin may have been appointed">
               {unconfirmedReason(a.error)} The server may have appointed {email.trim() || "this person"} before then. When you
               close this dialog the organisation&apos;s record is read again: check its Organisation Admins before trying again,
-              so the admin is not appointed twice. If they were appointed, their one-time password could not be shown here.
+              so the admin is not appointed twice. If they were appointed, they were emailed their enrolment link.
             </Alert>
           ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
-          <p>The new admin gets role TENANT_OWNER in {org.legal_name} only, with a one-time temporary password to replace at first sign-in.</p>
+          <p>The new admin gets role TENANT_OWNER in {org.legal_name} only, and is emailed a single-use link to choose their own
+            password. If {org.legal_name} already has an active Organisation Admin, another Super Admin must approve the appointment.</p>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name" required><TextInput value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></Field>
             <Field label="Email" required><TextInput type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
@@ -646,15 +666,15 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
 /** Remove an Organisation Admin's role (SA5 BE-01: POST /platform/organisations/{id}/admins/{actor_id}/revoke {reason}).
  *  The person keeps their account; their TENANT_OWNER role ends and so do their sessions.
  *
- *  The server needs a security-key confirmation from the last few minutes (a step-up, app/step_up.py). When it answers
- *  403 STEP_UP_REQUIRED, the confirmation is asked for inside this dialog (components/StepUp.tsx); once it is given the
- *  removal is sent again with the same reason, with no further click.
+ *  The server needs a security-key confirmation of this very removal (security review D2, app/step_up.py). When it
+ *  answers 403 STEP_UP_REQUIRED, lib/api.ts asks the person's key for it and sends the removal again with the same
+ *  reason, with no further click; a prompt that is closed or times out changes nothing and is shown as the refusal.
  *
  *  When the record shows the person is the only active Organisation Admin of an active organisation, the removal cannot be
- *  sent: the server would refuse it (409), and only after asking for the security key, since the step-up is checked
+ *  sent: the server would refuse it (409), and only after asking for the security key, since the confirmation is checked
  *  first. The dialog says so and asks for the replacement to be appointed first.
  *
- *  As with the other changes, nothing closes the dialog while a request or a key prompt is under way, and a second submit
+ *  As with the other changes, nothing closes the dialog while the request (and its key prompt) is under way, and a second submit
  *  is ignored (refs: the shared dialog keeps the close it was given when it opened). The endpoint takes no idempotency
  *  key, so an answer that may hide a removal (no answer, a server fault) and a 404 (the person no longer holds the role)
  *  are followed by one fresh read of the record: if it no longer lists the person, the removal is taken as made. Sending
@@ -667,26 +687,17 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
   const [reason, setReason] = useState("");
   const [phase, setPhase] = useState<"idle" | "sending" | "checking">("idle");
   const [problem, setProblem] = useState<ChangeProblem | null>(null);
-  // The server asked for a security-key confirmation; `askedAgain`: it asked again just after one was given here.
-  const [stepUp, setStepUp] = useState(false);
-  const [askedAgain, setAskedAgain] = useState(false);
-  const confirmed = useRef(false);
   const busy = useRef(false);
-  const keyBusy = useRef(false);
-  const [keyPrompt, setKeyPrompt] = useState(false);
-  const onKeyBusy = useCallback((b: boolean) => { keyBusy.current = b; setKeyPrompt(b); }, []);
-  const sentReason = useRef("");
   const formId = useId();
   const name = admin.display_name;
   const trimmed = reason.trim();
   const valid = trimmed.length >= 3 && trimmed.length <= 500;
   const lastAdmin = lastActiveAdmin(org, admin.actor_id);
-  const close = () => { if (!busy.current && !keyBusy.current) onClose(); };
+  const close = () => { if (!busy.current) onClose(); };
 
   const send = (why: string) => {
     if (busy.current) return;
     busy.current = true;
-    sentReason.current = why;
     setPhase("sending");
     setProblem(null);
     void (async () => {
@@ -699,14 +710,10 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
         onDone(`${name} no longer holds the Organisation Admin role in ${record.legal_name}. ${n === 0 ? "They had no active session." : `${n} active session${n === 1 ? " was" : "s were"} ended.`} Their account remains. The removal and your reason are recorded in the organisation's audit trail.`);
         onClose();
       } catch (err) {
-        if (isStepUpRequired(err)) {
-          setAskedAgain(confirmed.current);
-          setStepUp(true);
-          return;
-        }
         const outcome = changeOutcome(err);
         const unknown = outcome === "unknown";
-        // A 403, 422 …: refused, and nothing here is in doubt. No answer, a server fault, a 404 (no longer an admin) or a
+        // A 403 (including a key confirmation not given), 422 …: refused, and nothing here is in doubt. No answer, a server
+        // fault, a 404 (no longer an admin) or a
         // 409 (the last active admin): the record is read again once.
         if (outcome === "refused" && !isNotFound(err)) { setProblem({ kind: "refused", error: err }); return; }
         setPhase("checking");
@@ -735,23 +742,16 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!valid || stepUp || lastAdmin) return;
-    confirmed.current = false;
+    if (!valid || lastAdmin) return;
     send(trimmed);
   };
-  const onConfirmed = () => {
-    onKeyBusy(false);  // the key prompt has answered; the panel goes away as the removal is sent again
-    confirmed.current = true;
-    setStepUp(false);
-    send(sentReason.current);
-  };
   const working = phase !== "idle";
-  const locked = working || keyPrompt;
+  const locked = working;
   return (
     <Modal open onClose={close} title="Remove Organisation Admin" size="md" footer={<>
       <Button variant="secondary" onClick={close} disabled={locked}>Cancel</Button>
-      <Button type="submit" form={formId} variant="danger" disabled={!valid || stepUp || keyPrompt || lastAdmin} loading={working}>
-        {phase === "checking" ? "Checking the record…" : working ? "Removing…" : "Remove admin role"}
+      <Button type="submit" form={formId} variant="danger" disabled={!valid || lastAdmin} loading={working}>
+        {phase === "checking" ? "Checking the record…" : working ? "Confirm with your security key…" : "Remove admin role"}
       </Button>
     </>}>
       <form id={formId} onSubmit={submit} className="space-y-4">
@@ -771,18 +771,101 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
           </ul>
         </Alert>
         <Field label="Reason" required hint="Recorded in the audit trail. 3 to 500 characters.">
-          <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} disabled={locked || stepUp} />
+          <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} disabled={locked} />
         </Field>
-        {stepUp && (
-          <>
-            {askedAgain && (
-              <Alert tone="warning" live="assertive">
-                The server asked for the confirmation again: it may have lapsed before the removal reached it. Confirm once more.
-              </Alert>
-            )}
-            <StepUpPanel action={`remove ${name}'s Organisation Admin role`} onConfirmed={onConfirmed} onBusy={onKeyBusy} />
-          </>
-        )}
+      </form>
+    </Modal>
+  );
+}
+
+
+/* ------------------------------------------------------------------------------------ appointment requests (D1) */
+type AppointmentDecision = "APPROVE" | "REJECT";
+
+/** An organisation's recent appointment requests (security review D1): an appointment to an organisation that already
+ *  has an active Organisation Admin is requested by one Super Admin and approved or rejected by another, before it
+ *  expires. The server refuses the requester's own decision (SELF_APPROVAL_FORBIDDEN); the page also offers none. */
+function AppointmentRequests({ requests, onDecide }: { requests: AdminAppointment[]; onDecide: (a: AdminAppointment, d: AppointmentDecision) => void }) {
+  const { me } = useAuth();
+  return (
+    <div className="mt-4 border-t border-line pt-4">
+      <h3 className="type-secondary font-semibold text-fg">Appointment requests</h3>
+      <p className="mt-0.5 type-caption text-fg-secondary">Each is decided by a Super Admin other than the one who requested it, and confirmed with a security key.</p>
+      <ul aria-label="Appointment requests" className="mt-2 divide-y divide-line">
+        {requests.map((r) => {
+          const mine = r.requested_by === me?.actor_id;
+          return (
+            <li key={r.appointment_id} className="flex flex-wrap items-start gap-3 py-3 first:pt-0 last:pb-0">
+              <Hourglass size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
+              <div className="min-w-0 flex-1">
+                <p className="break-words type-secondary font-medium text-fg">{r.display_name}</p>
+                <p className="break-all type-code text-fg-muted">{r.email}</p>
+                <p className="mt-0.5 type-caption text-fg-muted">
+                  Requested {fmtDate(r.requested_at, true)}{r.status === "PENDING" ? ` · decide by ${fmtDate(r.expires_at, true)}` : ""}
+                  {r.decision_reason ? ` · ${r.decision_reason}` : ""}
+                </p>
+              </div>
+              <StateBadge code={r.status} size="sm" />
+              {r.status === "PENDING" && (mine ? (
+                <p className="w-full type-caption text-fg-secondary">You requested this: another Super Admin must decide it.</p>
+              ) : (
+                <div className="flex gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => onDecide(r, "REJECT")} aria-label={`Reject the appointment of ${r.display_name}`}>Reject</Button>
+                  <Button variant="primary" size="sm" onClick={() => onDecide(r, "APPROVE")} aria-label={`Approve the appointment of ${r.display_name}`}>Approve</Button>
+                </div>
+              ))}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/** Approve or reject another Super Admin's appointment request (POST .../admin-appointments/{id}/approve or /reject
+ *  {reason}), confirmed with the security key (lib/api.ts). Approving creates the account without a password and emails
+ *  the appointee a single-use enrolment link; either decision is recorded in the organisation's audit trail, naming both
+ *  Super Admins, and its active Organisation Admins are told. */
+function DecideAppointment({ appointment, decision, ...props }: ChangeProps & { appointment: AdminAppointment; decision: AppointmentDecision }) {
+  const { org } = props;
+  const approving = decision === "APPROVE";
+  const [reason, setReason] = useState("");
+  const c = useRegistryChange(props);
+  const formId = useId();
+  const valid = reason.trim().length >= 3 && reason.trim().length <= 500;
+  const who = `${appointment.display_name} (${appointment.email})`;
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!valid) return;
+    const url = `/platform/organisations/${encodeURIComponent(org.tenant_id)}/admin-appointments/${encodeURIComponent(appointment.appointment_id)}/${approving ? "approve" : "reject"}`;
+    c.send(async () => {
+      const { admin_enrolment: _link, appointment: _decided, ...record } = await api<AppointmentResult>(url, { method: "POST", json: { reason: reason.trim() } });
+      return record;
+    },
+      (r) => (r.admin_appointments ?? []).some((x) => x.appointment_id === appointment.appointment_id && x.status !== "PENDING"),
+      { saved: () => approving
+          ? `${who} is now an Organisation Admin of ${org.legal_name} and was emailed a single-use link to choose their own password. The organisation's active Organisation Admins were told.`
+          : `The appointment of ${who} was rejected; no account was created. The organisation's active Organisation Admins were told.`,
+        already: () => `The appointment of ${who} had already been decided or had expired. The page now shows the current record; nothing more was changed.` });
+  };
+  return (
+    <Modal open onClose={c.close} title={approving ? "Approve appointment" : "Reject appointment"} size="md" footer={<>
+      <Button variant="secondary" onClick={c.close} disabled={c.busy}>Cancel</Button>
+      <Button type="submit" form={formId} variant={approving ? "primary" : "danger"} disabled={!valid} loading={c.busy}>
+        {c.phase === "checking" ? "Checking the record…" : c.busy ? "Confirm with your security key…" : approving ? "Approve appointment" : "Reject appointment"}
+      </Button>
+    </>}>
+      <form id={formId} onSubmit={submit} className="space-y-4">
+        {c.problem && <ChangeProblemAlert problem={c.problem} />}
+        <Alert tone={approving ? "warning" : "info"} title={`${approving ? "Appointing" : "Not appointing"} ${who} to ${org.legal_name}`}>
+          {approving
+            ? <>They get role TENANT_OWNER: they can read all of {org.legal_name}&apos;s regulatory records and administer it. Approve only once you
+                have confirmed, independently of the Super Admin who asked, that this person and address are right.</>
+            : <>No account is created. The Super Admin who asked can request it again.</>}
+        </Alert>
+        <Field label="Reason" required hint="Recorded in the audit trail with both Super Admins. 3 to 500 characters.">
+          <Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} disabled={c.busy} />
+        </Field>
       </form>
     </Modal>
   );

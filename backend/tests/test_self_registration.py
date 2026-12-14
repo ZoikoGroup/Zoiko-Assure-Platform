@@ -4,6 +4,9 @@ migrations 0018 and 0019).
 Runs on SQLite and PostgreSQL. Email goes to the development outbox (ZA_ENVIRONMENT=test; app/mailer.py), from which
 each test reads the single-use link it was sent. Every test uses its own addresses, so nothing is shared with other
 modules.
+
+Security review D2 (migration 0020): the reviewing Super Admin signs in with a password and a security key and confirms
+each review and status change with the key (tests/platform_helpers.py).
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import pytest
 from sqlalchemy import func, select
 
 from conftest import H, add_principal
+from platform_helpers import confirm_sign_in, enrol_key, post, sign_in
 
 STRONG = "Registration-Pass-2026"
 TENANT = "tenant-zoiko-group"
@@ -83,7 +87,8 @@ def _registered(client, email, **over):
 
 @pytest.fixture
 def reviewer(client):
-    """A platform Super Admin of its own (no tenant), signed in: the only role that reviews organisations."""
+    """A platform Super Admin of its own (no tenant), signed in with its password and security key: the only role that
+    reviews organisations. {"id", "email", "pw", "key", "headers"}."""
     from app.auth import hash_password
     from app.db import AdminSession
     from app.models import AuthCredential
@@ -93,14 +98,19 @@ def reviewer(client):
                           roles=["SUPER_ADMIN"])
         db.add(AuthCredential(actor_id=a.actor_id, password_hash=hash_password(STRONG)))
         db.commit()
-    r = _login(client, email)
-    assert r.status_code == 200, r.text
-    return _bearer(r.json()["token"])
+        who = {"id": a.actor_id, "email": email, "pw": STRONG}
+    assert sign_in(client, who)["mfa"] == {"required": True, "verified": False, "enrolled": False}
+    who["key"] = enrol_key(client, who)
+    assert confirm_sign_in(client, who).status_code == 200
+    return who
 
 
-def _review(client, headers, tenant_id, decision, reason="Checked company registry and contact"):
-    return client.post(f"/api/platform/organisations/{tenant_id}/review", headers=headers,
-                       json={"decision": decision, "reason": reason})
+def _review(client, who, tenant_id, decision, reason="Checked company registry and contact"):
+    """The review by `who`: a Super Admin (confirmed with its key) or other request headers (sent as they are)."""
+    url, body = f"/api/platform/organisations/{tenant_id}/review", {"decision": decision, "reason": reason}
+    if "key" in who:
+        return post(client, who, url, json=body)
+    return client.post(url, headers=who, json=body)
 
 
 # ------------------------------------------------------------------------------------------------ the full journey
@@ -166,9 +176,9 @@ def test_register_verify_pending_review_then_approval_opens_the_workspace(client
     assert r.status_code == 403  # it cannot approve itself
 
     # The Super Admin sees it in the registry and approves it, with a reason.
-    listed = client.get("/api/platform/organisations?status=PENDING_REVIEW", headers=reviewer).json()
+    listed = client.get("/api/platform/organisations?status=PENDING_REVIEW", headers=reviewer["headers"]).json()
     assert tenant_id in {o["tenant_id"] for o in listed}
-    detail = client.get(f"/api/platform/organisations/{tenant_id}", headers=reviewer).json()
+    detail = client.get(f"/api/platform/organisations/{tenant_id}", headers=reviewer["headers"]).json()
     assert detail["profile"]["industry"] == "PAYMENTS_FINTECH" and [a["email"] for a in detail["admins"]] == [email]
     assert _review(client, reviewer, tenant_id, "APPROVE", reason=" ").status_code == 422  # a reason is required
     r = _review(client, reviewer, tenant_id, "APPROVE")
@@ -202,8 +212,8 @@ def test_a_rejected_organisation_cannot_sign_in_and_is_not_reactivated(client, r
     tenant_id = _registered(client, email)
     session = _bearer(_login(client, email).json()["token"])
     # Suspend and reactivate are not the review: they refuse a pending organisation.
-    r = client.post(f"/api/platform/organisations/{tenant_id}/status", headers=reviewer,
-                    json={"status": "ACTIVE", "reason": "trying to skip the review"})
+    r = post(client, reviewer, f"/api/platform/organisations/{tenant_id}/status",
+             json={"status": "ACTIVE", "reason": "trying to skip the review"})
     assert r.status_code == 409 and "awaiting review" in r.json()["detail"]
     r = _review(client, reviewer, tenant_id, "REJECT", reason="Could not verify the company")
     assert r.status_code == 200 and r.json()["status"] == "REJECTED"
@@ -211,8 +221,8 @@ def test_a_rejected_organisation_cannot_sign_in_and_is_not_reactivated(client, r
     r = _login(client, email)
     assert r.status_code == 403 and r.json()["detail"]["error"] == "ORGANISATION_REJECTED"
     assert _login(client, email, "Wrong-Password-1").status_code == 401  # a wrong password learns nothing
-    assert client.post(f"/api/platform/organisations/{tenant_id}/status", headers=reviewer,
-                       json={"status": "ACTIVE", "reason": "reconsidered"}).status_code == 409  # final
+    assert post(client, reviewer, f"/api/platform/organisations/{tenant_id}/status",
+                json={"status": "ACTIVE", "reason": "reconsidered"}).status_code == 409  # final
     assert _review(client, reviewer, tenant_id, "APPROVE").status_code == 409
     assert _mail(email, "organisation_rejected") is not None
     client.post("/api/auth/password-reset/request", json={"email": email})
@@ -230,8 +240,11 @@ def test_only_the_platform_super_admin_reviews_organisations(client, reviewer):
     assert _review(client, H(owner_id), tenant_id, "APPROVE").status_code == 403  # an organisation role cannot
     assert client.post(f"/api/platform/organisations/{tenant_id}/review",
                        json={"decision": "APPROVE", "reason": "anonymous"}).status_code == 401
-    r = client.post(f"/api/platform/organisations/{tenant_id}/review", headers=reviewer,
-                    json={"decision": "ACTIVATE", "reason": "not a decision"})
+    r = client.post(f"/api/platform/organisations/{tenant_id}/review", headers=reviewer["headers"],
+                    json={"decision": "APPROVE", "reason": "no key confirmation"})
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")  # D2
+    r = post(client, reviewer, f"/api/platform/organisations/{tenant_id}/review",
+             json={"decision": "ACTIVATE", "reason": "not a decision"})
     assert r.status_code == 422
     assert _review(client, reviewer, "no-such-organisation", "APPROVE").status_code == 404
     from app.models import Tenant

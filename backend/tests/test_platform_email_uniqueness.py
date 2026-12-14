@@ -37,17 +37,12 @@ _n = iter(range(10_000))
 
 @pytest.fixture(scope="module")
 def root(client):
-    """A Super Admin bootstrapped for this module and signed in."""
-    from app.accounts import bootstrap_accounts
-    from app.auth import generate_password
-    from app.db import AdminSession
-    email, pw = f"root.{TAG}@{DOMAIN}", generate_password()
-    with AdminSession() as db:
-        bootstrap_accounts(db, {"ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL": email, "ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD": pw})
-    r = client.post("/api/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
-    assert r.json()["actor"]["permissions"] == ["manage_organisations"]
-    return {"email": email, "headers": {"Authorization": f"Bearer {r.json()['token']}"}}
+    """A Super Admin bootstrapped for this module and signed in with its password and security key; each platform
+    write carries a WebAuthn confirmation (security review D2, tests/platform_helpers.py)."""
+    from platform_helpers import super_admin
+    who = super_admin(client, f"root.{TAG}@{DOMAIN}")
+    assert client.get("/api/me", headers=who["headers"]).json()["permissions"] == ["manage_organisations"]
+    return who
 
 
 @pytest.fixture
@@ -60,15 +55,40 @@ def pg(client):
 
 
 # ------------------------------------------------------------------------------------------------------------ helpers
-def _create(c, root, name: str, email: str):
-    return c.post("/api/platform/organisations", headers=root["headers"],
-                  json={"legal_name": name, "entity": {"legal_name": f"{name} Ltd", "country": "GB"},
-                        "admin": {"display_name": "Probe Admin", "email": email}})
+def _creation(name: str, email: str) -> dict:
+    return {"legal_name": name, "entity": {"legal_name": f"{name} Ltd", "country": "GB"},
+            "admin": {"display_name": "Probe Admin", "email": email}}
 
 
-def _appoint(c, root, tenant_id: str, email: str):
-    return c.post(f"/api/platform/organisations/{tenant_id}/admins", headers=root["headers"],
-                  json={"display_name": "Probe Admin", "email": email})
+def _appointment(email: str) -> dict:
+    return {"display_name": "Probe Admin", "email": email}
+
+
+def _create(c, root, name: str, email: str, *, proof: str | None = None):
+    """Create an organisation; `proof`: a confirmation issued beforehand for this very body (default: one issued now)."""
+    from platform_helpers import proof as confirm
+    body = _creation(name, email)
+    return c.post("/api/platform/organisations",
+                  headers={**root["headers"], "X-Step-Up": proof or confirm(c, root, "organisation.create", json=body)},
+                  json=body)
+
+
+def _appoint(c, root, tenant_id: str, email: str, *, proof: str | None = None):
+    """Appoint (or, for an organisation with an active admin, ask to appoint) an admin; `proof` as for _create."""
+    from platform_helpers import proof as confirm
+    body = _appointment(email)
+    return c.post(f"/api/platform/organisations/{tenant_id}/admins",
+                  headers={**root["headers"],
+                           "X-Step-Up": proof or confirm(c, root, "organisation.appoint_admin", tenant_id, json=body)},
+                  json=body)
+
+
+def _confirmation(client, who, path: str, tenant_id: str | None, name: str, email: str) -> str:
+    """A confirmation issued beforehand for the create (organisation `name`) or appointment of `email`, for exactly the
+    body _create or _appoint will send."""
+    from platform_helpers import proof
+    return (proof(client, who, "organisation.create", json=_creation(name, email)) if path == "create" else
+            proof(client, who, "organisation.appoint_admin", tenant_id, json=_appointment(email)))
 
 
 def _org(client, root) -> str:
@@ -128,14 +148,17 @@ def test_an_address_already_in_use_is_refused_with_409_and_nothing_is_written(cl
         asked = held.lower()
     else:
         held = f"held.{n}.{TAG}@{DOMAIN}"
-        assert _appoint(client, root, held_in, held).status_code == 201
+        from platform_helpers import appoint  # requested, then approved by a second Super Admin (security review D1)
+        assert appoint(client, root, held_in, held).status_code == 200
         asked = f"Held.{n}.{TAG.upper()}@Email-Unique.EXAMPLE" if holder == "letter_case_variant" else held
     target = held_in if holder == "letter_case_variant" else _org(client, root)
     holders = _holders(held)
     assert len(holders) == 1
-    before = db_fingerprint()
     name = f"Refused Org {TAG} {n}"
-    _refused(_create(client, root, name, asked) if path == "create" else _appoint(client, root, target, asked))
+    x = _confirmation(client, root, path, target, name, asked)  # issued before the fingerprint: a write of its own
+    before = db_fingerprint()
+    _refused(_create(client, root, name, asked, proof=x) if path == "create" else
+             _appoint(client, root, target, asked, proof=x))
     assert db_fingerprint() == before  # no organisation, account, role, credential, audit row or sequence number
     assert _holders(held) == holders and _named(name) == 0
 
@@ -148,11 +171,25 @@ def _race(client, root, monkeypatch, first: str, second: str) -> dict:
     from app.db import AdminSession
     from app.main import app
     from app.routers import platform as plat
+    from platform_helpers import post, second_super_admin
     n = next(_n)
     email = f"race.{n}.{TAG}@{DOMAIN}"
     orgs = {"A": _org(client, root), "B": _org(client, root)}
-    people = {k: _people(v) for k, v in orgs.items()}
+    for tid in orgs.values():  # no active admin left, so an appointment takes effect at once (security review D1)
+        admin = next(a["actor_id"] for a in client.get(f"/api/platform/organisations/{tid}", headers=root["headers"])
+                     .json()["admins"])
+        assert post(client, root, f"/api/platform/organisations/{tid}/status",
+                    json={"status": "SUSPENDED", "reason": "Race probe"}).status_code == 200
+        assert post(client, root, f"/api/platform/principals/{admin}/deactivate",
+                    json={"reason": "Race probe"}).status_code == 200
+    # A and B are two Super Admins, each with a confirmation issued beforehand: one Super Admin's writes queue on its
+    # own security key's row, which would serialise them before the address lock under test.
+    who = {"A": root, "B": second_super_admin(client)}
     names = {"A": f"Race A {TAG} {n}", "B": f"Race B {TAG} {n}"}
+    addresses = {"A": email, "B": email.upper()}
+    proofs = {role: _confirmation(client, who[role], kind, orgs[role], names[role], addresses[role])
+              for role, kind in (("A", first), ("B", second))}
+    people = {k: _people(v) for k, v in orgs.items()}
     c = TestClient(app, raise_server_exceptions=False)  # a deadlock would surface as a 500, not as a test-thread error
     held, release, order = threading.Event(), threading.Event(), threading.Lock()
     pids: dict[str, int] = {}
@@ -170,8 +207,9 @@ def _race(client, root, monkeypatch, first: str, second: str) -> dict:
     monkeypatch.setattr(plat, "_email_taken", taken)
 
     def call(role, kind):
-        address = email if role == "A" else email.upper()
-        return _create(c, root, names[role], address) if kind == "create" else _appoint(c, root, orgs[role], address)
+        address = addresses[role]
+        return (_create(c, who[role], names[role], address, proof=proofs[role]) if kind == "create" else
+                _appoint(c, who[role], orgs[role], address, proof=proofs[role]))
     out: dict = {}
     a = threading.Thread(target=lambda: out.__setitem__("A", call("A", first)), daemon=True)
     b = threading.Thread(target=lambda: out.__setitem__("B", call("B", second)), daemon=True)

@@ -12,7 +12,7 @@ import { ApiError } from "./errors";
  *  refuses every protected request without a session whatever the browser shows. */
 export const PUBLIC_AUTH_PATHS = [
   "/login", "/login/sso", "/register", "/verify-email", "/onboarding", "/forgot-password", "/reset-password",
-  "/legal/terms", "/legal/privacy",
+  "/admin-enrolment", "/legal/terms", "/legal/privacy",
 ] as const;
 
 const normalise = (path: string) => (path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path);
@@ -31,6 +31,7 @@ export const PUBLIC_PAGE_TITLES: Record<(typeof PUBLIC_AUTH_PATHS)[number], stri
   "/onboarding": "Set up your organisation",
   "/forgot-password": "Forgot password",
   "/reset-password": "Reset password",
+  "/admin-enrolment": "Set up your account",
   "/legal/terms": "Terms of Service",
   "/legal/privacy": "Privacy Policy",
 };

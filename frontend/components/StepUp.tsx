@@ -10,9 +10,10 @@ import {
 } from "@/lib/webauthn";
 import { Alert, Button, Field, Skeleton, TextInput } from "@/components/ds";
 
-/* Security-key confirmation (step-up) for a privileged platform action: SA5 BE-01 (removing an Organisation Admin) is the
-   first action that needs one (backend app/step_up.py; SA1 BE-07 slice; ZA-IAM-001 IAM-REQ-006). Shown inside the
-   action's own dialog when the server answers 403 STEP_UP_REQUIRED, so the person never leaves what they were doing.
+/* Security-key confirmation of a platform Super Admin's sign-in (security review D2; backend app/step_up.py, SA1 BE-07;
+   ZA-IAM-001 IAM-REQ-006). The password alone opens nothing: until the session is confirmed with an enrolled key the
+   server refuses it everything but this (403 MFA_REQUIRED / MFA_ENROLMENT_REQUIRED), so the Shell shows only this panel
+   (components/Shell.tsx). Each platform write is then confirmed with the key again, for that action alone (lib/api.ts).
 
    - With no key registered, it offers to register one. The signed-in session alone is not enough (BE-01 F1): the first
      key also needs the single-use enrolment code a platform operator issued for this account and gave the person by
@@ -20,15 +21,14 @@ import { Alert, Button, Field, Skeleton, TextInput } from "@/components/ds";
      lost key is replaced through recovery approved by another Super Admin; neither is offered here (the server enforces
      all of it).
    - Confirming replaces this session with a new one (new token, same expiry), which the app takes over at once
-     (lib/actor.tsx adoptSession), and the confirmation lasts a few minutes for this session only.
+     (lib/actor.tsx adoptSession).
    - There is no other way to confirm: nothing weaker stands in for a security key (ZA-IAM-001 §20). */
 
 type Phase = "idle" | "registering" | "confirming";
 
-/** The prompt itself. `action`: what is being confirmed, in words ("remove Dana Lee's Organisation Admin role").
- *  `onConfirmed`: called once the session has been replaced by a stepped-up one; the caller then retries its action.
- *  `onBusy`: whether a key prompt or request is under way, so the dialog around it can refuse to close meanwhile. */
-export function StepUpPanel({ action, onConfirmed, onBusy }: { action: string; onConfirmed: () => void; onBusy?: (busy: boolean) => void }) {
+/** The panel itself. `onConfirmed`: called once the session has been replaced by a confirmed one. `onBusy`: whether a
+ *  key prompt or request is under way, so whatever holds the panel can refuse to go away meanwhile. */
+export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; onBusy?: (busy: boolean) => void }) {
   const { adoptSession } = useAuth();
   const [status, setStatus] = useState<StepUpStatus | null>(null);
   const [statusError, setStatusError] = useState<unknown>(null);
@@ -99,16 +99,15 @@ export function StepUpPanel({ action, onConfirmed, onBusy }: { action: string; o
     onConfirmed();
   });
 
-  const minutes = status ? Math.max(1, Math.round(status.max_age_seconds / 60)) : 5;
   return (
     <section aria-labelledby={titleId} className="space-y-4 rounded-card border border-line bg-surface-raised/60 p-4">
       <div className="flex items-start gap-3">
         <ShieldCheck size={20} aria-hidden className="mt-0.5 shrink-0 text-accent-fg" />
         <div className="min-w-0">
-          <h3 id={titleId} className="type-secondary font-semibold text-fg">Confirm it&apos;s you with a security key</h3>
+          <h3 id={titleId} className="type-secondary font-semibold text-fg">Confirm your sign-in with a security key</h3>
           <p className="mt-0.5 type-caption text-fg-secondary">
-            To {action}, the server needs a fresh confirmation from your security key (a hardware key or a passkey on this
-            device). It lasts {minutes} minute{minutes === 1 ? "" : "s"}, for this session only.
+            Zoiko platform administrator accounts sign in with a password and a security key (a hardware key or a passkey
+            on this device). Your password alone opens nothing. Each change you make is confirmed with the key again.
           </p>
         </div>
       </div>
@@ -118,7 +117,7 @@ export function StepUpPanel({ action, onConfirmed, onBusy }: { action: string; o
 
       {!supported ? (
         <Alert tone="critical" title="This browser cannot use security keys">
-          Open Zoiko Assure in a current version of Chrome, Edge, Firefox or Safari to confirm this action.
+          Open Zoiko Assure in a current version of Chrome, Edge, Firefox or Safari to confirm your sign-in.
         </Alert>
       ) : statusError ? (
         <Alert tone="critical" title="Your security keys could not be checked">

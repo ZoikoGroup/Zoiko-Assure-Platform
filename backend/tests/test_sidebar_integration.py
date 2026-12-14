@@ -425,14 +425,18 @@ def test_super_admin_endpoints_are_platform_only(client, world):
 
 
 def test_super_admin_registry_filters(client, world):
+    import platform_helpers as helpers
     tag = secrets.token_hex(4)
-    created = client.post("/api/platform/organisations", headers=H(SB_SUPER), json={
+    # Writes need a Super Admin signed in with its key and a confirmation of each (security review D2), which the
+    # development header cannot carry; the reads below stay with the header principal.
+    root = helpers.super_admin(client)
+    created = helpers.post(client, root, "/api/platform/organisations", json={
         "legal_name": f"Filter Probe {tag} Holdings", "entity": {"legal_name": f"Filter Probe {tag} Ltd", "country": "GB"},
         "admin": {"display_name": "Filter Admin", "email": f"filter-{tag}@sidebar.example"}})
     assert created.status_code == 201, created.text
     tid = created.json()["tenant_id"]
-    assert client.post(f"/api/platform/organisations/{tid}/status", headers=H(SB_SUPER),
-                       json={"status": "SUSPENDED", "reason": "filter probe"}).status_code == 200
+    assert helpers.post(client, root, f"/api/platform/organisations/{tid}/status",
+                        json={"status": "SUSPENDED", "reason": "filter probe"}).status_code == 200
 
     everything = client.get("/api/platform/organisations", headers=H(SB_SUPER)).json()
     # Every organisation is in exactly one status; self-registered ones start PENDING_REVIEW and may end REJECTED
