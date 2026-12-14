@@ -218,6 +218,19 @@ def test_enrolment_and_step_up_replace_the_session_and_are_audited(client, root)
                                                           f"by {after.session_id}")
 
 
+def test_the_step_up_answer_carries_the_new_token_and_is_never_cached(client, root):
+    """The step-up answer hands over the replacement session's bearer token: Cache-Control no-store, as the recovery
+    code's answer; the status read, which carries no token, is not marked this way."""
+    key = _enrol(client, root)
+    r = _step_up(client, root, key)
+    assert r.status_code == 200 and r.json()["token"]
+    assert r.headers.get("cache-control") == "no-store"
+    assert not any(r.json()["token"] in v for v in r.headers.values())
+    status = client.get("/api/auth/step-up", headers=root["headers"])
+    assert status.status_code == 200 and "token" not in status.json()
+    assert status.headers.get("cache-control") != "no-store"
+
+
 def test_step_up_without_an_enrolled_key_is_refused_and_writes_nothing(client, root):
     before = db_fingerprint()
     r = _options(client, root, "step-up")

@@ -2,8 +2,9 @@
 
 Only a HUMAN platform principal (tenant_id NULL) holding `manage_organisations` (role SUPER_ADMIN) may use these
 endpoints. They manage organisation metadata only: legal name, status, legal entities, cell/isolation placement and
-Organisation Admins (TENANT_OWNER). Nothing here reads or returns customer evidence, facts, assurance or audit content
-(INV-14, IAM-REQ-030); the Super Admin role holds no tenant-data permission at all.
+Organisation Admins (TENANT_OWNER), and the status of Zoiko platform staff accounts (SA5 BE-02). Nothing here reads or
+returns customer evidence, facts, assurance or audit content (INV-14, IAM-REQ-030); the Super Admin role holds no
+tenant-data permission at all.
 
 PostgreSQL RLS: writes stamp only the target organisation's tenant scope; the cross-organisation list is the single
 documented `system_scope` read of registry metadata. Every change is audited under the affected organisation, so that
@@ -19,19 +20,26 @@ Security review D1/D2 (migration 0020):
   (app/registration.py send_admin_enrolment); without deliverable email, appointing is refused (503 EMAIL_UNAVAILABLE).
 * Appointing an admin to an organisation that already has an active one is a request (org_admin_appointment) that only
   a second, independent Super Admin can approve or reject; the organisation's active admins are emailed at each step.
+
+SA5 BE-04 (decision A13, migration 0022): the four registry writes (create, rename, status, appoint) also need an
+Idempotency-Key, so a retry of an attempt whose answer was lost is answered with that attempt's result and never applied
+twice (engines/platform_retry.py). The key is checked after the route guard, so every attempt, a retry included, needs
+its own confirmation.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from ..accounts import ORG_ADMIN_ROLE
+from ..auth import INTERACTIVE_TYPES
 from ..db import CELL_ID, capability, set_tenant_scope
+from ..engines import platform_retry
 from ..engines.locks import xact_lock
 from ..iam import (close_assignment, end_sessions, is_current, provision_roles, set_account_status,
                    sync_role_cache)
@@ -127,15 +135,30 @@ def _load(ctx: Ctx, tenant_id: str) -> Tenant:
     return t
 
 
+# Audit actions written both by the platform (SA5 BE-02 account status of an Organisation Admin; BE-01 revocation of a
+# TENANT_OWNER assignment) and by an organisation's own security administration (app/iam.py set_account_status,
+# close_assignment). The organisation record shows them only when a platform principal took the action (_detail).
+SHARED_ADMIN_ACTIONS = ("account.deactivated", "account.reactivated", "role.revoked")
+
+
 def _detail(ctx: Ctx, t: Tenant) -> dict:
     db = ctx.db
     entities = db.execute(select(LegalEntity).where(LegalEntity.tenant_id == t.tenant_id)).scalars().all()
     cells = {c.cell_id: c for c in db.execute(select(Cell)).scalars()}
     view = _view(t, entities, _admins(db, [t.tenant_id])[t.tenant_id], cells)
-    # Only the platform's own administrative record of this organisation, never the customer's audit trail.
+    # Only the platform's own administrative record of this organisation, never the customer's audit trail: the actions
+    # only the platform takes (organisation.*, the start-up bootstrap) and, of the SA5 actions it shares with the
+    # organisation's own security administration (routers/iam.py), those a platform principal took. A platform
+    # principal is an account of no organisation (tenant_id NULL): the only one these routes act for (security.py), and
+    # never one an organisation's routes act for (Ctx.tenant). Identified positively, so a record whose actor is not
+    # such an account, has no account row or has no actor is not shown.
+    with capability(db, "auth"):  # the platform's principals, read from this organisation's scope (ZA-IAM-001 §22)
+        platform = db.execute(select(Actor.actor_id).where(Actor.tenant_id.is_(None))).scalars().all()
     events = db.execute(select(AuditEvent).where(AuditEvent.tenant_id == t.tenant_id,
                                                  AuditEvent.action.like("organisation.%")
-                                                 | (AuditEvent.action == "account.bootstrap_created"))
+                                                 | (AuditEvent.action == "account.bootstrap_created")
+                                                 | (AuditEvent.action.in_(SHARED_ADMIN_ACTIONS)
+                                                    & AuditEvent.actor_id.in_(platform)))
                         .order_by(AuditEvent.record_seq.desc()).limit(50)).scalars()
     view["admin_events"] = [{"action": e.action, "actor_id": e.actor_id, "prior_state": e.prior_state,
                              "new_state": e.new_state, "reason": e.reason, "recorded_at": e.recorded_at,
@@ -291,6 +314,28 @@ def get_organisation(tenant_id: str, ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
     return out
 
 
+def _retry(ctx: Ctx, operation: str, key: str | None, request: dict) -> platform_retry.Retry:
+    """SA5 BE-04 (A13): the write's Idempotency-Key, checked before the write reads or changes anything
+    (engines/platform_retry.py). Keys belong to the calling Super Admin."""
+    return platform_retry.begin(ctx.db, principal_id=ctx.actor.actor_id, operation=operation, key=key,
+                                request=request)
+
+
+def _replay(ctx: Ctx, response: Response, retry: platform_retry.Retry) -> dict:
+    """The organisation's record as it is now, with the original status code and the replay marker. Nothing is done
+    again: no account, no appointment request and no email; and nothing the first answer handed over is repeated (its
+    `admin_enrolment` or `appointment`), A13-5. The confirmation this attempt carried is spent and recorded with it."""
+    tenant_id, status = retry.replayed
+    out = _detail(ctx, _load(ctx, tenant_id))
+    ctx.db.commit()
+    platform_retry.mark_replay(response, status)
+    return out
+
+
+# The key header of the four registry writes (A13-2: required; ZA-API-001 §08).
+IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
+
+
 def provisioning_cell(db) -> Cell:
     """The server's own cell, which must be provisioned before an organisation is placed in it."""
     cell = db.get(Cell, CELL_ID)
@@ -336,20 +381,28 @@ def provision_organisation(db, cell: Cell, *, legal_name: str, entity: EntitySpe
 
 @router.post("/organisations", status_code=201)
 def create_organisation(body: OrganisationIn, tasks: BackgroundTasks, response: Response,
-                        ctx: Ctx = Depends(CREATE_ORGANISATION)):
+                        idempotency_key: IdempotencyKey = None, ctx: Ctx = Depends(CREATE_ORGANISATION)):
     """Create an organisation and its first Organisation Admin. The admin gets no password from anyone: a single-use
     enrolment link is emailed to them (`admin_enrolment` says where and until when). Needs deliverable email."""
     from ..registration import _require_mail
-    _require_mail()
     db = ctx.db
-    cell = provisioning_cell(db)
     email = body.admin.email.strip().lower()
+    retry = _retry(ctx, platform_retry.CREATE, idempotency_key, {
+        "legal_name": body.legal_name.strip(),
+        "entity": {"legal_name": body.entity.legal_name.strip(), "country": body.entity.country.upper(),
+                   "registration_ref": (body.entity.registration_ref or "").strip() or None},
+        "admin": {"display_name": body.admin.display_name.strip(), "email": email}})
+    if retry.replayed:
+        return _replay(ctx, response, retry)
+    _require_mail()
+    cell = provisioning_cell(db)
     if _email_taken(db, email):
         raise HTTPException(409, EMAIL_TAKEN)
     t = provision_organisation(db, cell, legal_name=body.legal_name, entity=body.entity, actor=ctx.actor)
     # A new organisation has no admin to protect, so one Super Admin's confirmed action appoints its first.
     _, enrolment = _appoint_admin(ctx, t, body.admin.display_name, email, tasks,
                                   basis=f"first admin of a new organisation, appointed by {ctx.actor.actor_id}")
+    retry.remember(db, result_ref=t.tenant_id, status=201)
     db.commit()
     out = _detail(ctx, t)
     out["admin_enrolment"] = enrolment
@@ -358,20 +411,36 @@ def create_organisation(body: OrganisationIn, tasks: BackgroundTasks, response: 
 
 
 @router.patch("/organisations/{tenant_id}")
-def edit_organisation(tenant_id: str, body: OrganisationEdit, ctx: Ctx = Depends(EDIT_ORGANISATION)):
-    t = _load(ctx, tenant_id)
+def edit_organisation(tenant_id: str, body: OrganisationEdit, response: Response,
+                      idempotency_key: IdempotencyKey = None, ctx: Ctx = Depends(EDIT_ORGANISATION)):
     new_name = body.legal_name.strip()
+    retry = _retry(ctx, platform_retry.RENAME, idempotency_key, {"tenant_id": tenant_id, "legal_name": new_name})
+    if retry.replayed:
+        return _replay(ctx, response, retry)
+    t = _load(ctx, tenant_id)
     if new_name != t.legal_name:
+        prior, t.legal_name = t.legal_name, new_name
+        # The organisation row is written (and so locked) before the audit record takes the record-sequence row: the
+        # order a sign-in takes them in (it reads the row FOR SHARE, app/auth.py tenant_status, then records itself),
+        # so the two cannot deadlock.
+        ctx.db.flush()
         audit(ctx.db, action="organisation.updated", object_type="Tenant", object_id=tenant_id, actor=ctx.actor,
-              tenant_id=tenant_id, reason=f"Legal name changed from {t.legal_name!r} to {new_name!r}")
-        t.legal_name = new_name
+              tenant_id=tenant_id, reason=f"Legal name changed from {prior!r} to {new_name!r}")
+        # Only a rename that changes something is recorded: the same name is no change at all (nothing written), and
+        # a retry of it is again no change.
+        retry.remember(ctx.db, result_ref=tenant_id, status=200)
         ctx.db.commit()
     return _detail(ctx, t)
 
 
 @router.post("/organisations/{tenant_id}/status")
-def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SET_ORGANISATION_STATUS)):
+def set_status(tenant_id: str, body: StatusIn, response: Response, idempotency_key: IdempotencyKey = None,
+               ctx: Ctx = Depends(SET_ORGANISATION_STATUS)):
     db = ctx.db
+    retry = _retry(ctx, platform_retry.STATUS, idempotency_key,
+                   {"tenant_id": tenant_id, "status": body.status, "reason": body.reason.strip()})
+    if retry.replayed:
+        return _replay(ctx, response, retry)
     # ZA-BE02-ZA1, Option A (project-lead authorisation under the SA5 approval, 4 December 2026): an organisation is
     # reactivated only while it has an active Organisation Admin. Decided under the organisation's admin lock, which
     # every removal of an admin also takes, so a reactivation and a removal run one after the other and each sees the
@@ -390,6 +459,7 @@ def set_status(tenant_id: str, body: StatusIn, ctx: Ctx = Depends(SET_ORGANISATI
     audit(db, action="organisation.status_changed", object_type="Tenant", object_id=tenant_id, actor=ctx.actor,
           tenant_id=tenant_id, prior=prior, new=body.status,
           reason=body.reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else ""))
+    retry.remember(db, result_ref=tenant_id, status=200)
     db.commit()
     return _detail(ctx, t)
 
@@ -399,7 +469,11 @@ REJECTED_FINAL = "This organisation's registration was rejected; a rejected orga
 
 
 def _end_organisation_sessions(db, tenant_id: str) -> int:
-    """End every live session of the organisation's people now; returns how many."""
+    """End every live session of the organisation's people now; returns how many. The caller has changed the
+    organisation's status (suspended or rejected); it is written first, so the organisation row is updated (and so
+    locked) before its sessions are read: a sign-in reads it FOR SHARE (app/auth.py tenant_status), so a sign-in
+    either commits first and its session is revoked below, or waits and then sees the new status."""
+    db.flush()
     now, revoked = datetime.now(timezone.utc), 0
     ids = [a for (a,) in db.execute(select(Actor.actor_id).where(Actor.tenant_id == tenant_id))]
     with capability(db, "auth"):  # revoked now, while the identity tables are reachable
@@ -451,19 +525,23 @@ APPOINTMENT_PENDING_ALREADY = {"error": "APPOINTMENT_ALREADY_PENDING",
 
 @router.post("/organisations/{tenant_id}/admins", status_code=201)
 def appoint_admin(tenant_id: str, body: AdminSpec, tasks: BackgroundTasks, response: Response,
-                  ctx: Ctx = Depends(APPOINT_ADMIN)):
+                  idempotency_key: IdempotencyKey = None, ctx: Ctx = Depends(APPOINT_ADMIN)):
     """Appoint an Organisation Admin (security review D1). Never returns a password: the appointee is emailed a
     single-use enrolment link. If the organisation has no active Organisation Admin, the appointment takes effect now
     (201, `admin_enrolment`). If it has one, this is a request (202, `appointment`) that a second, independent Super
     Admin approves or rejects (POST .../admin-appointments/{id}/approve | reject); the organisation's active admins are
     emailed about it. Decided under the organisation's admin lock, so two requests cannot both see "no active admin"."""
     from ..registration import _require_mail, notify_owners_of_appointment
-    _require_mail()
     db = ctx.db
+    email = body.email.strip().lower()
+    retry = _retry(ctx, platform_retry.APPOINT, idempotency_key,
+                   {"tenant_id": tenant_id, "display_name": body.display_name.strip(), "email": email})
+    if retry.replayed:
+        return _replay(ctx, response, retry)
+    _require_mail()
     t = _lock_admins(ctx, tenant_id)
     if t.status == ORG_REJECTED:
         raise HTTPException(409, REJECTED_FINAL)
-    email = body.email.strip().lower()
     if _email_taken(db, email):
         raise HTTPException(409, EMAIL_TAKEN)
     owners = _active_owners(db, tenant_id)
@@ -471,6 +549,7 @@ def appoint_admin(tenant_id: str, body: AdminSpec, tasks: BackgroundTasks, respo
         _, enrolment = _appoint_admin(ctx, t, body.display_name, email, tasks,
                                       basis=f"initiated and approved by {ctx.actor.actor_id} (the organisation had no "
                                             f"active Organisation Admin, so no second approval applies)")
+        retry.remember(db, result_ref=tenant_id, status=201)
         db.commit()
         out = _detail(ctx, t)
         out["admin_enrolment"] = enrolment
@@ -492,6 +571,7 @@ def appoint_admin(tenant_id: str, body: AdminSpec, tasks: BackgroundTasks, respo
           reason=(f"Organisation Admin {email}; initiated by {ctx.actor.actor_id} (session {sid}); needs a second "
                   f"Super Admin's approval by {ensure_utc(a.expires_at).isoformat()} because the organisation has "
                   f"{len(owners)} active Organisation Admin(s); {notified} of them notified")[:2000])
+    retry.remember(db, result_ref=tenant_id, status=202)
     db.commit()
     out = _detail(ctx, t)
     out["appointment"] = _appointment_view(a, now)
@@ -593,10 +673,8 @@ def reject_admin_appointment(tenant_id: str, appointment_id: str, body: Decision
     return out
 
 
-# ---------------------------------------------------------------- Organisation Admins: account status and revocation
+# ---------------------------------------------------------------- account status (admins and staff) and revocation
 # SA5 Backend Implementation Approval (Vijay Kumar, 3 December 2026), items 1 and 2, with the SA1 audit's BE-01/BE-02.
-STAFF_ACCOUNTS_UNAVAILABLE = ("Zoiko platform staff accounts cannot be deactivated or reactivated yet; only "
-                              "Organisation Admin accounts can")
 LAST_ADMIN = ("An active organisation must keep at least one active Organisation Admin; appoint a replacement first")
 NO_ACTIVE_ADMIN = ("An organisation cannot be reactivated without an active Organisation Admin; appoint one or "
                    "reactivate a former admin first")
@@ -649,47 +727,86 @@ def _lock_admins(ctx: Ctx, tenant_id: str) -> Tenant:
     return t
 
 
-def _org_admin_account(ctx: Ctx, principal_id: str) -> tuple[Actor, Tenant]:
+def _account_tenant(ctx: Ctx, principal_id: str) -> str | None:
+    """The organisation `principal_id` belongs to (None: a Zoiko platform staff account); 404 for an unknown ID."""
+    with capability(ctx.db, "auth"):  # which organisation the principal belongs to (ZA-IAM-001 §22 lookup path)
+        found = ctx.db.execute(select(Actor.tenant_id).where(Actor.actor_id == principal_id)).first()
+    if found is None:
+        raise HTTPException(404, "principal not found")
+    return found.tenant_id
+
+
+def _org_admin_account(ctx: Ctx, principal_id: str, tenant_id: str) -> tuple[Actor, Tenant]:
     """The Organisation Admin `principal_id` names (it holds TENANT_OWNER in force), row-locked, with its organisation
     scope stamped. Any other organisation member answers 404 like an unknown ID: the Super Admin manages admins, not
     an organisation's people (INV-14)."""
     db = ctx.db
-    with capability(db, "auth"):  # which organisation the principal belongs to (ZA-IAM-001 §22 lookup path)
-        found = db.execute(select(Actor.tenant_id).where(Actor.actor_id == principal_id)).first()
-    if found is None:
-        raise HTTPException(404, "principal not found")
-    if found.tenant_id is None:
-        # Isolated (SA5 BE-02): a tenant-less staff row is not writable by any runtime context under the 0007 policies,
-        # and no Data Architect decision defines the policy that would allow it.
-        raise HTTPException(409, STAFF_ACCOUNTS_UNAVAILABLE)
-    t = _lock_admins(ctx, found.tenant_id)
+    t = _lock_admins(ctx, tenant_id)
     p = db.get(Actor, principal_id, with_for_update=True)
     if p is None or p.tenant_id != t.tenant_id or not _admin_assignments(db, t.tenant_id, principal_id):
         raise HTTPException(404, "principal not found")
     return p, t
 
 
+# Zoiko platform staff accounts (tenant_id NULL) are writable only inside this signed capability (migration 0021).
+STAFF_ACCOUNT_CAPABILITY = "platform_account_status"
+
+
+def _set_staff_status(ctx: Ctx, principal_id: str, status: str, reason: str) -> dict:
+    """SA5 BE-02 for a Zoiko platform staff account (SA1 BE-02: "staff and Organisation Admins"; the Users & Roles
+    "Zoiko Staff" accounts, tenant_id NULL), another Super Admin's included. Never the caller's own, as for an
+    organisation's security admins (app/iam.py account_target), so the caller always remains an active Super Admin.
+    Sign-in accounts only (people); a tenant-less service or agent principal answers 404 like an unknown ID.
+
+    One staff account changes at a time, under the platform-accounts lock: of two Super Admins deactivating each other
+    at once, the second goes on only after the first has committed, by which time its own session has been revoked, so
+    it commits nothing (app/security.py ``_revalidate_session``). Audited as a platform record (no organisation).
+    Answers the account as the organisation's own account routes do (routers/iam.py)."""
+    db = ctx.db
+    if principal_id == ctx.actor.actor_id:
+        raise ctx.deny("SELF_DEACTIVATION", "A principal cannot deactivate or reactivate its own account.")
+    xact_lock(db, "platform-accounts", CELL_ID)
+    with capability(db, STAFF_ACCOUNT_CAPABILITY):
+        p = db.get(Actor, principal_id, with_for_update=True, populate_existing=True)  # read again under the lock
+        if p is None or p.tenant_id is not None or p.actor_type not in INTERACTIVE_TYPES:  # people, not services
+            raise HTTPException(404, "principal not found")
+        revoked = set_account_status(db, p, status, actor=ctx.actor, tenant_id=None, reason=reason,
+                                     authority=list(ctx.authority), session=db.info.get("auth_session_id"))
+        view = {"principal_id": p.actor_id, "display_name": p.display_name, "actor_type": p.actor_type,
+                "tenant_id": p.tenant_id, "status": p.status, "sessions_revoked": revoked}
+        db.commit()
+    return view
+
+
 @router.post("/principals/{principal_id}/deactivate")
 def deactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(DEACTIVATE_PRINCIPAL)):
-    """SA5 BE-02: deactivate an Organisation Admin's account. Its sessions are revoked at once; it is refused at sign-in
-    and on every request until reactivated. Its admin assignment stays (removing the role is BE-01). Refused if it is
-    the last active admin of an ACTIVE organisation. Audited under the organisation as account.deactivated."""
-    p, t = _org_admin_account(ctx, principal_id)
+    """SA5 BE-02: deactivate an Organisation Admin's or a Zoiko platform staff account. Its sessions are revoked at
+    once; it is refused at sign-in and on every request until reactivated. Its roles stay (removing an Organisation
+    Admin's role is BE-01). An Organisation Admin: refused if it is the last active admin of an ACTIVE organisation;
+    audited under the organisation as account.deactivated; answers the organisation record. A staff account: never
+    the caller's own; audited as a platform record; answers the account (_set_staff_status)."""
+    tenant_id = _account_tenant(ctx, principal_id)
+    if tenant_id is None:
+        return _set_staff_status(ctx, principal_id, ACCOUNT_DEACTIVATED, body.reason)
+    p, t = _org_admin_account(ctx, principal_id, tenant_id)
     if p.status == ACCOUNT_ACTIVE:
         _keep_an_admin(ctx.db, t, p.actor_id)
     set_account_status(ctx.db, p, ACCOUNT_DEACTIVATED, actor=ctx.actor, tenant_id=t.tenant_id, reason=body.reason,
-                       authority=list(ctx.authority))
+                       authority=list(ctx.authority), session=ctx.db.info.get("auth_session_id"))
     ctx.db.commit()
     return _detail(ctx, t)
 
 
 @router.post("/principals/{principal_id}/reactivate")
 def reactivate_principal(principal_id: str, body: AccountStatusIn, ctx: Ctx = Depends(REACTIVATE_PRINCIPAL)):
-    """SA5 BE-02: reactivate a deactivated Organisation Admin's account (status only; no session is restored). Audited
-    under the organisation as account.reactivated."""
-    p, t = _org_admin_account(ctx, principal_id)
+    """SA5 BE-02: reactivate a deactivated Organisation Admin's or Zoiko platform staff account (status only; no session
+    is restored). Audited as account.reactivated, under the organisation for an Organisation Admin."""
+    tenant_id = _account_tenant(ctx, principal_id)
+    if tenant_id is None:
+        return _set_staff_status(ctx, principal_id, ACCOUNT_ACTIVE, body.reason)
+    p, t = _org_admin_account(ctx, principal_id, tenant_id)
     set_account_status(ctx.db, p, ACCOUNT_ACTIVE, actor=ctx.actor, tenant_id=t.tenant_id, reason=body.reason,
-                       authority=list(ctx.authority))
+                       authority=list(ctx.authority), session=ctx.db.info.get("auth_session_id"))
     ctx.db.commit()
     return _detail(ctx, t)
 

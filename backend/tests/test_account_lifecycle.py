@@ -15,8 +15,8 @@ and sign-in serialise on the credential row and that two removals cannot leave a
 Choices made where SA1 is silent, each pinned so a decision changes a test, not hidden behaviour: a reason of 3-500
 characters on every status change; a deactivated account gets the generic sign-in failure; nobody changes their own
 account's status; the tenant route reaches only accounts whose every role the caller could revoke; the zero-admin rule
-counts ACTIVE accounts only and covers deactivation too; tenant-less staff accounts are refused (no runtime policy can
-update their rows). BE-01 is tested here at the service, under a session that has stepped up; its route and the step-up
+counts ACTIVE accounts only and covers deactivation too. Zoiko platform staff accounts (migration 0021) are tested in
+test_platform_staff_accounts.py. BE-01 is tested here at the service, under a session that has stepped up; its route and the step-up
 itself (app/step_up.py, migrations 0016 and 0020) are tested in test_step_up_webauthn.py and
 test_platform_admin_security.py; here each platform write carries a WebAuthn confirmation from the module's Super Admin
 (tests/platform_helpers.py), and refused requests are fingerprinted after that confirmation was issued.
@@ -39,7 +39,7 @@ TAG = secrets.token_hex(3)
 DOMAIN = "account-lifecycle.example"
 REASON = "Leaver: access ended by HR ticket"
 LAST_ADMIN = "An active organisation must keep at least one active Organisation Admin; appoint a replacement first"
-STAFF = "Zoiko platform staff accounts cannot be deactivated or reactivated yet; only Organisation Admin accounts can"
+SELF = "A principal cannot deactivate or reactivate its own account."
 SIGN_IN_FAILED = "Email or password is incorrect"
 _n = iter(range(10_000))
 
@@ -256,21 +256,22 @@ def test_an_active_organisation_keeps_an_active_admin(client, root):
     assert _deactivate(client, root["headers"], a).status_code == 200  # the rule is for ACTIVE organisations
 
 
-def test_the_platform_routes_reach_organisation_admins_only(client, root):
+def test_the_platform_routes_reach_organisation_admins_and_staff_only(client, root):
     org = _org(client, root)
     member = _member(org["tenant_id"], ["CONTROL_OWNER"])
-    staff = _member(None, ["CONTENT_ANALYST"])
+    # Zoiko platform staff accounts (SA5 BE-02, migration 0021) are tested in test_platform_staff_accounts.py; the
+    # caller's own account is never its own to deactivate or reactivate.
     cases = [(pid, status, detail, call, _confirm(client, f"principal.{call.__name__[1:]}", pid))
              for pid, status, detail in (("no-such-principal", 404, "principal not found"),
                                          (member["id"], 404, "principal not found"),  # INV-14: not the Super Admin's
-                                         (staff["id"], 409, STAFF), (root["id"], 409, STAFF))
+                                         (root["id"], 403, SELF))
              for call in (_deactivate, _reactivate)]
     before = db_fingerprint()
     for pid, status, detail, call, h in cases:
         r = call(client, h, pid)
         assert (r.status_code, r.json()["detail"]) == (status, detail), (pid, call.__name__)
     assert db_fingerprint() == before
-    assert _status(member["id"]) == _status(staff["id"]) == "ACTIVE"
+    assert _status(member["id"]) == _status(root["id"]) == "ACTIVE"
 
 
 @pytest.mark.parametrize("body", [{}, {"reason": "ab"}, {"reason": "x" * 501}, {"reason": REASON, "status": "x"}])

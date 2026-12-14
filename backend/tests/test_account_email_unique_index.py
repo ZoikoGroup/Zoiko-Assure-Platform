@@ -311,9 +311,17 @@ def test_0015_downgrade_refuses_while_an_account_is_deactivated_and_both_revisio
     _up(schema)
     _sql(schema, "INSERT INTO org_actor (actor_id, actor_type, display_name, email, roles, status) "
                  "VALUES ('off-1', 'HUMAN', 'Off', :e, '[]', 'DEACTIVATED')", e=f"off.{TAG}@{DOMAIN}")
-    with pytest.raises(RuntimeError, match=r"Refusing to downgrade 0015: 1 account\(s\) are DEACTIVATED"):
+    # The account is tenant-less (platform staff), so 0021, the first revision on the way down that guards it, refuses
+    # first (SA5 BE-02 staff account status).
+    with pytest.raises(RuntimeError, match=r"Refusing to downgrade 0021: 1 platform staff account\(s\) are DEACTIVATED"):
         migrate.downgrade("0013", confirm=True, schema=schema)
     assert migrate.status(schema=schema).revision == migrate.head_revision()
+    _sql(schema, "UPDATE org_actor SET status = 'ACTIVE' WHERE actor_id = 'off-1'")
+    assert migrate.downgrade("0017", confirm=True, schema=schema).revision == "0017"
+    _sql(schema, "UPDATE org_actor SET status = 'DEACTIVATED' WHERE actor_id = 'off-1'")
+    with pytest.raises(RuntimeError, match=r"Refusing to downgrade 0015: 1 account\(s\) are DEACTIVATED"):
+        migrate.downgrade("0013", confirm=True, schema=schema)
+    assert migrate.status(schema=schema).revision == "0017"  # nothing undone, 0017 and 0016 included
     assert _sql(schema, "SELECT status FROM org_actor WHERE actor_id = 'off-1'").scalar() == "DEACTIVATED"
     with pytest.raises(Exception, match="ck_org_actor_status"):
         _sql(schema, "UPDATE org_actor SET status = 'SUSPENDED' WHERE actor_id = 'off-1'")

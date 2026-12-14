@@ -8,10 +8,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, REVIEW_DECISIONS, SWITCHABLE_STATUSES, USERS_TABS,
-  changeOutcome, filterHistory, reviewApplied, reviewOutcome,
-  historyCounts, historyKind, holdsAdmin, lastActiveAdmin, matchesAdminSearch, nameApplied, namesActors, readRegistryFilters, readUsersTab, registryQuery, staffNames,
-  statusApplied, targetStatus, withRegistryFilters,
+  ACCOUNT_STATUSES, HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, REVIEW_DECISIONS, SIGN_IN_TYPES,
+  SWITCHABLE_STATUSES, USERS_TABS,
+  accountChangePath, accountStatus, accountTarget, adminAccountApplied, changeOutcome, filterHistory, reviewApplied, reviewOutcome,
+  historyCounts, historyKind, holdsAdmin, lastActiveAdmin, matchesAdminSearch, nameApplied, namesActors, noActiveAdmin, readRegistryFilters, readUsersTab,
+  registryQuery, staffAccountChangeable, staffAccountStatus, staffNames, statusApplied, targetStatus, withRegistryFilters,
 } from "./platformAdmin.ts";
 
 const read = (p) => readFileSync(new URL(`../../backend/${p}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");  // CRLF working copies
@@ -270,4 +271,136 @@ test("the last active Organisation Admin of an active organisation: the server's
   assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "DEACTIVATED"], ["a2", "ACTIVE"]), "a1"), false);
   assert.equal(lastActiveAdmin(org("ACTIVE", ["a1", "ACTIVE"], ["a2", undefined]), "a1"), false, "no status given: the server judges");
   assert.equal(lastActiveAdmin(org("SUSPENDED", ["a1", "ACTIVE"]), "a1"), false, "a suspended organisation may lose its last admin");
+});
+
+/* ------------------------------------------------------------------------------ account status (SA5 BE-02) */
+const MODELS = read("app/models.py");
+const AUTH = read("app/auth.py");
+const IAM = read("app/iam.py");
+const MIGRATION_0015 = read("migrations/versions/0015_org_actor_account_status.py");
+const fe = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+// The code and its text, not its comments (which may name what they describe).
+const codeOf = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+test("BE-02: the account statuses are the database's and the model's", () => {
+  assert.match(MODELS, /^ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED = "ACTIVE", "DEACTIVATED"$/m);
+  assert.match(MIGRATION_0015, /status IN \('ACTIVE', 'DEACTIVATED'\)/);
+  assert.deepEqual([...ACCOUNT_STATUSES], ["ACTIVE", "DEACTIVATED"]);
+});
+
+test("BE-02: one route pair serves admins and staff, each change key-confirmed, with a 3-500 character reason", () => {
+  assert.match(PLATFORM, /^router = APIRouter\(prefix="\/platform"\)$/m);
+  for (const [target, verb] of [["DEACTIVATED", "deactivate"], ["ACTIVE", "reactivate"]]) {
+    const route = block(PLATFORM, `@router.post("/principals/{principal_id}/${verb}")`);
+    assert.match(route, new RegExp(`body: AccountStatusIn, ctx: Ctx = Depends\\(${verb.toUpperCase()}_PRINCIPAL\\)`), verb);
+    assert.match(route, /if tenant_id is None:\n\s+return _set_staff_status\(/, `${verb}: a staff account answers the account`);
+    assert.match(route, /return _detail\(ctx, t\)/, `${verb}: an Organisation Admin answers the organisation's record`);
+    assert.equal(accountChangePath("p-1", target), `/platform/principals/p-1/${verb}`);
+  }
+  assert.equal(accountChangePath("a/b c", "DEACTIVATED"), "/platform/principals/a%2Fb%20c/deactivate", "the ID is one path segment");
+  const body = block(PLATFORM, "class AccountStatusIn(BaseModel):");
+  assert.match(body, /extra="forbid", str_strip_whitespace=True/);
+  assert.match(body, /reason: str = Field\(min_length=3, max_length=500\)/, "the dialog asks for 3 to 500 characters, trimmed");
+  // The staff answer: the fields the Users & Roles list takes.
+  const staff = block(PLATFORM, "def _set_staff_status(");
+  assert.match(staff, /view = \{"principal_id": p\.actor_id, "display_name": p\.display_name, "actor_type": p\.actor_type,\n\s+"tenant_id": p\.tenant_id, "status": p\.status, "sessions_revoked": revoked\}/);
+});
+
+test("BE-02: a repeated change is a 409 that writes nothing, so a retry or a re-check is safe", () => {
+  const service = block(IAM, "def set_account_status(");
+  assert.match(service, /if prior == status:\n\s+raise HTTPException\(409, f"Account is already \{status\}"\)/);
+  assert.match(service, /end_sessions\(db, principal\.actor_id\) if status == ACCOUNT_DEACTIVATED else 0/, "deactivation ends every session");
+  assert.match(service, /action="account\.deactivated" if status == ACCOUNT_DEACTIVATED else "account\.reactivated"/);
+  assert.equal(changeOutcome({ status: 409 }), "stale", "a 409 is checked by reading the account again");
+  assert.equal(changeOutcome({ status: 0 }), "unknown");
+  assert.equal(changeOutcome({ status: 503 }), "unknown");
+  assert.equal(changeOutcome({ status: 422 }), "refused");
+});
+
+test("BE-02: which staff accounts the Super Admin may change: people only, never their own", () => {
+  assert.match(AUTH, /^INTERACTIVE_TYPES = \{"HUMAN", "EXTERNAL_AUDITOR"\}$/m);
+  assert.deepEqual([...SIGN_IN_TYPES], ["HUMAN", "EXTERNAL_AUDITOR"]);
+  const staff = block(PLATFORM, "def _set_staff_status(");
+  assert.match(staff, /if principal_id == ctx\.actor\.actor_id:\n\s+raise ctx\.deny\("SELF_DEACTIVATION"/);
+  assert.match(staff, /p\.actor_type not in INTERACTIVE_TYPES:  # people, not services\n\s+raise HTTPException\(404/);
+  const row = (o) => ({ actor_id: "s1", actor_type: "HUMAN", tenant_id: null, status: "ACTIVE", ...o });
+  assert.equal(staffAccountChangeable(row(), "me"), true);
+  assert.equal(staffAccountChangeable(row({ status: "DEACTIVATED" }), "me"), true);
+  assert.equal(staffAccountChangeable(row({ actor_type: "EXTERNAL_AUDITOR" }), "me"), true);
+  assert.equal(staffAccountChangeable(row(), "s1"), false, "never one's own");
+  assert.equal(staffAccountChangeable(row({ actor_type: "SERVICE" }), "me"), false);
+  assert.equal(staffAccountChangeable(row({ actor_type: "AGENT" }), "me"), false);
+  assert.equal(staffAccountChangeable(row({ tenant_id: "t1" }), "me"), false, "an organisation's account is not a staff account");
+  assert.equal(staffAccountChangeable(row({ status: undefined }), "me"), false, "no status reported: no change offered");
+  assert.equal(staffAccountChangeable(row({ status: "LOCKED" }), "me"), false);
+  assert.equal(staffAccountChangeable(row(), undefined), true);
+});
+
+test("BE-02: the status the page shows comes from the record or the staff directory", () => {
+  assert.match(PLATFORM, /"email": a\.email,\n\s+"status": a\.status\}/, "the record's admins carry their account status");
+  assert.match(block(CORE, '@router.get("/actors")'), /d = to_dict\(a\)/, "the staff directory serialises every column, status included");
+  assert.match(MODELS, /status: Mapped\[str\] = mapped_column\(String\(16\), default=ACCOUNT_ACTIVE/);
+  assert.equal(accountStatus("ACTIVE"), "ACTIVE");
+  assert.equal(accountStatus("DEACTIVATED"), "DEACTIVATED");
+  for (const v of [undefined, null, "", "active", "LOCKED", 1]) assert.equal(accountStatus(v), null, String(v));
+  assert.equal(accountTarget("ACTIVE"), "DEACTIVATED");
+  assert.equal(accountTarget("DEACTIVATED"), "ACTIVE");
+  const record = { admins: [{ actor_id: "a1", status: "DEACTIVATED" }, { actor_id: "a2", status: "ACTIVE" }] };
+  assert.equal(adminAccountApplied(record, "a1", "DEACTIVATED"), true);
+  assert.equal(adminAccountApplied(record, "a1", "ACTIVE"), false);
+  assert.equal(adminAccountApplied(record, "a3", "ACTIVE"), false, "no longer listed: not applied");
+  const rows = [{ actor_id: "s1", status: "DEACTIVATED" }, { actor_id: "s2" }];
+  assert.equal(staffAccountStatus(rows, "s1"), "DEACTIVATED");
+  assert.equal(staffAccountStatus(rows, "s2"), null);
+  assert.equal(staffAccountStatus(rows, "s3"), null);
+  assert.equal(staffAccountStatus({ detail: "x" }, "s1"), null);
+});
+
+test("BE-02 / ZA-BE02-ZA1: an organisation without an active admin is not reactivated, and the dialog says so first", () => {
+  const status = block(PLATFORM, '@router.post("/organisations/{tenant_id}/status")');
+  assert.match(status, /if body\.status == "ACTIVE" and not _has_active_admin\(db, t\.tenant_id\):\n\s+raise HTTPException\(409, NO_ACTIVE_ADMIN\)/);
+  const org = (...s) => ({ admins: s.map((status, i) => ({ actor_id: `a${i}`, status })) });
+  assert.equal(noActiveAdmin(org()), true, "no admin at all");
+  assert.equal(noActiveAdmin(org("DEACTIVATED", "DEACTIVATED")), true);
+  assert.equal(noActiveAdmin(org("DEACTIVATED", "ACTIVE")), false);
+  assert.equal(noActiveAdmin(org(undefined)), false, "no status given: the server judges");
+  // Deactivating an admin is held back by the same last-active-admin rule as a removal.
+  const deactivate = block(PLATFORM, '@router.post("/principals/{principal_id}/deactivate")');
+  assert.match(deactivate, /if p\.status == ACCOUNT_ACTIVE:\n\s+_keep_an_admin\(ctx\.db, t, p\.actor_id\)/);
+  const page = fe("app/organisations/[id]/page.tsx");
+  assert.match(page, /const withoutAdmin = !suspending && noActiveAdmin\(org\);/);
+  assert.match(page, /&& !withoutAdmin;/, "the reactivation cannot be sent while the record shows no active admin");
+  assert.match(page, /const blocked = deactivating && lastActiveAdmin\(org, admin\.actor_id\)/);
+});
+
+test("BE-02: the dialog leaves the key confirmation to lib/api.ts and is used for admins and staff alike", () => {
+  const dialog = fe("components/AccountStatus.tsx");
+  // Security review D2: lib/api.ts asks the key for this very change and sends it again; the dialog shows no panel of its own.
+  assert.doesNotMatch(codeOf(dialog), /StepUpPanel|isStepUpRequired/);
+  assert.match(dialog, /working \? "Confirm with your security key…"/, "while the change is sent, the person is asked for their key");
+  assert.match(dialog, /if \(outcome === "refused" && status !== 404\) \{ setProblem\(\{ kind: "refused", error: err \}\); return; \}/,
+    "a 409, a 404 or an unknown outcome is checked by one fresh read");
+  assert.match(dialog, /if \(busy\.current\) return;/, "a second submit while one is under way is ignored");
+  const shown = dialog.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");  // the code and its text, not its comments
+  assert.doesNotMatch(shown, /\brole|TENANT_OWNER/i, "what deactivation does to roles is an open decision (A9): the dialog says nothing either way");
+  const page = fe("app/organisations/[id]/page.tsx");
+  const users = fe("components/PlatformUsers.tsx");
+  for (const [name, src] of [["organisation record", page], ["Users & Roles", users]]) {
+    assert.match(src, /<ChangeAccountStatus<\w+>/, name);
+    assert.match(src, /api<\w+>\(accountChangePath\(\w+\.actor_id, target\), \{ method: "POST", json: \{ reason \} \}\)/, name);
+    assert.doesNotMatch(src, /\/principals\/\$\{[^}]*\}\/(de|re)activate/, `${name}: the address is built in one place (accountChangePath)`);
+  }
+  assert.match(users, /staffAccountChangeable\(r, me\.actor_id\)/, "the list offers no change for one's own account");
+  assert.match(users, /api<unknown>\("\/actors", \{ fresh: true \}\)/, "the staff re-check reads the directory, which writes no audit record");
+});
+
+test("BE-01 / BE-02: every account or role action the record's history can hold has a label, not a raw code", () => {
+  const shared = PLATFORM.match(/^SHARED_ADMIN_ACTIONS = \(([^)]*)\)$/m);
+  assert.ok(shared, "the record's history includes the actions it shares with the organisation's own administration");
+  const actions = [...shared[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(actions.sort(), ["account.deactivated", "account.reactivated", "role.revoked"]);
+  const page = fe("app/organisations/[id]/page.tsx");
+  const labels = page.match(/const EVENT_LABEL: Record<string, string> = \{([\s\S]*?)\n\};/);
+  assert.ok(labels, "the history's label map");
+  for (const a of actions) assert.match(labels[1], new RegExp(`"${a.replace(/\./g, "\.")}": "[^"]+"`), a);
 });

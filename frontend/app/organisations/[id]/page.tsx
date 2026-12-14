@@ -4,18 +4,21 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { CircleCheck, CirclePause, CirclePlay, CircleX, Hourglass, Pencil, UserMinus, UserPlus, UserRound } from "lucide-react";
+import { CircleCheck, CirclePause, CirclePlay, CircleX, Hourglass, Pencil, UserCheck, UserMinus, UserPlus, UserRound, UserX } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { isAcknowledged } from "@/lib/appointmentSafeguard";
+import { isReplay, retryKeys, retryRefusalText } from "@/lib/registryRetry";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import {
-  HISTORY_KIND_LABEL, changeOutcome, filterHistory, historyCounts, historyKind, holdsAdmin, lastActiveAdmin, nameApplied, namesActors, staffNames,
-  reviewApplied, statusApplied, targetStatus, type HistoryKind, type ReviewDecision,
+  HISTORY_KIND_LABEL, accountChangePath, accountStatus, accountTarget, adminAccountApplied, changeOutcome, filterHistory, historyCounts, historyKind,
+  holdsAdmin, lastActiveAdmin, nameApplied, namesActors, noActiveAdmin, reviewApplied, staffNames, statusApplied, targetStatus, type HistoryKind,
+  type ReviewDecision,
 } from "@/lib/platformAdmin";
 import { industryLabel, sizeLabel } from "@/lib/authFlow";
+import { AccountStatusBadge, ChangeAccountStatus } from "@/components/AccountStatus";
 import {
   Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Select, Skeleton, StateBadge, TextInput, Textarea, Timeline,
 } from "@/components/ds";
@@ -59,11 +62,14 @@ function OrganisationRecord() {
   const openDialog = (d: Dialog) => { setNotice(null); setDialog(d); };
   // The Organisation Admin being removed (SA5 BE-01), while its dialog is open.
   const [removing, setRemoving] = useState<RegistryAdmin | null>(null);
-  const openRemove = (a: RegistryAdmin) => { setNotice(null); setDialog(null); setRemoving(a); };
+  const openRemove = (a: RegistryAdmin) => { setNotice(null); setDialog(null); setAccountOf(null); setDeciding(null); setRemoving(a); };
+  // The Organisation Admin whose account is being deactivated or reactivated (SA5 BE-02), while its dialog is open.
+  const [accountOf, setAccountOf] = useState<RegistryAdmin | null>(null);
+  const openAccount = (a: RegistryAdmin) => { setNotice(null); setDialog(null); setRemoving(null); setDeciding(null); setAccountOf(a); };
   // An appointment request being approved or rejected (security review D1), while its dialog is open.
   const [deciding, setDeciding] = useState<{ appointment: AdminAppointment; decision: AppointmentDecision } | null>(null);
   const openDecision = (appointment: AdminAppointment, decision: AppointmentDecision) => {
-    setNotice(null); setDialog(null); setRemoving(null); setDeciding({ appointment, decision });
+    setNotice(null); setDialog(null); setRemoving(null); setAccountOf(null); setDeciding({ appointment, decision });
   };
   const close = () => setDialog(null);
   // A change's own returned record (or the record read again to confirm one) also updates the shared registry snapshot
@@ -188,18 +194,33 @@ function OrganisationRecord() {
                 </div>
               ) : (
                 <ul aria-label="Organisation Admins" className="divide-y divide-line">
-                  {o.admins.map((a) => (
-                    <li key={a.actor_id} className="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
-                      <UserRound size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
-                      <div className="min-w-0 flex-1">
-                        <p className="break-words type-secondary font-medium text-fg">{a.display_name}</p>
-                        <p className="break-all type-code text-fg-muted">{a.email ?? "No email recorded"}</p>
-                        {a.status === "DEACTIVATED" && <p className="mt-0.5 type-caption text-fg-muted">Account deactivated: cannot sign in.</p>}
-                      </div>
-                      <Button variant="secondary" size="sm" icon={UserMinus} onClick={() => openRemove(a)}
-                        aria-label={`Remove ${a.display_name}'s Organisation Admin role`}>Remove</Button>
-                    </li>
-                  ))}
+                  {o.admins.map((a) => {
+                    const status = accountStatus(a.status);  // an account whose status is not known is offered no change
+                    return (
+                      <li key={a.actor_id} className="flex flex-wrap items-start gap-3 py-3 first:pt-0 last:pb-0">
+                        <UserRound size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
+                        {/* At least 12rem, so on a narrow screen the buttons wrap below the name instead of squeezing it. */}
+                        <div className="min-w-[12rem] flex-1">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <p className="min-w-0 break-words type-secondary font-medium text-fg">{a.display_name}</p>
+                            <AccountStatusBadge status={a.status} size="sm" />
+                          </div>
+                          <p className="break-all type-code text-fg-muted">{a.email ?? "No email recorded"}</p>
+                          {status === "DEACTIVATED" && <p className="mt-0.5 type-caption text-fg-muted">Account deactivated: cannot sign in until it is reactivated.</p>}
+                        </div>
+                        <div className="flex max-w-full shrink-0 flex-wrap justify-end gap-2">
+                          {status && (
+                            <Button variant="secondary" size="sm" icon={status === "ACTIVE" ? UserX : UserCheck} onClick={() => openAccount(a)}
+                              aria-label={`${status === "ACTIVE" ? "Deactivate" : "Reactivate"} ${a.display_name}'s account`}>
+                              {status === "ACTIVE" ? "Deactivate" : "Reactivate"}
+                            </Button>
+                          )}
+                          <Button variant="secondary" size="sm" icon={UserMinus} onClick={() => openRemove(a)}
+                            aria-label={`Remove ${a.display_name}'s Organisation Admin role`}>Remove</Button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
               {(o.admin_appointments?.length ?? 0) > 0 && <AppointmentRequests requests={o.admin_appointments ?? []} onDecide={openDecision} />}
@@ -220,6 +241,7 @@ function OrganisationRecord() {
       )}
       {o && dialog === "admin" && <AppointAdmin org={o} onClose={close} onSaved={saved} onRefresh={() => { org.reload(); registry.invalidate(); }} />}
       {o && removing && <RemoveAdmin org={o} admin={removing} onClose={() => setRemoving(null)} onSaved={saved} onDone={setNotice} />}
+      {o && accountOf && <AdminAccount org={o} admin={accountOf} onClose={() => setAccountOf(null)} onSaved={saved} onDone={setNotice} />}
       {o && deciding && (
         <DecideAppointment org={o} appointment={deciding.appointment} decision={deciding.decision} onClose={() => setDeciding(null)}
           onSaved={saved} onDone={setNotice} />
@@ -257,6 +279,11 @@ const EVENT_LABEL: Record<string, string> = {
   "organisation.admin_appointment_rejected": "Organisation Admin appointment rejected",
   "organisation.admin_revoked": "Organisation Admin removed",
   "account.bootstrap_created": "Account created at start-up",
+  // An Organisation Admin's own account and role records, which the record lists with the organisation's history
+  // (backend SHARED_ADMIN_ACTIONS): SA5 BE-02 deactivation and reactivation, BE-01 role revocation.
+  "account.deactivated": "Organisation Admin account deactivated",
+  "account.reactivated": "Organisation Admin account reactivated",
+  "role.revoked": "Organisation Admin role revoked",
 };
 function eventTitle(e: AdminEvent): string {
   if (e.action === "organisation.status_changed") {
@@ -441,13 +468,15 @@ function EditName(props: ChangeProps) {
   const { org } = props;
   const [name, setName] = useState(org.legal_name);
   const c = useRegistryChange(props);
+  const [keys] = useState(retryKeys);  // SA5 BE-04: one Idempotency-Key per attempt of this dialog
   const formId = useId();
   const valid = name.trim().length >= 2 && !nameApplied(org, name);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!valid) return;
     const wanted = name.trim();
-    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { method: "PATCH", json: { legal_name: wanted } }),
+    const json = { legal_name: wanted };
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { method: "PATCH", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) }),
       (r) => nameApplied(r, wanted),
       { saved: (r) => `Name changed to “${r.legal_name}”. The change is recorded in the organisation's audit trail.`,
         already: (r) => `The organisation is now named “${r.legal_name}”.` });
@@ -478,14 +507,19 @@ function ChangeStatus(props: ChangeProps) {
   const [reason, setReason] = useState("");
   const [typed, setTyped] = useState("");
   const c = useRegistryChange(props);
+  const [keys] = useState(retryKeys);  // SA5 BE-04: one Idempotency-Key per attempt of this dialog
   const formId = useId();
   const nameMatches = typed.trim() === org.legal_name;
-  const valid = reason.trim().length >= 3 && (!suspending || nameMatches);
+  // ZA-BE02-ZA1: the server reactivates an organisation only while it has an active Organisation Admin (409 otherwise,
+  // nothing written), so a reactivation the record already shows it would refuse is not sent.
+  const withoutAdmin = !suspending && noActiveAdmin(org);
+  const valid = reason.trim().length >= 3 && (!suspending || nameMatches) && !withoutAdmin;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!valid) return;
     const wanted = target;
-    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/status`, { method: "POST", json: { status: wanted, reason: reason.trim() } }),
+    const json = { status: wanted, reason: reason.trim() };
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/status`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) }),
       (r) => statusApplied(r, wanted),
       { saved: (r) => wanted === "SUSPENDED"
           ? `${r.legal_name} is suspended. Its people's active sessions were ended, and nobody in it can sign in until it is reactivated.`
@@ -502,6 +536,12 @@ function ChangeStatus(props: ChangeProps) {
     </>}>
       <form id={formId} onSubmit={submit} className="space-y-4">
         {c.problem && <ChangeProblemAlert problem={c.problem} />}
+        {withoutAdmin && (
+          <Alert tone="warning" title={`${org.legal_name} has no active Organisation Admin`}>
+            An organisation is reactivated only while it has an active Organisation Admin. Appoint one, or reactivate the account
+            of an Organisation Admin listed on this record, then reactivate the organisation.
+          </Alert>
+        )}
         {suspending ? (
           <Alert tone="critical" title={`Suspending ${org.legal_name}`}>
             <ul className="mt-1 list-disc space-y-1 pl-5">
@@ -592,6 +632,7 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
   // The Organisation Admin acknowledgement (SA3 · FE-03), given for the email entered; Appoint is sent only with it.
   const [ackFor, setAckFor] = useState<string | null>(null);
   const a = useAction();
+  const [keys] = useState(retryKeys);  // SA5 BE-04: one Idempotency-Key per attempt of this dialog
   const formId = useId();
   const result = a.result as AppointmentResult | null;
   const valid = name.trim().length >= 2 && /.+@.+\..+/.test(email.trim()) && isAcknowledged(ackFor, email);
@@ -615,8 +656,10 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
     void a.run(async () => {
       try {
         // 201: appointed, and the appointee emailed an enrolment link. 202: the organisation already has an active
-        // Organisation Admin, so the appointment is a request that another Super Admin decides (security review D1).
-        const r = await api<AppointmentResult>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json: { display_name: name.trim(), email: email.trim() } });
+        // Organisation Admin, so the appointment is a request that another Super Admin decides (security review D1). A
+        // retry of an attempt whose answer never arrived is answered with the record as it is now, and neither (SA5 BE-04).
+        const json = { display_name: name.trim(), email: email.trim() };
+        const r = await api<AppointmentResult>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) });
         const { admin_enrolment: _link, appointment: _requested, ...record } = r;
         onSaved(record);  // the server's own updated record, so the page is current without a second read
         return r;
@@ -634,7 +677,13 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
       <Button type="submit" form={formId} variant="primary" disabled={!valid} loading={a.busy}>Appoint</Button>
     </>}>
       {result ? (
-        result.appointment ? (
+        isReplay(result) ? (
+          <Alert tone="warning" title="Already done by your earlier attempt">
+            Your earlier attempt reached the server before its answer was lost, so nothing was done twice. Either{" "}
+            {email.trim().toLowerCase()} was appointed and emailed their enrolment link, or the appointment was requested for
+            another Super Admin to approve: the organisation&apos;s record behind this dialog shows which.
+          </Alert>
+        ) : result.appointment ? (
           <Alert tone="info" title="Appointment requested: another Super Admin must approve it">
             {org.legal_name} already has an active Organisation Admin, so {result.appointment.display_name} ({result.appointment.email}) is
             appointed only when a Super Admin other than you approves the request, by {fmtDate(result.appointment.expires_at, true)}.
@@ -645,11 +694,11 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
         <form id={formId} onSubmit={submit} className="space-y-4">
           {!!a.error && (outcomeUnknown(a.error) ? (
             <Alert tone="warning" live="assertive" title="The admin may have been appointed">
-              {unconfirmedReason(a.error)} The server may have appointed {email.trim() || "this person"} before then. When you
-              close this dialog the organisation&apos;s record is read again: check its Organisation Admins before trying again,
-              so the admin is not appointed twice. If they were appointed, they were emailed their enrolment link.
+              {unconfirmedReason(a.error)} The server may have appointed {email.trim() || "this person"} before then. Appoint
+              again without changing anything: the server recognises this attempt and never appoints them twice. If they were
+              appointed, they were emailed their enrolment link.
             </Alert>
-          ) : <Alert tone="critical" live="assertive">{errText(a.error)}</Alert>)}
+          ) : <Alert tone="critical" live="assertive">{retryRefusalText(a.error) ?? errText(a.error)}</Alert>)}
           <p>The new admin gets role TENANT_OWNER in {org.legal_name} only, and is emailed a single-use link to choose their own
             password. If {org.legal_name} already has an active Organisation Admin, another Super Admin must approve the appointment.</p>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -660,6 +709,49 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
         </form>
       )}
     </Modal>
+  );
+}
+
+/** Deactivate or reactivate an Organisation Admin's account (SA5 BE-02: POST /platform/principals/{id}/deactivate or
+ *  /reactivate {reason}), from its row in this record. The answer is the organisation's record (routers/platform.py
+ *  `_detail`), which the page and the shared registry snapshot take. A change whose outcome is in doubt is checked by one
+ *  fresh read of the record (components/AccountStatus.tsx).
+ *
+ *  Deactivating the only active Organisation Admin of an active organisation cannot be sent: the server would refuse it
+ *  (409), and only after asking for the security key, since the confirmation is checked first. The dialog says so. */
+function AdminAccount({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }) {
+  const { org, onClose, onSaved, onDone } = props;
+  const registry = useRegistrySnapshot();
+  const target = accountTarget(accountStatus(admin.status) ?? "ACTIVE");  // the row offers the change only for a known status
+  const deactivating = target === "DEACTIVATED";
+  const name = admin.display_name;
+  const record = `/platform/organisations/${encodeURIComponent(org.tenant_id)}`;
+  const blocked = deactivating && lastActiveAdmin(org, admin.actor_id) ? (
+    <Alert tone="warning" title={`${name} is this organisation's only active Organisation Admin`}>
+      An active organisation must keep at least one active Organisation Admin, so {name}&apos;s account cannot be deactivated yet.
+      Appoint another Organisation Admin first.
+    </Alert>
+  ) : undefined;
+  const state = deactivating ? "deactivated" : "active";
+  return (
+    <ChangeAccountStatus<RegistryRecord>
+      name={name} target={target} recordedIn={`${org.legal_name}'s audit trail`} blocked={blocked}
+      send={(reason) => api<RegistryRecord>(accountChangePath(admin.actor_id, target), { method: "POST", json: { reason } })}
+      onSaved={onSaved}
+      recheck={async () => {
+        const now = await api<RegistryRecord>(record, { fresh: true });
+        onSaved(now);
+        return adminAccountApplied(now, admin.actor_id, target);
+      }}
+      onRecheckFailed={() => registry.invalidate()}  // the next screen that needs the registry reads it again
+      messages={{
+        saved: (r) => deactivating
+          ? `${name}'s account is deactivated. Any active session of theirs was ended, and they cannot sign in until it is reactivated. The change and your reason are recorded in ${r.legal_name}'s audit trail.`
+          : `${name}'s account is active again, so they can sign in. The change and your reason are recorded in ${r.legal_name}'s audit trail.`,
+        already: `${name}'s account was already ${state}: an earlier attempt or another Super Admin had changed it. The page now shows the current record; nothing more was changed.`,
+        recovered: `The connection failed before the server answered, but the record read again shows ${name}'s account is ${state}. The change is recorded in ${org.legal_name}'s audit trail.`,
+      }}
+      onDone={onDone} onClose={onClose} />
   );
 }
 

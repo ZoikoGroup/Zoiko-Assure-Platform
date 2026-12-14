@@ -41,6 +41,7 @@ What this slice is:
   session's, other action's or other body's confirmation authorises nothing (403 STEP_UP_REQUIRED / STEP_UP_FAILED).
   Authority is still read on every request (IAM-REQ-036).
 * Audit records of these operations name the session that made them and the key or code that authorised them (D5).
+  A key's label is quoted there, so the text a principal chose cannot pass for part of the record.
 
 Not in this slice: TOTP, tenant principals, password re-entry at enrolment (D3, not approved), and approver roles
 granted for a limited time or apart from Super Admin (SA1 BE-19). What body binding does not cover: see
@@ -77,9 +78,9 @@ from .auth import issue_token
 from .db import capability, set_principal
 from .engines.locks import xact_lock
 from .enrolment import RECOVERY, RECOVERY_REQUEST_HOURS, EnrolmentError, display, issue_code, take_code
-from .models import (Actor, AuthEnrolmentCode, AuthRecoveryRequest, AuthSession, AuthWebauthnChallenge,
+from .models import (Actor, AuthCredential, AuthEnrolmentCode, AuthRecoveryRequest, AuthSession, AuthWebauthnChallenge,
                      AuthWebauthnCredential)
-from .platform import audit, ensure_utc
+from .platform import audit, ensure_utc, utc_instants
 from .security import Ctx, authenticated, authorize, step_up_fresh_until
 from . import security, webauthn_config
 
@@ -223,7 +224,8 @@ def _authorisation(ctx: Ctx, sid: str, purpose: str, keys: list[AuthWebauthnCred
         user_verification=UserVerificationRequirement.REQUIRED,
         allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c.credential_id)) for c in keys])
     ch = _new_challenge(ctx, sid, purpose, opts.challenge, subject_id, action)
-    return {"challenge_id": ch.challenge_id, "expires_at": ch.expires_at, "public_key": options_to_json_dict(opts)}
+    return utc_instants({"challenge_id": ch.challenge_id, "expires_at": ch.expires_at,
+                         "public_key": options_to_json_dict(opts)})
 
 
 def _end_other_sessions(ctx: Ctx, sid: str, now: datetime) -> int:
@@ -280,8 +282,8 @@ def step_up_status(ctx: Ctx = Depends(SIGNED_IN)):
         keys = [{"id": c.id, "label": c.label, "created_at": c.created_at, "last_used_at": c.last_used_at}
                 for c in _credentials(ctx)]
         out = _status(ctx)
-    return {"credentials": keys, **out,
-            "available": ctx.actor.tenant_id is None and ctx.actor.actor_type == "HUMAN"}
+    return utc_instants({"credentials": keys, **out,
+                         "available": ctx.actor.tenant_id is None and ctx.actor.actor_type == "HUMAN"})
 
 
 @router.post("/webauthn/registration/options")
@@ -318,7 +320,7 @@ def registration_options(body: RegistrationOptionsIn | None = Body(default=None)
         if existing and not code:
             out["authorisation"] = _authorisation(ctx, sid, "ADD_KEY", existing)
         db.commit()
-    return out
+    return utc_instants(out)
 
 
 @router.post("/webauthn/registration", status_code=201)
@@ -381,10 +383,10 @@ def register(body: RegistrationIn, ctx: Ctx = Depends(PLATFORM_SELF)):
         db.flush()
         audit(db, action="auth.mfa_enrolled", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
               tenant_id=None, new="WEBAUTHN",
-              reason=(f"credential {row.id}" + (f" ({row.label})" if row.label else "")
+              reason=(f"credential {row.id}" + (f" (label {row.label!r})" if row.label else "")
                       + f"; authorised by {basis}; session {sid}{replaced}"))
         db.commit()
-    return {"id": row.id, "label": row.label, "created_at": row.created_at}
+    return utc_instants({"id": row.id, "label": row.label, "created_at": row.created_at})
 
 
 @router.post("/step-up/options")
@@ -403,19 +405,27 @@ def step_up_options(ctx: Ctx = Depends(PLATFORM_SELF)):
             allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c.credential_id)) for c in keys])
         ch = _new_challenge(ctx, sid, "STEP_UP", opts.challenge)
         db.commit()
-    return {"challenge_id": ch.challenge_id, "expires_at": ch.expires_at, "public_key": options_to_json_dict(opts)}
+    return utc_instants({"challenge_id": ch.challenge_id, "expires_at": ch.expires_at,
+                         "public_key": options_to_json_dict(opts)})
 
 
 @router.post("/step-up")
-def step_up(body: AssertionIn, request: Request, ctx: Ctx = Depends(PLATFORM_SELF)):
+def step_up(body: AssertionIn, request: Request, response: Response, ctx: Ctx = Depends(PLATFORM_SELF)):
     """Verify navigator.credentials.get()'s result. On success the session is replaced by a new one marked as stepped
-    up (new token, same expiry); the old token stops working. Audited as auth.step_up / auth.step_up_failed."""
+    up (new token, same expiry); the old token stops working. Audited as auth.step_up / auth.step_up_failed. The answer
+    carries the new bearer token, so it is never cached (Cache-Control: no-store, as for the recovery code below)."""
     sid, db = _session_id(ctx), ctx.db
     failed, error = "auth.step_up_failed", "STEP_UP_FAILED"
     with capability(db, "auth"):
         ch = _take_challenge(ctx, body.challenge_id, "STEP_UP", sid, failed, error)
         key = _verify_assertion(ctx, ch, body.credential, failed=failed, error=error)
         now = key.last_used_at
+        # SA5 BE-02: serialised with a deactivation of this account, which locks the same credential row before it
+        # revokes the account's sessions (app/iam.py set_account_status), as sign-in does (app/auth.py). A step-up
+        # that waited for a deactivation reads its session revoked below and is refused; a deactivation that waited
+        # for a step-up finds and revokes the session it created. Credential, then session: the order sign-in,
+        # password change and deactivation take them in.
+        db.get(AuthCredential, ctx.actor.actor_id, with_for_update=True)
         old = db.get(AuthSession, sid, with_for_update=True)  # a concurrent logout or second step-up waits or wins
         if old is None or old.revoked_at is not None or ensure_utc(old.expires_at) <= now:
             raise HTTPException(401, "Session is no longer valid; sign in again")
@@ -430,9 +440,10 @@ def step_up(body: AssertionIn, request: Request, ctx: Ctx = Depends(PLATFORM_SEL
         audit(db, action="auth.step_up", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
               tenant_id=None, new="WEBAUTHN", reason=f"credential {key.id}; session {sid} replaced by {new.session_id}")
         db.commit()
-    return {"token": token, "expires_at": new.expires_at, "step_up_at": now,
-            "fresh_until": now + timedelta(seconds=security.STEP_UP_MAX_AGE_SECONDS),
-            "max_age_seconds": security.STEP_UP_MAX_AGE_SECONDS}
+    response.headers["Cache-Control"] = "no-store"
+    return utc_instants({"token": token, "expires_at": new.expires_at, "step_up_at": now,
+                         "fresh_until": now + timedelta(seconds=security.STEP_UP_MAX_AGE_SECONDS),
+                         "max_age_seconds": security.STEP_UP_MAX_AGE_SECONDS})
 
 
 # ================================================================ confirmation of one platform write (D2, migration 0020)
@@ -666,19 +677,20 @@ def revoke_key(key_id: str, body: ReasonedAssertionIn, ctx: Ctx = Depends(PLATFO
         db.flush()
         audit(db, action="auth.mfa_revoked", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
               tenant_id=None, prior="WEBAUTHN", new="REVOKED",
-              reason=(f"credential {target.id}" + (f" ({target.label})" if target.label else "")
+              reason=(f"credential {target.id}" + (f" (label {target.label!r})" if target.label else "")
                       + f" revoked; authorised by credential {authoriser.id}; session {sid}; "
                       f"{ended} other session(s) ended; {body.reason}")[:2000])
         db.commit()
-    return {"id": target.id, "revoked_at": now, "sessions_ended": ended}
+    return utc_instants({"id": target.id, "revoked_at": now, "sessions_ended": ended})
 
 
 # ================================================================================= lost-key recovery (D6, migration 0017)
 def _request_view(r: AuthRecoveryRequest, now: datetime) -> dict:
     expired = r.status == "PENDING" and ensure_utc(r.expires_at) <= now
-    return {"request_id": r.request_id, "actor_id": r.actor_id, "reason": r.reason,
-            "status": "EXPIRED" if expired else r.status, "created_at": r.created_at, "expires_at": r.expires_at,
-            "decided_by": r.decided_by, "decided_at": r.decided_at, "decision_reason": r.decision_reason}
+    return utc_instants({"request_id": r.request_id, "actor_id": r.actor_id, "reason": r.reason,
+                         "status": "EXPIRED" if expired else r.status, "created_at": r.created_at,
+                         "expires_at": r.expires_at, "decided_by": r.decided_by, "decided_at": r.decided_at,
+                         "decision_reason": r.decision_reason})
 
 
 def _decidable(ctx: Ctx, request_id: str, *, lock: bool) -> AuthRecoveryRequest:
@@ -791,8 +803,8 @@ def approve_recovery(request_id: str, body: ReasonedAssertionIn, response: Respo
                       f"code {row.code_id}; {body.reason}")[:2000])
         db.commit()
     response.headers["Cache-Control"] = "no-store"
-    return {"request_id": r.request_id, "status": "APPROVED", "recovery_code": display(code), "code_id": row.code_id,
-            "code_expires_at": row.expires_at}
+    return utc_instants({"request_id": r.request_id, "status": "APPROVED", "recovery_code": display(code),
+                         "code_id": row.code_id, "code_expires_at": row.expires_at})
 
 
 @router.post("/webauthn/recovery-requests/{request_id}/reject")

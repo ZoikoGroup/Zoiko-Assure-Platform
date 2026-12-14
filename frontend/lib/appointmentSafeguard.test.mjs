@@ -136,8 +136,9 @@ test("the acknowledgement is not sent: the API refuses unknown fields, and the d
   for (const model of ["class OrganisationIn(BaseModel):", "class AdminSpec(BaseModel):"]) {
     assert.match(PLATFORM.slice(PLATFORM.indexOf(model)), /^class \w+\(BaseModel\):\n(?:\s+#[^\n]*\n)?\s+model_config = ConfigDict\(extra="forbid"(?:, \w+=\w+)*\)/, model);
   }
-  assert.match(ADMIN, /api\("\/platform\/organisations", \{ method: "POST", json: \{\n\s+legal_name: f\.legal_name\.trim\(\),\n\s+entity: \{ legal_name: f\.entity_name\.trim\(\), country: f\.country\.trim\(\)\.toUpperCase\(\), registration_ref: f\.registration_ref\.trim\(\) \|\| null \},\n\s+admin: \{ display_name: f\.admin_name\.trim\(\), email: f\.admin_email\.trim\(\) \},\n\s+\} \}\)/);
-  assert.match(RECORD, /\/admins`, \{ method: "POST", json: \{ display_name: name\.trim\(\), email: email\.trim\(\) \} \}\)/);
+  // The bodies only; the SA5 BE-04 Idempotency-Key travels as a header (lib/registryRetry.ts).
+  assert.match(ADMIN, /const json = \{\n\s+legal_name: f\.legal_name\.trim\(\),\n\s+entity: \{ legal_name: f\.entity_name\.trim\(\), country: f\.country\.trim\(\)\.toUpperCase\(\), registration_ref: f\.registration_ref\.trim\(\) \|\| null \},\n\s+admin: \{ display_name: f\.admin_name\.trim\(\), email: f\.admin_email\.trim\(\) \},\n\s+\};\n[^\n]*api\("\/platform\/organisations", \{ method: "POST", json, headers: keys\.headersFor\(json\) \}\)/);
+  assert.match(RECORD, /const json = \{ display_name: name\.trim\(\), email: email\.trim\(\) \};\n[\s\S]{0,400}?\/admins`, \{ method: "POST", json, headers: keys\.headersFor\(\{ org: org\.tenant_id, \.\.\.json \}\) \}\)/);
 });
 
 test("the acknowledgement is given for one address: changing it withdraws the acknowledgement", () => {

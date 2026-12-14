@@ -336,7 +336,7 @@ jobs:
           --require test_snapshot_determinism=4
           --require test_rule_integrity=19
           --require test_tenant_security=49
-          --require test_auth_session_security=10
+          --require test_auth_session_security=11
           --require test_role_registry=16
           --require test_your_access=8
           --require test_governance_events=10
@@ -482,12 +482,16 @@ jobs:
           --require test_rule_diff_sides=22
           --require test_platform_email_uniqueness=12
           --require test_organisation_reactivation_guard=7
+          --require test_organisation_admin_events=10
+          --require test_platform_staff_accounts=10
           --require test_account_email_unique_index=11
           --require test_account_lifecycle=34
           --require test_blank_value_validation=13
-          --require test_step_up_webauthn=29
+          --require test_step_up_webauthn=30
           --require test_webauthn_config=97
           --require test_enrolment_security=27
+          --require test_removed_admin_access=1
+          --require test_platform_registry_retry=22
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"

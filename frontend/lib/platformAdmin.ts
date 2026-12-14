@@ -157,6 +157,57 @@ export const nameApplied = (record: { legal_name: string }, name: string) => rec
 /** The status a Suspend or Reactivate asks for: the other one. */
 export const targetStatus = (current: string): SwitchableStatus => (current === "SUSPENDED" ? "ACTIVE" : "SUSPENDED");
 
+/** Whether the organisation has no active Organisation Admin: none listed, or none whose account is ACTIVE. The server
+ *  refuses to reactivate such an organisation (routers/platform.py set_status, ZA-BE02-ZA1: 409, nothing written); an
+ *  admin can be appointed, or a listed admin's account reactivated, first. A status not given counts as active, as in
+ *  lastActiveAdmin, so the server stays the judge whenever the record is silent. */
+export const noActiveAdmin = (org: { admins: readonly { status?: string }[] }) => !org.admins.some((a) => (a.status ?? "ACTIVE") === "ACTIVE");
+
+/* ---------------------------------------------------------------------------------- account status (SA5 BE-02) */
+/** The statuses an account has (org_actor.status: migration 0015's CHECK; app/iam.py ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED).
+ *  A DEACTIVATED account is refused at sign-in and on every request, and its sessions were ended when it was deactivated. */
+export const ACCOUNT_STATUSES = ["ACTIVE", "DEACTIVATED"] as const;
+export type AccountStatus = (typeof ACCOUNT_STATUSES)[number];
+
+/** An account's status as the API gave it, or null when it is missing or a code this screen does not know: such an
+ *  account is shown as recorded and is never offered a change. */
+export const accountStatus = (v: unknown): AccountStatus | null =>
+  (ACCOUNT_STATUSES as readonly unknown[]).includes(v) ? (v as AccountStatus) : null;
+
+/** The status a Deactivate or Reactivate asks for: the other one. */
+export const accountTarget = (current: AccountStatus): AccountStatus => (current === "ACTIVE" ? "DEACTIVATED" : "ACTIVE");
+
+/** Where that change is sent (routers/platform.py: POST /platform/principals/{id}/deactivate or /reactivate, {reason}).
+ *  One route for an Organisation Admin and a Zoiko staff account; the server tells them apart. */
+export const accountChangePath = (actorId: string, target: AccountStatus) =>
+  `/platform/principals/${encodeURIComponent(actorId)}/${target === "DEACTIVATED" ? "deactivate" : "reactivate"}`;
+
+/** The principal types that sign in (app/auth.py INTERACTIVE_TYPES). Only their staff accounts can be deactivated or
+ *  reactivated: the server answers 404 for a service or agent principal, as for an unknown ID. */
+export const SIGN_IN_TYPES = ["HUMAN", "EXTERNAL_AUDITOR"] as const;
+
+/** Whether the Super Admin can change this Zoiko staff account's status from Users & Roles: a staff account (no
+ *  organisation) of a type that signs in, with a status this screen knows, and not the Super Admin's own (the server
+ *  refuses that with 403 SELF_DEACTIVATION, so the caller always stays an active Super Admin). */
+export function staffAccountChangeable(row: { actor_id: string; actor_type: string; tenant_id: string | null; status?: unknown },
+  ownId: string | null | undefined): boolean {
+  return row.tenant_id == null && (SIGN_IN_TYPES as readonly string[]).includes(row.actor_type) && accountStatus(row.status) !== null
+    && row.actor_id !== ownId;
+}
+
+/** Whether an organisation's record, read again, lists the Organisation Admin with an account in `target` status. */
+export const adminAccountApplied = (record: { admins: readonly { actor_id: string; status?: string }[] }, actorId: string, target: AccountStatus) =>
+  record.admins.some((a) => a.actor_id === actorId && a.status === target);
+
+/** The status the staff directory (GET /actors), read again, gives the account; null when it does not list it. */
+export function staffAccountStatus(rows: unknown, actorId: string): AccountStatus | null {
+  if (!Array.isArray(rows)) return null;
+  for (const r of rows) {
+    if (r && typeof r === "object" && (r as Record<string, unknown>).actor_id === actorId) return accountStatus((r as Record<string, unknown>).status);
+  }
+  return null;
+}
+
 /* ------------------------------------------------------------------------------------------------ Users & Roles */
 export const USERS_TABS = ["access", "staff", "admins", "roles"] as const;
 export type UsersTab = (typeof USERS_TABS)[number];
