@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth, federation, registration, step_up, webauthn_config
+from . import auth, federation, mfa_pause, registration, step_up, webauthn_config
 from .db import check_database
 from .limits import BodyLimit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
@@ -23,6 +23,14 @@ if _dev_header := dev_header_violation():
 # stops the API here (app/webauthn_config.py; docs/ci-cd.md, "WebAuthn step-up configuration").
 if _webauthn := webauthn_config.problems():
     raise RuntimeError("Refusing to start: WebAuthn step-up configuration: " + "; ".join(_webauthn))
+# TEMPORARY local-development pause of the Super Admin's security-key MFA (app/mfa_pause.py): set anywhere but a local
+# ZA_ENVIRONMENT=development machine, or to anything but 0/1, it stops the API here; while in effect it says so loudly.
+if _mfa_pause := mfa_pause.violation():
+    raise RuntimeError(_mfa_pause)
+if mfa_pause.paused():
+    logging.getLogger("uvicorn.error").warning(
+        "%s=1: the Super Admin's security-key sign-in and action confirmations are PAUSED (local development only). "
+        "Unset it and restart to restore them.", mfa_pause.FLAG)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):

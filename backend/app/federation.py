@@ -59,7 +59,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import ratelimit
-from .auth import INTERACTIVE_TYPES, start_session, tenant_signin_allowed
+from .auth import INTERACTIVE_TYPES, start_session, tenant_signin_allowed, tenant_status
 from .db import capability, get_db, set_tenant_scope
 from .engines.locks import xact_lock
 from .models import ACCOUNT_ACTIVE, Actor, AuthFederationFlow, AuthIdentity, AuthRegistration
@@ -510,10 +510,23 @@ def sso_exchange(body: ExchangeIn, request: Request, db: Session = Depends(get_d
         label = (provider(flow.provider).label if provider(flow.provider) else LABELS.get(flow.provider, flow.provider))
         if flow.outcome == "SIGNED_IN":
             actor = db.get(Actor, flow.actor_id)
+            if actor is not None and actor.tenant_id:
+                # The account row is read again FOR SHARE (under its organisation's scope, which row-level security
+                # needs for a locking read): a deactivation locks it before it ends the account's sessions, so it either
+                # waits for this sign-in and then ends its session, or this sign-in waits and is refused. Read without
+                # the lock, a deactivation committed in between left this session live, usable again after a
+                # reactivation (16 December 2026). An account with no password has no credential row to serialise on.
+                set_tenant_scope(db, actor.tenant_id)
+                actor = db.get(Actor, flow.actor_id, with_for_update={"read": True}, populate_existing=True)
             if actor is None or actor.status != ACCOUNT_ACTIVE or not actor.tenant_id:
                 db.commit()
                 raise HTTPException(403, {"error": "ACCOUNT_UNAVAILABLE", "message": REFUSALS["ACCOUNT_UNAVAILABLE"]})
             set_tenant_scope(db, actor.tenant_id)
+            # The organisation row is read FOR SHARE, as a password sign-in reads it (app/auth.py tenant_status): a
+            # suspension updates it before it ends the organisation's sessions, so it either waits for this sign-in and
+            # then ends its session, or this sign-in waits and is refused. Read without the lock, a suspension committed
+            # in between left this session live, usable again after a reactivation (16 December 2026).
+            tenant_status(db, actor, lock=True)
             if not tenant_signin_allowed(db, actor):
                 db.commit()
                 raise HTTPException(403, {"error": "ORGANISATION_SUSPENDED", "message": REFUSALS["ORGANISATION_SUSPENDED"]})

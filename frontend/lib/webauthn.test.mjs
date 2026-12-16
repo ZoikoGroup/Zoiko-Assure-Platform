@@ -11,7 +11,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import {
   CONFIRMATION_WINDOW_MS, ENROLMENT_CODE_LENGTH, STEP_UP_HEADER, STEP_UP_REQUIRED, actionConfirmation, actionToConfirm, assertionJSON,
   b64urlToBytes, bodyDigestHex, browserKeyProblem, bytesToB64url, confirmationWindowMs, creationOptions, enrolmentCode, isStepUpRequired,
-  mfaState, needsKeyConfirmation, registrationJSON, requestOptions, stepUpProof, webauthnAvailable,
+  mfaPaused, mfaState, needsKeyConfirmation, registrationJSON, requestOptions, stepUpProof, webauthnAvailable,
 } from "./webauthn.ts";
 import { askToConfirm, setActionConfirmer } from "./actionConfirmation.ts";
 import { createHash } from "node:crypto";
@@ -499,4 +499,27 @@ test("sign-in confirmation: the session's mfa state is read as the server report
   assert.match(SHELL, /if \(needsKeyConfirmation\(mfa\)\) return <SignInKeyConfirmation \/>;/);
   // The server, not the page, enforces it: an unconfirmed Super Admin session is refused everything but key set-up.
   assert.match(SECURITY, /if sess\.step_up_at is None and route not in MFA_SETUP_ROUTES and mfa_required\(db, actor\):/);
+});
+
+test("the temporary local-development pause of security keys is read as the server reports it and shown, never assumed", () => {
+  // Only `paused: true` counts; every other value leaves the state exactly as before (no paused key at all).
+  const paused = { required: false, verified: false, enrolled: true, paused: true };
+  assert.deepEqual(mfaState(paused), paused);
+  assert.equal(mfaPaused(mfaState(paused)), true);
+  assert.equal(needsKeyConfirmation(mfaState(paused)), false, "no key screen while paused");
+  for (const v of [false, "true", 1, null, undefined]) {
+    const m = mfaState({ required: true, verified: false, enrolled: true, paused: v });
+    assert.deepEqual(m, { required: true, verified: false, enrolled: true }, String(v));
+    assert.equal(mfaPaused(m), false);
+    assert.equal(needsKeyConfirmation(m), true, "a required confirmation stays required");
+  }
+  assert.equal(mfaPaused(null), false);
+  // The server's answer while paused (backend app/auth.py mfa_state, app/step_up.py step_up_status).
+  assert.match(AUTH, /return \{"required": False, "verified": sess\.step_up_at is not None,\n\s+"enrolled": active_key_count\(db, actor\.actor_id\) > 0, "paused": True\}/);
+  assert.match(block(STEP_UP, '@router.get("/step-up")'), /out = \{\*\*out, "paused": True\}/);
+  assert.match(read("app/mfa_pause.py"), /^FLAG = "ZA_DEV_PAUSE_SUPER_ADMIN_MFA"$/m);
+  // Shown where a Super Admin works, and instead of the key ceremonies in the key panel.
+  const platformShell = readFileSync(new URL("../components/PlatformShell.tsx", import.meta.url), "utf8");
+  assert.match(platformShell, /\{mfaPaused\(mfa\) && \(/);
+  assert.match(COMPONENT, /\{status\?\.paused \? \(/);
 });

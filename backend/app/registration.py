@@ -58,7 +58,8 @@ from sqlalchemy.orm import Session
 from . import mailer, ratelimit
 from .accounts import ORG_ADMIN_ROLE
 from .auth import (INTERACTIVE_TYPES, MAX_FAILURES, LOCK_MINUTES, MIN_PASSWORD, _DUMMY_HASH, _login_failed,
-                   check_password, hash_password, password_policy_ok, start_session, tenant_signin_allowed)
+                   check_password, hash_password, password_policy_ok, start_session, tenant_signin_allowed,
+                   tenant_status)
 from .db import capability, get_db, set_tenant_scope
 from .engines.locks import xact_lock
 from .iam import provision_roles
@@ -145,6 +146,30 @@ def _live_token(db: Session, raw: str, purpose: str) -> AuthToken | None:
     if tok is None or tok.used_at is not None or ensure_utc(tok.expires_at) <= _now():
         return None
     return tok
+
+
+def _locked_registration(db: Session, raw: str, purpose: str) -> AuthRegistration | None:
+    """The registration that token `raw` of `purpose` belongs to, locked in the one order every path that involves an
+    address takes (P0, 15 December 2026): the address's account-email lock, then its registration row; the caller then
+    locks the token (_live_token) and only after that the record sequence. Registration (register), a federated callback
+    (federation._resolve) and account creation (routers/platform.py _email_taken) take the account-email lock first;
+    resending a link, a password-reset request, a pending sign-in and a federated handoff lock the registration before
+    its tokens. Verification and onboarding locked the token, then the registration, and took the account-email lock
+    only as they created the account, after the record sequence: each could wait for the other until PostgreSQL failed
+    one of them (deadlock).
+
+    Read first without a lock: a registration's email and a token's registration never change (migration 0018 grants
+    no UPDATE of either), so what is read here is what the locks then protect. None when the token names no
+    registration; the caller refuses it as before."""
+    if not raw or len(raw) > 128:
+        return None
+    found = db.execute(select(AuthRegistration.registration_id, AuthRegistration.email)
+                       .join(AuthToken, AuthToken.registration_id == AuthRegistration.registration_id)
+                       .where(AuthToken.token_hash == token_hash(raw), AuthToken.purpose == purpose)).first()
+    if found is None:
+        return None
+    xact_lock(db, "account-email", sha256_hex(found.email))  # the lock account creation takes (routers/platform.py)
+    return db.get(AuthRegistration, found.registration_id, with_for_update=True, populate_existing=True)
 
 
 def _retire_tokens(db: Session, purpose: str, *, registration_id: str | None = None, actor_id: str | None = None) -> None:
@@ -686,9 +711,9 @@ def verify_email(body: VerifyIn, request: Request, db: Session = Depends(get_db)
     ratelimit.check(request, "verify")
     _require_registration()  # switched off, a pending registration no longer creates an organisation either
     with capability(db, "auth"):
-        tok = _live_token(db, body.token, "VERIFY_EMAIL")
-        reg = db.get(AuthRegistration, tok.registration_id, with_for_update=True) if tok else None
-        if tok is None or reg is None or reg.completed_at is not None:
+        reg = _locked_registration(db, body.token, "VERIFY_EMAIL")  # the address, then the registration, then the link
+        tok = _live_token(db, body.token, "VERIFY_EMAIL") if reg else None
+        if tok is None or reg is None or tok.registration_id != reg.registration_id or reg.completed_at is not None:
             raise HTTPException(400, TOKEN_INVALID)
         _confirm_registrant(db, reg, body.password)  # before the link is used, so a refusal leaves it working
         now = _now()
@@ -720,7 +745,7 @@ def complete_registration(db: Session, reg: AuthRegistration, details: Organisat
       SELF_REGISTRATION). Never a platform role: no API grants SUPER_ADMIN (routers/platform.py).
 
     409 ACCOUNT_EXISTS if the address (or the federated identity) already belongs to an account. Call under the `auth`
-    capability with the registration locked."""
+    capability with the registration locked, its address's account-email lock taken before it (_locked_registration)."""
     from .routers.platform import EntitySpec, _add_account, _email_taken, provision_organisation, provisioning_cell
     now = _now()
     if _email_taken(db, reg.email):
@@ -765,9 +790,10 @@ def complete_onboarding(body: OnboardingIn, request: Request, db: Session = Depe
     ratelimit.check(request, "onboarding")
     _require_registration()
     with capability(db, "auth"):
-        tok = _live_token(db, body.onboarding_token, "ONBOARDING")
-        reg = db.get(AuthRegistration, tok.registration_id, with_for_update=True) if tok else None
-        if tok is None or reg is None or reg.completed_at is not None or reg.email_verified_at is None:
+        reg = _locked_registration(db, body.onboarding_token, "ONBOARDING")  # as verify_email: address, row, token
+        tok = _live_token(db, body.onboarding_token, "ONBOARDING") if reg else None
+        if (tok is None or reg is None or tok.registration_id != reg.registration_id or reg.completed_at is not None
+                or reg.email_verified_at is None):
             raise HTTPException(400, {"error": "TOKEN_INVALID",
                                       "message": "Your setup session has expired. Sign in again to continue."})
         held = _held_details(reg)
@@ -829,6 +855,16 @@ def request_password_reset(body: EmailIn, request: Request, tasks: BackgroundTas
     return {"status": "RESET_SENT"}
 
 
+def _organisation_still_open(db: Session, actor: Actor) -> bool:
+    """Whether the actor's organisation still lets its people sign in, read again with its row FOR SHARE (as a password
+    sign-in reads it, app/auth.py tenant_status), after the credential is locked: the order sign-in takes them in. A
+    suspension updates that row first, so it either waits for this link and then ends the person's sessions, or this
+    link waits and is refused. Read without the lock, a suspension committed in between let the link set a password or
+    activate the account of a suspended organisation (16 December 2026)."""
+    tenant_status(db, actor, lock=True)
+    return tenant_signin_allowed(db, actor)
+
+
 @router.post("/password-reset/confirm")
 def confirm_password_reset(body: ResetIn, request: Request, tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """Set a new password with a reset link: clears any lockout and temporary-password flag and signs the account out
@@ -840,12 +876,21 @@ def confirm_password_reset(body: ResetIn, request: Request, tasks: BackgroundTas
         if tok is None or actor is None or actor.status != ACCOUNT_ACTIVE or not actor.tenant_id:
             raise HTTPException(400, TOKEN_INVALID)
         set_tenant_scope(db, actor.tenant_id)
+        # The account row is read again FOR SHARE (row-level security needs the organisation scope for a locking read),
+        # before the credential, as a deactivation locks them: it either waits for this reset or the reset waits and is
+        # refused. Read without the lock, a deactivation committed in between let the link set the password of a
+        # deactivated account, or give one that had none a password (16 December 2026).
+        if (db.get(Actor, actor.actor_id, with_for_update={"read": True}, populate_existing=True) is None
+                or actor.status != ACCOUNT_ACTIVE):
+            raise HTTPException(400, TOKEN_INVALID)
         if not tenant_signin_allowed(db, actor):
             raise HTTPException(400, TOKEN_INVALID)
         if problem := _password_problem(body.new_password, (actor.email or "").lower()):
             raise HTTPException(422, problem)
         now = _now()
         cred = db.get(AuthCredential, actor.actor_id, with_for_update=True)
+        if not _organisation_still_open(db, actor):
+            raise HTTPException(400, TOKEN_INVALID)
         if cred is not None and check_password(body.new_password, cred.password_hash):
             raise HTTPException(422, {"error": "SAME_PASSWORD",
                                       "message": "Choose a new password that differs from the current one."})
@@ -884,9 +929,19 @@ def confirm_admin_enrolment(body: ResetIn, request: Request, db: Session = Depen
                 or actor.actor_type not in INTERACTIVE_TYPES):
             raise HTTPException(400, TOKEN_INVALID)
         set_tenant_scope(db, actor.tenant_id)
+        # The account row is read again FOR SHARE, as password-reset confirmation reads it (under the organisation's
+        # scope, which row-level security needs for a locking read), before the credential: a deactivation locks the
+        # account first, so it either waits for this enrolment or the enrolment waits and is refused. An appointed admin
+        # has no credential row yet to serialise on. Read without the lock, a deactivation committed in between let the
+        # link set the first password of a deactivated account (16 December 2026).
+        if (db.get(Actor, actor.actor_id, with_for_update={"read": True}, populate_existing=True) is None
+                or actor.status != ACCOUNT_ACTIVE):
+            raise HTTPException(400, TOKEN_INVALID)
         if not tenant_signin_allowed(db, actor):
             raise HTTPException(400, TOKEN_INVALID)
         cred = db.get(AuthCredential, actor.actor_id, with_for_update=True)
+        if not _organisation_still_open(db, actor):
+            raise HTTPException(400, TOKEN_INVALID)
         now = _now()
         if cred is not None:  # already activated (e.g. through a password reset): the link is spent, nothing changes
             tok.used_at = now

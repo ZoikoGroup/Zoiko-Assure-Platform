@@ -115,7 +115,14 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
       {problem && <Alert tone="critical" live="assertive">{problem}</Alert>}
       {registered && !problem && <Alert tone="verified" live="polite">Security key registered. Now use it to confirm.</Alert>}
 
-      {!supported ? (
+      {status?.paused ? (
+        // The TEMPORARY local-development pause (backend app/mfa_pause.py): the server refuses every key ceremony, so
+        // neither registration nor confirmation is offered. Nothing about the account's keys has changed.
+        <Alert tone="warning" title="Security keys are paused (local development only)">
+          Registering and confirming security keys is paused on this machine (ZA_DEV_PAUSE_SUPER_ADMIN_MFA=1). Your
+          existing keys are kept unchanged. Turn the pause off and restart the API to use them again.
+        </Alert>
+      ) : !supported ? (
         <Alert tone="critical" title="This browser cannot use security keys">
           Open Zoiko Assure in a current version of Chrome, Edge, Firefox or Safari to confirm your sign-in.
         </Alert>

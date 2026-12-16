@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 from .db import capability
 from .models import (ACCOUNT_DEACTIVATED, Actor, AuthCredential, AuthSession, LegalEntity, RoleAssignment,
                      RoleAssignmentEvent)
-from .platform import audit, ensure_utc, next_record_seq
+from .platform import audit, ensure_utc, lock_record_seq, next_record_seq
 
 TENANT, LEGAL_ENTITY, PLATFORM = "TENANT", "LEGAL_ENTITY", "PLATFORM"
 ACTIVE, REVOKED = "ACTIVE", "REVOKED"
@@ -280,8 +280,12 @@ def assign_role(ctx, *, principal_id: str, role_code: str, scope_type: str, scop
 
 
 def revoke_role(ctx, assignment_id: str, reason: str) -> RoleAssignment:
-    """Close an assignment now (IAM §22: revocation is a closure; the row and its history remain)."""
-    a = ctx.db.get(RoleAssignment, assignment_id, with_for_update=True)  # waits for in-flight commits it authorised
+    """Close an assignment now (IAM §22: revocation is a closure; the row and its history remain).
+
+    Locked in the order assign_role and every ordinary write use (app/platform.py lock_record_seq): the principal, the
+    record sequence, then the assignment. The assignment is read first without a lock, to find its principal and decide
+    the caller's authority (its role and principal never change), and again once it is locked."""
+    a = ctx.db.get(RoleAssignment, assignment_id)
     if a is None or a.tenant_id != ctx.tenant:
         raise HTTPException(404, "role assignment not found")
     rule = ASSIGNABILITY.get(a.role_code)
@@ -295,6 +299,11 @@ def revoke_role(ctx, assignment_id: str, reason: str) -> RoleAssignment:
     if a.status != ACTIVE:
         raise HTTPException(409, f"Role assignment is already {a.status}.")
     principal = _target(ctx, a.principal_id)
+    lock_record_seq(ctx.db)
+    # Waits for in-flight commits it authorised, then reads what a revocation this one waited for has committed.
+    a = ctx.db.get(RoleAssignment, assignment_id, with_for_update=True, populate_existing=True)
+    if a.status != ACTIVE:
+        raise HTTPException(409, f"Role assignment is already {a.status}.")
     close_assignment(ctx.db, a, actor=ctx.actor, reason=reason, authority=authority)
     _sync_role_cache(ctx.db, principal)
     return a
@@ -326,7 +335,10 @@ def sync_role_cache(db: Session, principal: Actor) -> None:
 # ---------------------------------------------------------------- accounts (SA5 BE-02)
 def end_sessions(db: Session, principal_id: str) -> int:
     """Revoke every session of the principal that is not revoked yet, now; returns how many. A request still in flight
-    on one of them cannot commit afterwards (app/security.py ``_revalidate_session``)."""
+    on one of them cannot commit afterwards (app/security.py ``_revalidate_session``). The record sequence is taken
+    first (app/platform.py ``lock_record_seq``): such a request may already hold it and need its session to commit. So
+    the caller holds every person, credential and organisation it locks, and no role assignment yet."""
+    lock_record_seq(db)
     now, n = _now(), 0
     with capability(db, "auth"):  # the identity tables are reachable only under this capability (migration 0007)
         for s in db.execute(select(AuthSession).where(AuthSession.actor_id == principal_id,

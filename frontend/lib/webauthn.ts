@@ -192,22 +192,28 @@ export async function bodyDigestHex(text: string): Promise<string> {
  *  mfa_state): `required`: the account signs in with a security key as well as its password (a platform Super Admin);
  *  `verified`: this session has been confirmed with one; `enrolled`: the account has a key to do it with (null when not
  *  required). Until a required confirmation is given, the server refuses the session everything but setting up and
- *  confirming a key (403 MFA_REQUIRED / MFA_ENROLMENT_REQUIRED). */
-export type MfaState = { required: boolean; verified: boolean; enrolled: boolean | null };
+ *  confirming a key (403 MFA_REQUIRED / MFA_ENROLMENT_REQUIRED).
+ *  `paused`: present (true) only while the TEMPORARY local-development pause of the Super Admin's security keys is on
+ *  (backend app/mfa_pause.py, ZA_DEV_PAUSE_SUPER_ADMIN_MFA=1 with ZA_ENVIRONMENT=development on localhost): `required`
+ *  is then false, and the app says that the keys are paused. */
+export type MfaState = { required: boolean; verified: boolean; enrolled: boolean | null; paused?: true };
 /** `value` as an MfaState, or null when it is not one (an older server, or no session). */
 export function mfaState(value: unknown): MfaState | null {
   if (!value || typeof value !== "object") return null;
-  const { required, verified, enrolled } = value as Record<string, unknown>;
+  const { required, verified, enrolled, paused } = value as Record<string, unknown>;
   if (typeof required !== "boolean" || typeof verified !== "boolean") return null;
-  return { required, verified, enrolled: typeof enrolled === "boolean" ? enrolled : null };
+  return { required, verified, enrolled: typeof enrolled === "boolean" ? enrolled : null, ...(paused === true ? { paused } : {}) };
 }
 /** Whether the session must still be confirmed with a security key before anything else is shown. */
 export const needsKeyConfirmation = (m: MfaState | null | undefined): boolean => !!m?.required && !m.verified;
+/** Whether the server says the Super Admin's security keys are paused for local development (MfaState `paused`). */
+export const mfaPaused = (m: MfaState | null | undefined): boolean => m?.paused === true;
 
-/** GET /auth/step-up. */
+/** GET /auth/step-up. `paused`: the local development pause is on (MfaState `paused`); every key ceremony is refused. */
 export type StepUpStatus = {
   credentials: { id: string; label: string | null; created_at: string; last_used_at: string | null }[];
   step_up_at: string | null; fresh_until: string | null; fresh: boolean; max_age_seconds: number; available: boolean;
+  paused?: boolean;
 };
 /** POST /auth/step-up: the session that replaces the one the request was sent with. */
 export type StepUpResult = { token: string; expires_at: string; step_up_at: string; fresh_until: string; max_age_seconds: number };

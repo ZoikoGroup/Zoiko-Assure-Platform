@@ -33,7 +33,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..accounts import ORG_ADMIN_ROLE
@@ -47,7 +47,7 @@ from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, AP
                       APPOINTMENT_PENDING, APPOINTMENT_REJECTED, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor,
                       AdminAppointment, AuditEvent, AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant,
                       new_id)
-from ..platform import audit, emit, ensure_utc, sha256_hex
+from ..platform import audit, emit, ensure_utc, lock_record_seq, sha256_hex
 from ..security import Ctx, Requirement, authorize, system_scope
 
 router = APIRouter(prefix="/platform")
@@ -445,7 +445,10 @@ def set_status(tenant_id: str, body: StatusIn, response: Response, idempotency_k
     # reactivated only while it has an active Organisation Admin. Decided under the organisation's admin lock, which
     # every removal of an admin also takes, so a reactivation and a removal run one after the other and each sees the
     # other's result. A refusal writes nothing: no status change, no audit record.
-    t = _lock_admins(ctx, tenant_id) if body.status == "ACTIVE" else _load(ctx, tenant_id)
+    # A suspension takes the same lock first (audit of 14 December 2026, T1-01), so it and a revocation of one of the
+    # organisation's admins run one after the other, as a registration review and a revocation already do; without it
+    # each waited for the other (a deadlock, one of them failed).
+    t = _lock_admins(ctx, tenant_id)
     if t.status == ORG_PENDING_REVIEW:  # decided by the review, never by suspend or reactivate
         raise HTTPException(409, AWAITING_REVIEW)
     if t.status == ORG_REJECTED:
@@ -455,6 +458,11 @@ def set_status(tenant_id: str, body: StatusIn, response: Response, idempotency_k
     if body.status == "ACTIVE" and not _has_active_admin(db, t.tenant_id):
         raise HTTPException(409, NO_ACTIVE_ADMIN)
     prior, t.status = t.status, body.status
+    # The organisation row is written (and so locked) now, before the audit record takes the record-sequence row
+    # (next_record_seq takes it before it writes pending changes): a sign-in holds this row FOR SHARE and then takes the
+    # record sequence (app/auth.py _login). A reactivation took them the other way round, each waited for the other and
+    # PostgreSQL failed one (P0, 16 December 2026). A suspension wrote it first already (_end_organisation_sessions).
+    db.flush()
     revoked = _end_organisation_sessions(db, tenant_id) if body.status == "SUSPENDED" else 0
     audit(db, action="organisation.status_changed", object_type="Tenant", object_id=tenant_id, actor=ctx.actor,
           tenant_id=tenant_id, prior=prior, new=body.status,
@@ -472,16 +480,19 @@ def _end_organisation_sessions(db, tenant_id: str) -> int:
     """End every live session of the organisation's people now; returns how many. The caller has changed the
     organisation's status (suspended or rejected); it is written first, so the organisation row is updated (and so
     locked) before its sessions are read: a sign-in reads it FOR SHARE (app/auth.py tenant_status), so a sign-in
-    either commits first and its session is revoked below, or waits and then sees the new status."""
-    db.flush()
-    now, revoked = datetime.now(timezone.utc), 0
+    either commits first and its session is revoked below, or waits and then sees the new status. Both callers hold
+    the organisation's admin lock (_lock_admins), so a revocation of one of its admins never runs alongside this
+    (T1-01).
+
+    The record sequence is taken next, before any session (app/platform.py lock_record_seq): a member's write in flight
+    holds it and needs its own session to commit. It commits first, or waits here and is then refused: its session is
+    revoked. Every write in the cell queues for that row, so the sessions are revoked in one statement."""
+    lock_record_seq(db)  # writes the changed status first
     ids = [a for (a,) in db.execute(select(Actor.actor_id).where(Actor.tenant_id == tenant_id))]
     with capability(db, "auth"):  # revoked now, while the identity tables are reachable
-        for s in db.execute(select(AuthSession).where(AuthSession.actor_id.in_(ids),
-                                                      AuthSession.revoked_at.is_(None))).scalars():
-            s.revoked_at, revoked = now, revoked + 1
-        db.flush()
-    return revoked
+        return db.execute(update(AuthSession).where(AuthSession.actor_id.in_(ids), AuthSession.revoked_at.is_(None))
+                          .values(revoked_at=datetime.now(timezone.utc))
+                          .execution_options(synchronize_session=False)).rowcount
 
 
 class ReviewIn(BaseModel):
@@ -507,6 +518,7 @@ def review_organisation(tenant_id: str, body: ReviewIn, tasks: BackgroundTasks,
     if approve and not _has_active_admin(db, t.tenant_id):
         raise HTTPException(409, NO_ACTIVE_ADMIN)
     prior, t.status = t.status, ORG_ACTIVE if approve else ORG_REJECTED
+    db.flush()  # the organisation row before the record sequence, as set_status (a sign-in takes them in this order)
     revoked = 0 if approve else _end_organisation_sessions(db, tenant_id)
     audit(db, action="organisation.approved" if approve else "organisation.rejected", object_type="Tenant",
           object_id=tenant_id, actor=ctx.actor, tenant_id=tenant_id, prior=prior, new=t.status,
@@ -693,7 +705,7 @@ def _admin_assignments(db, tenant_id: str, principal_id: str | None = None, *, l
     if principal_id is not None:
         q = q.where(RoleAssignment.principal_id == principal_id)
     if lock:
-        q = q.with_for_update()
+        q = q.with_for_update().execution_options(populate_existing=True)
     return [a for a in db.execute(q.order_by(RoleAssignment.record_seq)).scalars() if is_current(a)]
 
 
@@ -719,7 +731,8 @@ def _keep_an_admin(db, t: Tenant, leaving: str) -> None:
 
 def _lock_admins(ctx: Ctx, tenant_id: str) -> Tenant:
     t = _load(ctx, tenant_id)
-    # Every change that can remove an admin, and every reactivation (ZA-BE02-ZA1), takes this first.
+    # Every change that can remove an admin, every reactivation (ZA-BE02-ZA1) and every suspension (T1-01) takes this
+    # first, before any row lock.
     xact_lock(ctx.db, "organisation-admins", tenant_id)
     # Read again under the lock: a caller that waited sees the status the previous holder committed, not the one it read
     # before waiting (READ COMMITTED: a new statement sees committed rows).
@@ -831,14 +844,19 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
     db = ctx.db
     t = _lock_admins(ctx, tenant_id)
     p = db.get(Actor, principal_id, with_for_update=True)
-    held = _admin_assignments(db, tenant_id, principal_id, lock=True) if p is not None else []
-    if p is None or p.tenant_id != tenant_id or not held:
+    if p is None or p.tenant_id != tenant_id or not _admin_assignments(db, tenant_id, principal_id):
         raise HTTPException(404, "Organisation Admin not found")
     _keep_an_admin(db, t, p.actor_id)
+    # The record sequence, the sessions, then the assignments: the order the commit checks of this person's own request
+    # in flight take them in (app/platform.py lock_record_seq). Their assignments cannot change meanwhile: whatever
+    # grants or closes one locks the person first.
+    revoked = end_sessions(db, p.actor_id)
+    held = _admin_assignments(db, tenant_id, principal_id, lock=True)
+    if not held:  # it expired since it was read above
+        raise HTTPException(404, "Organisation Admin not found")
     for a in held:
         close_assignment(db, a, actor=ctx.actor, reason=reason, authority=list(ctx.authority))
     sync_role_cache(db, p)
-    revoked = end_sessions(db, p.actor_id)
     audit(db, action="organisation.admin_revoked", object_type="Actor", object_id=p.actor_id, actor=ctx.actor,
           tenant_id=tenant_id, prior=ORG_ADMIN_ROLE, new="REVOKED",
           reason=f"{reason} ({revoked} session(s) revoked); session {db.info.get('auth_session_id')}"[:2000])

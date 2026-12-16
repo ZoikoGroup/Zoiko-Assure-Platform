@@ -99,7 +99,7 @@ def test_the_challenge_carries_the_digest_of_the_exact_body_and_says_what_is_con
 
 def test_every_confirmed_action_shows_its_label_and_the_values_it_confirms(client, root):
     from app.security import STEP_UP_ACTIONS, STEP_UP_DISPLAY
-    assert set(STEP_UP_DISPLAY) == set(STEP_UP_ACTIONS) and len(STEP_UP_ACTIONS) == 10
+    assert set(STEP_UP_DISPLAY) == set(STEP_UP_ACTIONS) and len(STEP_UP_ACTIONS) == 11  # T4-11: recovery_request.reject
     for action, (label, shows) in STEP_UP_DISPLAY.items():
         assert label and label[0].isupper(), action
         assert all(name and path for name, path in shows), action

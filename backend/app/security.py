@@ -114,8 +114,8 @@ class Requirement:
 STEP_UP_MAX_AGE_SECONDS = step_up_max_age_seconds()
 
 # Every action a route guard requires a WebAuthn confirmation for -> the request parameter that names its target (or
-# None). Filled by `authorize(step_up=...)` as the routers are imported; POST /auth/step-up/action-options issues
-# challenges for these actions only.
+# None). Filled by `authorize(step_up=...)` (and register_step_up_action) as the routers are imported; POST
+# /auth/step-up/action-options issues challenges for these actions only.
 STEP_UP_ACTIONS: dict[str, str | None] = {}
 # What the person is shown before their key confirms each of those actions: its name in words, and the request-body
 # fields whose values are confirmed, as (label, dotted path) pairs (app/step_up.py action_options). Filled by
@@ -275,19 +275,26 @@ class Ctx:
         staff: none), so an organisation's audit trail shows refusals of its own people. Not inside a SAVEPOINT, whose
         rollback the caller still owns: there the refusal stands unrecorded. If the record cannot be written the
         refusal still stands (IAM-REQ-042: an infrastructure failure never becomes an ALLOW)."""
-        db = self.db
+        db, live = self.db, None
         try:
             if db.in_nested_transaction():
                 log.warning("authorization.denied for actor %s not recorded: refused inside a savepoint", self.actor.actor_id)
             else:
                 db.rollback()
-                db.info.pop("authority", None)  # a refusal record is not the refused action
+                # A refusal record is not the refused action: neither the role nor the session that asked for it has to
+                # be live still when it commits. Checked, a session ended meanwhile (a suspension, a deactivation) would
+                # discard the record of the refusal.
+                db.info.pop("authority", None)
+                live = db.info.pop("revalidate_session", None)
                 audit(db, action="authorization.denied", object_type="Endpoint", object_id=(self.route or "-")[:64],
                       actor=self.actor, tenant_id=self.actor.tenant_id, new=reason_code, reason=message)
                 db.commit()
         except Exception:  # noqa: BLE001 - recording must never turn a refusal into anything else
             log.exception("could not record authorization.denied for actor %s", getattr(self.actor, "actor_id", "?"))
             db.rollback()
+        finally:
+            if live:  # anything else this request might still commit is checked as before
+                db.info["revalidate_session"] = live
         return HTTPException(status, public or message)
 
     def actor_ref(self) -> dict:
@@ -391,45 +398,14 @@ def _route_template(request: Request) -> str:
     return path[:len(path) - len(concrete)] + route.path if path.endswith(concrete) else path
 
 
-@event.listens_for(SessionLocal, "before_commit")
-def _revalidate_session(db: Session) -> None:
-    """IAM-REQ-014/015: a request's writes commit only while the session that authorised them is still live.
-
-    The session row is read again immediately before commit with FOR SHARE (PostgreSQL), so a concurrent logout,
-    password change or organisation suspension either commits first and this commit is refused, or waits until this
-    transaction has committed. Requests authenticated by a session token only; nothing else is affected."""
-    sid = db.info.get("auth_session_id")
-    if sid is None or not db.info.get("revalidate_session"):
-        return
-    row = db.execute(select(AuthSession.revoked_at, AuthSession.expires_at)
-                     .where(AuthSession.session_id == sid).with_for_update(read=True)).first()
-    if row is None or row.revoked_at is not None or ensure_utc(row.expires_at) <= datetime.now(timezone.utc):
-        raise HTTPException(401, "Session is no longer valid; sign in again")
-
-
-@event.listens_for(SessionLocal, "before_commit")
-def _revalidate_authority(db: Session) -> None:
-    """IAM-REQ-014 / IAM-REQ-036: a state change commits only while a role assignment that authorised it is still in
-    force. The assignments are read again immediately before commit with FOR SHARE (PostgreSQL); a revocation takes
-    FOR UPDATE on the same row (app/iam.py), so it either commits first and this commit is refused, or waits for it.
-    Set by `authorize` for state-changing routes of organisation principals (platform roles have no revocation path)."""
-    ids = db.info.get("authority")
-    if not ids:
-        return
-    from .iam import ACTIVE
-    now = datetime.now(timezone.utc)
-    rows = db.execute(select(RoleAssignment.status, RoleAssignment.valid_from, RoleAssignment.valid_to)
-                      .where(RoleAssignment.assignment_id.in_(ids)).with_for_update(read=True)).all()
-    if not any(r.status == ACTIVE and ensure_utc(r.valid_from) <= now
-               and (r.valid_to is None or ensure_utc(r.valid_to) > now) for r in rows):
-        raise HTTPException(403, "The role that authorised this action was revoked or has expired; nothing was saved.")
-
-
 # Accepted confirmations of platform writes (app/step_up.py consume_action_proof), recorded as auth.step_up_action when
 # the request's transaction commits, so the record exists exactly when the action does. Written at commit rather than
 # when the guard accepts the confirmation: every audit record takes the cell's record-sequence row, and taking it
 # before the action's own row locks (e.g. a credential, which sign-in locks first) would invert the lock order that
 # sign-in and deactivation share and let them deadlock.
+# It is the first of the commit checks (they run in the order they are defined): it takes the record-sequence row, which
+# a transaction takes before any session or role assignment (app/platform.py lock_record_seq), and the two checks below
+# lock those. A repeated request that only replays its answer has not taken the row before this point.
 STEP_UP_AUDITS = "step_up_audits"
 
 
@@ -452,6 +428,46 @@ def _record_step_up_confirmations(db: Session) -> None:
         set_tenant_scope(db, tenant)
 
 
+@event.listens_for(SessionLocal, "before_commit")
+def _revalidate_session(db: Session) -> None:
+    """IAM-REQ-014/015: a request's writes commit only while the session that authorised them is still live.
+
+    The session row is read again immediately before commit with FOR SHARE (PostgreSQL), so a concurrent logout,
+    password change or organisation suspension either commits first and this commit is refused, or waits until this
+    transaction has committed. Requests authenticated by a session token only; nothing else is affected.
+
+    Pending changes are written first, so this check and the next take the last locks of the transaction
+    (app/platform.py lock_record_seq): a row written after them could be one that a transaction queued for the record
+    sequence holds, behind a suspension that waits for this very session."""
+    sid = db.info.get("auth_session_id")
+    if sid is None or not db.info.get("revalidate_session"):
+        return
+    db.flush()
+    row = db.execute(select(AuthSession.revoked_at, AuthSession.expires_at)
+                     .where(AuthSession.session_id == sid).with_for_update(read=True)).first()
+    if row is None or row.revoked_at is not None or ensure_utc(row.expires_at) <= datetime.now(timezone.utc):
+        raise HTTPException(401, "Session is no longer valid; sign in again")
+
+
+@event.listens_for(SessionLocal, "before_commit")
+def _revalidate_authority(db: Session) -> None:
+    """IAM-REQ-014 / IAM-REQ-036: a state change commits only while a role assignment that authorised it is still in
+    force. The assignments are read again immediately before commit with FOR SHARE (PostgreSQL); a revocation takes
+    FOR UPDATE on the same row (app/iam.py), so it either commits first and this commit is refused, or waits for it.
+    Set by `authorize` for state-changing routes of organisation principals (platform roles have no revocation path)."""
+    ids = db.info.get("authority")
+    if not ids:
+        return
+    db.flush()  # as _revalidate_session (a request of the development identity header has no session to check)
+    from .iam import ACTIVE
+    now = datetime.now(timezone.utc)
+    rows = db.execute(select(RoleAssignment.status, RoleAssignment.valid_from, RoleAssignment.valid_to)
+                      .where(RoleAssignment.assignment_id.in_(ids)).with_for_update(read=True)).all()
+    if not any(r.status == ACTIVE and ensure_utc(r.valid_from) <= now
+               and (r.valid_to is None or ensure_utc(r.valid_to) > now) for r in rows):
+        raise HTTPException(403, "The role that authorised this action was revoked or has expired; nothing was saved.")
+
+
 @event.listens_for(SessionLocal, "after_rollback")
 def _forget_step_up_confirmations(db: Session) -> None:
     db.info.pop(STEP_UP_AUDITS, None)  # a confirmation of an action that did not happen is not recorded as used
@@ -464,6 +480,23 @@ async def request_body(request: Request) -> bytes:
     """The raw bytes of the request body. FastAPI has already read (and Starlette cached) them before the route's
     dependencies run, so this reads nothing new; used only by the guards of confirmed actions (authorize step_up)."""
     return await request.body()
+
+
+def register_step_up_action(action: str, subject: str | None, label: str | None,
+                            shows: tuple[tuple[str, str], ...] = ()) -> None:
+    """Register `action` as one that needs a WebAuthn confirmation (STEP_UP_ACTIONS, STEP_UP_DISPLAY), so POST
+    /auth/step-up/action-options issues challenges for it. Done by `authorize(step_up=...)`, whose guard then consumes
+    the confirmation; a route that must lock its own row first consumes it itself, with app/step_up.py
+    consume_action_proof (the rejection of a recovery request). `label` is required: what the person confirms."""
+    if not label:
+        raise ValueError(f"step-up action {action!r} needs step_up_label: what the person confirms, in words")
+    if STEP_UP_ACTIONS.get(action, subject) != subject:
+        raise ValueError(f"step-up action {action!r} is registered with another subject parameter")
+    display = (label, tuple(shows))
+    if STEP_UP_DISPLAY.get(action, display) != display:
+        raise ValueError(f"step-up action {action!r} is registered with another display")
+    STEP_UP_ACTIONS[action] = subject
+    STEP_UP_DISPLAY[action] = display
 
 
 def authorize(*permissions: str, human: bool = False, platform: bool = False, entity: EntityOf | None = None,
@@ -485,15 +518,7 @@ def authorize(*permissions: str, human: bool = False, platform: bool = False, en
     if (step_up_label or step_up_shows) and not step_up:
         raise ValueError("authorize(step_up_label=/step_up_shows=) needs the action name in step_up")
     if step_up:
-        if not step_up_label:
-            raise ValueError(f"step-up action {step_up!r} needs step_up_label: what the person confirms, in words")
-        if STEP_UP_ACTIONS.get(step_up, step_up_subject) != step_up_subject:
-            raise ValueError(f"step-up action {step_up!r} is registered with another subject parameter")
-        display = (step_up_label, tuple(step_up_shows))
-        if STEP_UP_DISPLAY.get(step_up, display) != display:
-            raise ValueError(f"step-up action {step_up!r} is registered with another display")
-        STEP_UP_ACTIONS[step_up] = step_up_subject
-        STEP_UP_DISPLAY[step_up] = display
+        register_step_up_action(step_up, step_up_subject, step_up_label, step_up_shows)
     req = Requirement(tuple(permissions), human, platform, step_up=bool(step_up), step_up_action=step_up,
                       step_up_subject=step_up_subject)
 

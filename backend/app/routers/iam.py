@@ -18,7 +18,7 @@ from sqlalchemy import select
 from .. import iam
 from ..db import capability
 from ..models import ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, Actor, AuthSession, RoleAssignment, RoleAssignmentEvent
-from ..platform import audit, ensure_utc, to_dict
+from ..platform import audit, ensure_utc, lock_record_seq, to_dict
 from ..security import ROLE_PERMISSIONS, Ctx, Requirement, authenticated, authorize
 
 router = APIRouter()
@@ -209,7 +209,7 @@ def revoke_session(session_id: str, body: SessionRevokeIn, ctx: Ctx = Depends(au
     The session making this request is ended with POST /auth/logout instead."""
     db = ctx.db
     with capability(db, "auth"):
-        s = db.get(AuthSession, session_id, with_for_update=True)
+        s = db.get(AuthSession, session_id)  # whose it is, which never changes; locked and read again below
         owner_id = s.actor_id if s is not None else None
     own = owner_id == ctx.actor.actor_id
     if not own:
@@ -225,8 +225,13 @@ def revoke_session(session_id: str, body: SessionRevokeIn, ctx: Ctx = Depends(au
         owner = ctx.actor
     if session_id == db.info.get("auth_session_id"):
         raise HTTPException(409, "This is the session you are using; sign out to end it.")
+    # The record sequence, then the session (app/platform.py lock_record_seq): a write in flight on this session may hold
+    # the first and need the second to commit. It commits, or waits and is refused.
+    lock_record_seq(db)
+    with capability(db, "auth"):
+        s = db.get(AuthSession, session_id, with_for_update=True, populate_existing=True)
     now = datetime.now(timezone.utc)
-    if s.revoked_at is not None or ensure_utc(s.expires_at) <= now:
+    if s is None or s.revoked_at is not None or ensure_utc(s.expires_at) <= now:
         raise HTTPException(409, "This session has already ended.")
     with capability(db, "auth"):
         s.revoked_at = now
