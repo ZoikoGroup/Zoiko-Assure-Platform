@@ -25,7 +25,7 @@ import pytest
 from sqlalchemy import select, text
 
 from test_account_lifecycle import _audit, _live, _member, _org, _owner_assignments, _token, _wait_until_blocked
-from platform_helpers import super_admin
+from platform_helpers import proof, super_admin
 from test_authorization import denials
 from test_step_up_webauthn import (SoftKey, _actions, _code, _enrol, _failures, _keys, _options, _revoke, _session_of,
                                    _step_up, _super_admin, pg, relying_party)  # noqa: F401 - fixtures
@@ -210,11 +210,13 @@ def test_s4_an_expired_code_is_refused_at_options_and_at_registration(client):
 def test_s5_a_code_is_used_once_and_a_revoked_code_never(client, capsys):
     from app.enrolment import _main
     sa = _super_admin(client)
-    code, spare = _code(sa), _code(sa)  # two first-key codes issued while the account had no key
+    # Two first-key codes issued while the account had no key: only the later one works (A7, 16 December 2026: a new
+    # code supersedes every earlier unused one of the principal and purpose).
+    spare, code = _code(sa), _code(sa)
     _enrol_with(client, sa, code)
     r = _first_key_options(client, sa, code)  # again, now that it is spent
     assert (r.status_code, _error(r)) == (400, "ENROLMENT_CODE_INVALID")
-    o = client.post(OPTIONS, headers=sa["headers"]).json()  # the unused one cannot add a second key
+    o = client.post(OPTIONS, headers=sa["headers"]).json()  # the unused, superseded one cannot add a second key
     r = _register(client, sa, o, SoftKey(), enrolment_code=spare)
     assert (r.status_code, _error(r)) == (400, "ENROLMENT_CODE_INVALID") and len(_keys(sa["id"])) == 1
     other = _super_admin(client)
@@ -224,7 +226,7 @@ def test_s5_a_code_is_used_once_and_a_revoked_code_never(client, capsys):
                   "wrong address"]) == 0
     assert _error(_first_key_options(client, other, code)) == "ENROLMENT_CODE_INVALID"
     assert _main(["revoke", "--code-id", row.code_id, "--issued-by", "Alice Operator", "--reason", "Again"]) == 2
-    assert _failures(sa["id"], "auth.mfa_enrolment_failed") == ["CODE_ALREADY_USED", "CODE_NOT_APPLICABLE"]
+    assert _failures(sa["id"], "auth.mfa_enrolment_failed") == ["CODE_ALREADY_USED", "CODE_SUPERSEDED"]
     assert _failures(other["id"], "auth.mfa_enrolment_failed") == ["CODE_REVOKED"]
     assert _audit("auth.enrolment_code_revoked", other["id"])[0][4].startswith(f"code {row.code_id}; revoked by Alice")
 
@@ -431,9 +433,12 @@ def test_s9_recovery_is_for_a_lost_key_and_a_request_is_decided_once(client):
     assert (r.status_code, _error(r)) == (409, "NO_KEY_TO_RECOVER")  # a first key comes from the operator (D1)
     victim = _super_admin(client)
     _enrol(client, victim)
-    approver, _ = _approver(client)
+    approver, approver_key = _approver(client)
     req = client.post(RECOVERY, headers=victim["headers"], json={"reason": "Lost it"}).json()
-    r = client.post(f"{RECOVERY}/{req['request_id']}/reject", headers=approver["headers"],
+    # T4-11: confirmed with the rejecting Super Admin's own key (tests/test_recovery_rejection_confirmation.py)
+    x = proof(client, approver, "recovery_request.reject", req["request_id"], approver_key,
+              json={"reason": "Could not confirm identity"})
+    r = client.post(f"{RECOVERY}/{req['request_id']}/reject", headers={**approver["headers"], "X-Step-Up": x},
                     json={"reason": "Could not confirm identity"})
     assert r.status_code == 200 and r.json()["status"] == "REJECTED"
     o = client.post(f"{RECOVERY}/{req['request_id']}/approval/options", headers=approver["headers"])

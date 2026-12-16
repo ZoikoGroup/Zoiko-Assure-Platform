@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/lib/actor";
 import { organisationSearch } from "@/lib/platformAdmin";
+import { mfaPaused } from "@/lib/webauthn";
+import { Alert } from "./ds";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import { PLANES } from "./ds/Plane";
 import { jumpTargets, navFor, routeMeta } from "./nav";
@@ -116,7 +118,7 @@ const SCOPE_TITLE = "Zoiko platform administration. You belong to no customer or
 
 export function PlatformFrame({ path, synthetic, collapsed = false, onToggle, children }:
   { path: string; synthetic: boolean; collapsed?: boolean; onToggle?: () => void; children: ReactNode }) {
-  const { me } = useAuth();
+  const { me, mfa } = useAuth();
   const [mobile, setMobile] = useState(false);
   useEffect(() => setMobile(false), [path]);
   // The sidebar is navy in both themes, so it keeps the palette it is drawn with (the light theme's), as the
@@ -133,6 +135,17 @@ export function PlatformFrame({ path, synthetic, collapsed = false, onToggle, ch
       </Drawer>
       <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ${collapsed ? "lg:pl-16" : "lg:pl-[220px]"}`}>
         <PlatformHeader path={path} synthetic={synthetic} onMenu={() => setMobile(true)} />
+        {/* TEMPORARY: the server reports the local-development pause of security keys (backend app/mfa_pause.py), so it
+            is never mistaken for the protected state. Absent everywhere else. */}
+        {mfaPaused(mfa) && (
+          <div className="mx-auto w-full max-w-[1440px] px-4 pt-4 sm:px-6">
+            <Alert tone="warning" live="polite" title="Security keys are paused (local development only)">
+              Your sign-in and platform changes are not being confirmed with a security key on this machine
+              (ZA_DEV_PAUSE_SUPER_ADMIN_MFA=1). Each change is still recorded in the audit trail. Turn the pause off and
+              restart the API to restore security-key protection.
+            </Alert>
+          </div>
+        )}
         {/* The shared organisation-registry snapshot (SA4 · FE-04): one per signed-in account, kept across Super Admin pages. */}
         <main id="main" key={me?.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6">
           <RegistrySnapshotProvider>{children}</RegistrySnapshotProvider>

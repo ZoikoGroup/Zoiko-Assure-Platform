@@ -1270,15 +1270,54 @@ def fact_input_problems(facts: Any, fact_defs: dict) -> list[dict]:
     return out
 
 
+def _shown(value: Any, limit: int = 80) -> str:
+    """repr(value) for a problem message, cut to `limit` characters: a message never repeats a large input whole."""
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
+
+
+def vector_id_problems(vectors: list) -> list[list[dict]]:
+    """The vector_id problems of each vector of one golden-vector set, in order (T2-02; ZA-RUL-001 §13 GoldenVector
+    "vector_id: Stable ID; regression defects keep permanent vectors"). Checked as the engine checks its other stable
+    identifiers: a non-empty string, as a decision-table row_id (§07 "Stable row_id"; _ast_table_issues), and used by no
+    earlier vector of the set, as a node_id within one AST (validate: "Duplicate node_id"). IDs are compared exactly as
+    written; no format, character set, length limit, case folding or trimming is applied, because §13 specifies none. A
+    vector that is not an object has no ID to check (vector_input_problems reports it); an invalid ID never takes a
+    place, so a later vector is not a duplicate of an empty one. Every problem is RUL_SCHEMA_INVALID on field vector_id
+    (§18 "Draft does not conform to RuleSchemaVersion"). Pure: reads nothing else and changes nothing."""
+    def p(msg):
+        return {"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "field": "vector_id", "message": msg}
+    out: list[list[dict]] = []
+    seen: set[str] = set()
+    for vec in vectors:
+        found: list[dict] = []
+        if isinstance(vec, dict):
+            vid = vec.get("vector_id")
+            if "vector_id" not in vec:
+                found.append(p("vector_id is required: every golden vector has a stable ID (ZA-RUL-001 §13)."))
+            elif not (isinstance(vid, str) and vid.strip()):
+                found.append(p("vector_id must be a non-empty string: every golden vector has a stable ID "
+                               f"(ZA-RUL-001 §13); got {_shown(vid)}."))
+            elif vid in seen:
+                found.append(p(f"Duplicate vector_id {_shown(vid)}: each golden vector of a rule has its own stable ID "
+                               "(ZA-RUL-001 §13)."))
+            else:
+                seen.add(vid)
+        out.append(found)
+    return out
+
+
 def run_golden_vectors(ast: dict, vectors: list[dict], fact_defs: dict, sets: dict) -> dict:
     """Execute reviewed golden vectors against exact AST (RUL-REQ-017). A vector whose input is malformed
-    (vector_input_problems) is a failed result carrying its first §18 code and every problem, never evaluated."""
+    (vector_input_problems) or whose vector_id is missing, not a non-empty string or used by an earlier vector of the set
+    (vector_id_problems, T2-02) is a failed result carrying its first §18 code and every problem, never evaluated."""
     ftypes = {k: v["data_type"] for k, v in fact_defs.items()}
     results = []
     if not isinstance(vectors, list):
         vectors = [vectors]
-    for vec in vectors:
-        problems = vector_input_problems(vec, fact_defs)
+    id_problems = vector_id_problems(vectors)
+    for vec, own_id_problems in zip(vectors, id_problems):
+        problems = own_id_problems + vector_input_problems(vec, fact_defs)
         if problems:
             results.append({"vector_id": vec.get("vector_id") if isinstance(vec, dict) else None, "passed": False,
                             "error": problems[0]["code"], "message": problems[0]["message"], "issues": problems})

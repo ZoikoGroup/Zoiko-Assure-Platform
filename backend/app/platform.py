@@ -67,6 +67,28 @@ def next_record_seq(db: Session) -> int:
     return db.execute(select(RecordSequence.current_seq).where(RecordSequence.cell_id == CELL_ID)).scalar_one()
 
 
+def lock_record_seq(db: Session) -> None:
+    """Take the cell's record-sequence row now and hold it until this transaction ends, without using a number: the
+    audit record or event written later still takes its own (``next_record_seq``). Nothing to wait for if this
+    transaction already holds it.
+
+    The lock order of every transaction that locks a session or a role assignment (P0, 15 December 2026):
+
+      1. the organisation's admin lock, the person, their credential, the organisation (and a security-key challenge,
+         key or code);
+      2. this row;
+      3. a person's sessions, then that person's role assignments.
+
+    An ordinary write has no choice about 2 and 3: its audit record takes this row, and its session and role are checked
+    again as it commits (app/security.py ``_revalidate_session``, ``_revalidate_authority``). So whatever ends sessions
+    or closes roles calls this before it locks one. The other way round, each waits for the other: PostgreSQL fails one
+    of them, sometimes another organisation's write that was only queued for this row.
+
+    Pending changes are written first, so the rows of step 1 they touch are locked before this one."""
+    db.flush()
+    db.execute(select(RecordSequence.cell_id).where(RecordSequence.cell_id == CELL_ID).with_for_update())
+
+
 def current_watermark(db: Session) -> dict:
     row = db.get(RecordSequence, CELL_ID)
     return {"cell_id": CELL_ID, "record_seq": row.current_seq if row else 0,

@@ -492,6 +492,21 @@ jobs:
           --require test_enrolment_security=27
           --require test_removed_admin_access=1
           --require test_platform_registry_retry=22
+          --require test_admin_removal_suspension_concurrency=14
+          --require test_lock_order_concurrency=169
+          --require test_account_email_lock_order=66
+          --require test_organisation_status_sign_in_lock_order=24
+          --require test_evidence_ledger_lock_order=15
+          --require test_organisation_suspension_sign_in_race=16
+          --require test_account_deactivation_sign_in_race=25
+          --require test_admin_enrolment_deactivation_race=9
+          --require test_auth_abuse_controls=5
+          --require test_enrolment_code_lifecycle=10
+          --require test_recovery_rejection_confirmation=19
+          --require test_golden_vector_id_validation=47
+          --require test_creation_idempotency=48
+          --require test_team_access_role_administration=12
+          --require test_control_obligation_lookup=10
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"

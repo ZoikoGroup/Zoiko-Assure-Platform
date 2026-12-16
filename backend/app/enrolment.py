@@ -16,6 +16,8 @@ below is a named constant that a ratified decision changes, each pinned by a tes
   enrols a new key, revokes every earlier key of the principal and ends its other sessions.
 * A code is 160 random bits: 32 characters of RFC 4648 base32, shown once in groups of four. Only the SHA-256 of its
   canonical form is stored. Codes never appear in audit records, logs or any later response.
+* Only the latest code of a principal and purpose works (A7 of the CTO response of 14 December 2026): issuing one
+  supersedes every earlier unused one, in a transaction serialised on the principal's enrolment lock (issue_code).
 
 Operator command (run where the deployment runs migrations, with DATABASE_ADMIN_URL):
 
@@ -37,12 +39,13 @@ import secrets
 import sys
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 if __name__ == "__main__":  # an operator tool, as app.migrate: backend/.env may supply DATABASE_ADMIN_URL. Must run
     os.environ.setdefault("ZA_ADMIN_TOOL", "1")  # before app.db is first imported (by .models, below).
 
+from .engines.locks import xact_lock  # noqa: E402
 from .models import ACCOUNT_ACTIVE, Actor, AuthEnrolmentCode, AuthWebauthnCredential  # noqa: E402
 from .platform import audit, ensure_utc  # noqa: E402
 
@@ -88,6 +91,22 @@ def active_keys(db: Session, actor_id: str) -> list[AuthWebauthnCredential]:
         .order_by(AuthWebauthnCredential.created_at, AuthWebauthnCredential.id)).scalars())
 
 
+def superseded(db: Session, row: AuthEnrolmentCode) -> bool:
+    """Whether a later code has been issued to the same principal for the same purpose: only the latest one works (A7:
+    issuing a code invalidates every earlier unused code of that principal and purpose). Derived from the later row,
+    which the same serialised issuance inserts; the runtime role may not write revoked_at (migration 0017).
+
+    "Later" is issuance order: issue_code gives each code a created_at strictly after every earlier code of the principal
+    and purpose, whatever the issuing host's clock says, so the last committed issuance is the only latest code. Equal
+    created_at values (possible only for codes issued before 16 December 2026) are ordered by code_id, so at most one
+    code is ever the latest."""
+    return db.execute(select(AuthEnrolmentCode.code_id).where(
+        AuthEnrolmentCode.actor_id == row.actor_id, AuthEnrolmentCode.purpose == row.purpose,
+        or_(AuthEnrolmentCode.created_at > row.created_at,
+            and_(AuthEnrolmentCode.created_at == row.created_at, AuthEnrolmentCode.code_id > row.code_id)))
+        .limit(1)).first() is not None
+
+
 def platform_human(actor: Actor | None) -> str | None:
     """Why `actor` cannot hold a platform security key, or None if it can."""
     if actor is None:
@@ -115,6 +134,11 @@ def issue_code(db: Session, *, actor: Actor, purpose: str, issued_by: str, reaso
         raise EnrolmentError("a reason of 3 to 500 characters is required")
     if not 2 <= len(issued_by) <= 300:
         raise EnrolmentError("the issuer must be named")
+    # A7 (CTO response of 14 December 2026; implementation authorised by the task brief of 16 December): a code is
+    # issued, and every earlier unused code of the principal and purpose stops working, in one serialised transaction.
+    # The principal's enrolment lock is the one key enrolment takes before it reads a code (app/step_up.py), so issuing
+    # and redeeming one person's codes run one after the other, and a later code is always the later-committed one.
+    xact_lock(db, "webauthn-enrolment", actor.actor_id)
     keys = active_keys(db, actor.actor_id)
     if purpose == FIRST_KEY and keys:
         raise EnrolmentError("the account already has a security key: a further key is added with that key, and a "
@@ -122,16 +146,28 @@ def issue_code(db: Session, *, actor: Actor, purpose: str, issued_by: str, reaso
     if purpose == RECOVERY and not keys:
         raise EnrolmentError("the account has no security key to recover: issue a first-key code instead")
     now = _now()
+    replaced = [c.code_id for c in db.execute(select(AuthEnrolmentCode).where(
+        AuthEnrolmentCode.actor_id == actor.actor_id, AuthEnrolmentCode.purpose == purpose,
+        AuthEnrolmentCode.used_at.is_(None), AuthEnrolmentCode.revoked_at.is_(None))
+        .order_by(AuthEnrolmentCode.created_at)).scalars()
+        if ensure_utc(c.expires_at) > now and not superseded(db, c)]
+    # Issuance order, not wall-clock order: strictly after the latest earlier code of the principal and purpose. Under the
+    # lock above every earlier issuance has committed and is visible here, so this holds even when this host's clock reads
+    # the same instant as the previous issuance's, or an earlier one (a clock step back, or another host's clock).
+    latest = db.execute(select(func.max(AuthEnrolmentCode.created_at)).where(
+        AuthEnrolmentCode.actor_id == actor.actor_id, AuthEnrolmentCode.purpose == purpose)).scalar()
+    created = now if latest is None or ensure_utc(latest) < now else ensure_utc(latest) + timedelta(microseconds=1)
     code = new_code()
     row = AuthEnrolmentCode(actor_id=actor.actor_id, purpose=purpose, code_hash=code_hash(code), issued_by=issued_by,
                             issuer_actor_id=issuer.actor_id if issuer else None, request_id=request_id, reason=reason,
-                            created_at=now, expires_at=now + timedelta(minutes=minutes))
+                            created_at=created, expires_at=created + timedelta(minutes=minutes))
     db.add(row)
     db.flush()
     audit(db, action="auth.emergency_recovery_code_issued" if emergency else "auth.enrolment_code_issued",
           object_type="Actor", object_id=actor.actor_id, actor=issuer, tenant_id=None, new=purpose,
           reason=(f"code {row.code_id}; issued by {issued_by}; valid {minutes} minutes"
-                  + (f"; request {request_id}" if request_id else "") + f"; {reason}")[:2000])
+                  + (f"; request {request_id}" if request_id else "") + f"; {reason}"
+                  + (f"; supersedes code {', '.join(replaced)}" if replaced else ""))[:2000])
     return code, row
 
 
@@ -149,6 +185,8 @@ def take_code(db: Session, *, actor_id: str, text: object, has_keys: bool) -> tu
         return None, "CODE_REVOKED"
     if row.used_at is not None:
         return None, "CODE_ALREADY_USED"
+    if superseded(db, row):  # a later code was issued to this principal for this purpose (A7)
+        return None, "CODE_SUPERSEDED"
     if ensure_utc(row.expires_at) <= _now():
         return None, "CODE_EXPIRED"
     if row.purpose == FIRST_KEY and has_keys:
@@ -179,7 +217,8 @@ def platform_accounts(db: Session) -> list[dict]:
     for a in db.execute(select(Actor).where(Actor.tenant_id.is_(None), Actor.actor_type == "HUMAN")
                         .order_by(func.lower(Actor.email))).scalars():
         live = [c for c in db.execute(select(AuthEnrolmentCode).where(AuthEnrolmentCode.actor_id == a.actor_id))
-                .scalars() if c.used_at is None and c.revoked_at is None and ensure_utc(c.expires_at) > now]
+                .scalars() if c.used_at is None and c.revoked_at is None and ensure_utc(c.expires_at) > now
+                and not superseded(db, c)]
         out.append({"actor_id": a.actor_id, "email": a.email, "status": a.status,
                     "roles": sorted({g.role_code for g in active_assignments(db, a)}),
                     "keys": len(active_keys(db, a.actor_id)), "live_codes": [(c.code_id, c.purpose) for c in live]})

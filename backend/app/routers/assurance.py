@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select
 
 from ..engines import assurance as asr
 from ..db import CELL_ID
-from ..engines import catalog, decision_history, governance, satisfaction, selection, test_results
+from ..engines import catalog, decision_history, governance, idempotency, satisfaction, selection, test_results
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       Compensation, RuleVersion,
                       CompensationEvent, ControlDefinition, ControlEvaluation, ControlImplementation, ControlTestPolicy,
@@ -469,14 +469,54 @@ def _snapshot_watermark(record_cutoff_seq: int) -> dict:
     return {"cell_id": CELL_ID, "record_seq": record_cutoff_seq}
 
 
+# T2-04: an optional Idempotency-Key on the four creations of this router that had none (snapshot, exception,
+# compensation, occurrence), with the semantics POST /test-runs, attestation, evaluation and evidence-conflict opening
+# already use (engines/idempotency.py; ZA-API-001 §08, API-REQ-005, APP-REQ-016): the request as the action reads it
+# (instants in UTC) is bound to the key in the organisation's scope; the same key and request return the record the
+# first request created and write nothing; the key with another request is 409 idempotency_conflict and writes
+# nothing; a concurrent duplicate waits for the first; the key is recorded in the creation's own transaction, so a
+# failed attempt leaves nothing and its retry creates the record. Each route checks what does not depend on later
+# records first, then the key, and only then the checks and locks of the creation itself: a retry is answered from
+# the key before anything its own first attempt changed could refuse it (a compensation's expression version, an
+# obligation's closure), and the key's lock is the first lock the creation takes. Without a key nothing changes
+# (whether one is required, API-REQ-004, is not decided). One operation class per route:
+SNAPSHOT_OPERATION = "assurance_snapshot.create"
+EXCEPTION_OPERATION = "exception.request"
+COMPENSATION_OPERATION = "compensation.propose"
+OCCURRENCE_OPERATION = "occurrence.schedule"
+
+
+def _utc(instant: datetime | None) -> str | None:
+    """An instant of a request as the action reads it (ensure_utc), for the request a key is bound to: the same instant
+    written with another offset is the same request."""
+    return None if instant is None else ensure_utc(instant).isoformat()
+
+
+def _snapshot_view(s: AssuranceSnapshot) -> dict:
+    """A stored snapshot as GET /snapshots/{id} returns it, with the record watermark it was computed at."""
+    return {**to_dict(s), "record_watermark": _snapshot_watermark(s.record_cutoff_seq)}
+
+
 @router.post("/obligations/{lineage}/snapshots")
-def create_snapshot(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize("request_evaluation", "package"))):
+def create_snapshot(lineage: str, body: PeriodIn, ctx: Ctx = Depends(authorize("request_evaluation", "package")),
+                    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    """With an ``Idempotency-Key`` (T2-04, above) a retry returns the snapshot the first request stored, as GET
+    /snapshots/{id} returns it (the stored, immutable record: the first answer's computed explanation fields are not
+    stored), never a second snapshot, even after the record watermark moved."""
     # A persisted snapshot is an assurance record and can open issues; read-only roles may only preview.
     _require_known_cutoff(ctx.db, body.record_cutoff_seq)
     persp = body.perspective if body.record_cutoff_seq is None else "AS_KNOWN_THEN"
+    request = {"obligation_lineage_id": lineage, "period_from": _utc(body.period_from),
+               "period_to": _utc(body.period_to), "record_cutoff_seq": body.record_cutoff_seq, "perspective": persp}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=SNAPSHOT_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        return _snapshot_view(ctx.scoped(ctx.db.get(AssuranceSnapshot, done), "snapshot"))
     r = asr.compute_snapshot(ctx.db, tenant_id=ctx.tenant, obligation_lineage_id=lineage, period_from=body.period_from,
                              period_to=body.period_to, record_cutoff_seq=body.record_cutoff_seq, perspective=persp,
                              actor_id=ctx.actor.actor_id)
+    idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=SNAPSHOT_OPERATION, key=idempotency_key,
+                         request=request, result_ref=r["snapshot_id"])
     ctx.db.commit()
     return utc_instants({**r, "record_watermark": _snapshot_watermark(r["record_cutoff_seq"])})
 
@@ -549,8 +589,7 @@ def historical_comparison(lineage: str, body: ComparisonIn,
 
 @router.get("/snapshots/{snapshot_id}")
 def get_snapshot(snapshot_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, entity=SNAPSHOT))):
-    s = ctx.scoped(ctx.db.get(AssuranceSnapshot, snapshot_id), "snapshot")
-    return {**to_dict(s), "record_watermark": _snapshot_watermark(s.record_cutoff_seq)}
+    return _snapshot_view(ctx.scoped(ctx.db.get(AssuranceSnapshot, snapshot_id), "snapshot"))
 
 
 @router.get("/snapshots/{snapshot_id}/reproduce")
@@ -588,11 +627,21 @@ class OccIn(BaseModel):
 
 
 @router.post("/obligations/{lineage}/occurrences")
-def add_occurrence(lineage: str, body: OccIn, ctx: Ctx = Depends(authorize("manage_controls", "manage_facts"))):
+def add_occurrence(lineage: str, body: OccIn, ctx: Ctx = Depends(authorize("manage_controls", "manage_facts")),
+                   idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    """With an ``Idempotency-Key`` (T2-04, above) a retry returns the occurrence the first request scheduled, as it is
+    now, before the obligation's closure is checked again."""
     _current_obl(ctx.db, ctx.tenant, lineage)
+    request = {"obligation_lineage_id": lineage, "window_from": _utc(body.window_from), "due_at": _utc(body.due_at)}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=OCCURRENCE_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        return to_dict(ctx.scoped(ctx.db.get(ObligationOccurrence, done), "occurrence"))
     o, _ = governance.schedule_occurrence(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id,
                                           obligation_lineage_id=lineage, window_from=body.window_from,
                                           due_at=body.due_at)
+    idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=OCCURRENCE_OPERATION, key=idempotency_key,
+                         request=request, result_ref=o.occurrence_id)
     ctx.db.commit()
     return to_dict(o)
 
@@ -742,6 +791,58 @@ def control_state(ci_id: str, window_from: Instant | None = None, window_to: Ins
                                 "perspective": "AS_OF_RECORD_SEQ" if as_of_record_seq is not None else "CURRENT"}}
     ctx.db.rollback()  # read-only: nothing this request derived is kept
     return utc_instants(out)
+
+
+@router.get("/controls/{ci_id}/obligations")
+def control_obligations(ci_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, entity=CONTROL))):
+    """T2-10: the obligations a control implementation serves, the reverse of the obligation dossier's control trace
+    (GET /obligations/{lineage}: ``expression_versions[].control_mappings`` and ``controls``). Read-only.
+
+    A control is reached like GET /controls/{ci_id}: one of this organisation's implementations, readable organisation-
+    wide or by a role scoped to its legal entity; anything else, unknown or another organisation's, is 404 "control not
+    found". The obligations are those whose CONTROL leaves map to it (engines/satisfaction.py control_obligation_links:
+    an exact binding, or a selector of its control key held in the obligation's subject scope), each once, as its
+    current revision with its identifiers, applicability lineage (determination and attestation) and definition, the
+    mappings that link it, and ``current_resolution``: the implementation the dossier's forward trace resolves this
+    control key to for the obligation now (the same _resolve_impl call, valid-time window and record watermark; both
+    echoed), so ``is_this_control`` is true exactly when the obligation's dossier lists this control. An obligation is
+    listed only when the caller may read it (DOSSIER_READ for its legal entity, as GET /obligations/{lineage} decides):
+    a role scoped to one legal entity never sees another entity's obligation through a control. No link: an empty list.
+    Record order (record_from_seq, then revision ID), as the register; no pagination, as the register and the control
+    list."""
+    db = ctx.db
+    ci = ctx.scoped(db.get(ControlImplementation, ci_id), "control")
+    cd = db.get(ControlDefinition, ci.control_definition_id)
+    # The dossier's current perspective: the watermark read once, controls resolved for the last day at it.
+    now_seq = current_watermark(db)["record_seq"]
+    now = datetime.now(timezone.utc)
+    window = (now - timedelta(days=1), now)
+    readable = set(DOSSIER_READ)
+    out = []
+    for o, subject, mappings in satisfaction.control_obligation_links(db, ctx.tenant, ci):
+        if not readable & ctx.perms(o.entity_id):  # what GET /obligations/{lineage} would refuse is never listed
+            continue
+        od = db.get(ObligationDefinition, o.obligation_definition_id)
+        # As the dossier: only a key the obligation's versions carry is resolved (an exact leaf naming this control
+        # under another key does not make the dossier list it).
+        keys = set().union(*(asr._control_keys(e.ast) for e in satisfaction.versions(db, ctx.tenant, o.lineage_id)))
+        resolved = asr._resolve_impl(db, ctx.tenant, cd.key, subject, *window, now_seq) \
+            if subject is not None and cd is not None and cd.key in keys else None
+        out.append({**to_dict(o),
+                    "definition": ({"key": od.key, "title": od.title, "coverage_mode": od.coverage_mode} if od else
+                                   _missing("obligation_definition_id", o.obligation_definition_id, "key", "title",
+                                            "coverage_mode")),
+                    "subject": to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name"),
+                    "mappings": mappings,
+                    "current_resolution": {
+                        "control_implementation_id": resolved.control_implementation_id if resolved else None,
+                        "is_this_control": resolved is not None and resolved.control_implementation_id == ci_id}})
+    return utc_instants({
+        "control": {"control_implementation_id": ci.control_implementation_id, "control_key": cd.key if cd else None,
+                    "title": cd.title if cd else None, "subject_id": ci.subject_id, "entity_id": ci.entity_id},
+        "obligations": out,
+        "record_watermark": {"cell_id": CELL_ID, "record_seq": now_seq, "perspective": "CURRENT"},
+        "controls_valid_time": list(window)})
 
 
 @router.get("/control-evaluations/{control_evaluation_id}")
@@ -979,7 +1080,10 @@ def list_exceptions(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
 
 
 @router.post("/exceptions")
-def create_exception(body: ExceptionIn, ctx: Ctx = Depends(authorize("request_exception"))):
+def create_exception(body: ExceptionIn, ctx: Ctx = Depends(authorize("request_exception")),
+                     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    """With an ``Idempotency-Key`` (T2-04, above) a retry returns the exception the first request created, as it is
+    now (it may have been decided since)."""
     if ensure_utc(body.valid_to) <= ensure_utc(body.valid_from):
         raise HTTPException(422, "Exception must be time-bounded")
     # The target must be one of this organisation's obligations or control implementations.
@@ -994,9 +1098,17 @@ def create_exception(body: ExceptionIn, ctx: Ctx = Depends(authorize("request_ex
     # written. The reason is stored as given (whether to trim it is not decided; the issue routes store it trimmed).
     if not body.reason.strip():
         raise HTTPException(422, {"error": "REASON_REQUIRED", "message": "A reason is required."})
+    request = {"target_type": body.target_type, "target_id": body.target_id, "reason": body.reason,
+               "valid_from": _utc(body.valid_from), "valid_to": _utc(body.valid_to)}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=EXCEPTION_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        return to_dict(ctx.scoped(ctx.db.get(ExceptionRecord, done), "exception"))
     x, _ = governance.request_exception(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id,
                                         target_type=body.target_type, target_id=body.target_id,
                                         reason=body.reason, valid_from=body.valid_from, valid_to=body.valid_to)
+    idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=EXCEPTION_OPERATION, key=idempotency_key,
+                         request=request, result_ref=x.exception_id)
     ctx.db.commit()
     return to_dict(x)
 
@@ -1041,10 +1153,21 @@ class CompIn(BaseModel):
 
 
 @router.post("/compensations")
-def propose_compensation(body: CompIn, ctx: Ctx = Depends(authorize("request_exception"))):
+def propose_compensation(body: CompIn, ctx: Ctx = Depends(authorize("request_exception")),
+                         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    """With an ``Idempotency-Key`` (T2-04, above) a retry returns the compensation the first request proposed, as it is
+    now, before the proposal is checked against the expression version in force (which its own approval changes)."""
     _current_obl(ctx.db, ctx.tenant, body.obligation_lineage_id)
     if len(body.equivalence_rationale.strip()) < 20:
         raise HTTPException(422, "Equivalence rationale required")
+    request = {"obligation_lineage_id": body.obligation_lineage_id, "primary_control_key": body.primary_control_key,
+               "compensating_control_keys": body.compensating_control_keys,
+               "equivalence_rationale": body.equivalence_rationale, "valid_from": _utc(body.valid_from),
+               "valid_to": _utc(body.valid_to)}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=COMPENSATION_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        return to_dict(ctx.scoped(ctx.db.get(Compensation, done), "compensation"))
     kids = [{"node_type": "CONTROL", "node_id": f"comp_{k}", "control_key": k} for k in body.compensating_control_keys]
     expr = kids[0] if len(kids) == 1 else {"node_type": "ALL", "node_id": "comp_all", "children": kids}
     c, _ = governance.propose_compensation(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id,
@@ -1052,6 +1175,8 @@ def propose_compensation(body: CompIn, ctx: Ctx = Depends(authorize("request_exc
                                            primary_control_key=body.primary_control_key, compensating_expression=expr,
                                            equivalence_rationale=body.equivalence_rationale, valid_from=body.valid_from,
                                            valid_to=body.valid_to)
+    idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=COMPENSATION_OPERATION, key=idempotency_key,
+                         request=request, result_ref=c.compensation_id)
     ctx.db.commit()
     return to_dict(c)
 

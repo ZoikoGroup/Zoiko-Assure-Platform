@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import mfa_pause
 from .db import capability, get_db, set_principal, set_system_scope, set_tenant_scope
 from .models import (ACCOUNT_ACTIVE, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor, AuthCredential, AuthIdentity,
                      AuthSession, Tenant)
@@ -164,14 +165,25 @@ def bearer(authorization: str | None) -> str | None:
 MFA_PERMISSIONS = frozenset({"manage_organisations"})
 
 
-def mfa_required(db: Session, actor: Actor) -> bool:
-    """Whether `actor` signs in with a password *and* a security key: a HUMAN platform principal (no organisation) with
-    a role in force that confers one of MFA_PERMISSIONS. Read from the role registry on every request, so a role granted
-    later makes it apply at once. Call with the actor's own scope stamped (resolve_token does)."""
+def mfa_applies(db: Session, actor: Actor) -> bool:
+    """Whether `actor` is an account that signs in with a password *and* a security key: a HUMAN platform principal (no
+    organisation) with a role in force that confers one of MFA_PERMISSIONS. Read from the role registry on every
+    request, so a role granted later makes it apply at once. Call with the actor's own scope stamped (resolve_token
+    does)."""
     if actor.tenant_id is not None or actor.actor_type != "HUMAN":
         return False
     from .iam import active_assignments, role_permissions
     return any(role_permissions(a.role_code) & MFA_PERMISSIONS for a in active_assignments(db, actor))
+
+
+def mfa_required(db: Session, actor: Actor) -> bool:
+    """Whether `actor` must confirm its sign-in with a security key now (mfa_applies). Not while the TEMPORARY
+    local-development pause is in effect (app/mfa_pause.py: ZA_DEV_PAUSE_SUPER_ADMIN_MFA=1, ZA_ENVIRONMENT=development,
+    localhost only), which every enforcement of the sign-in confirmation reads through here (app/security.py get_ctx,
+    _change_password, mfa_state)."""
+    if actor.tenant_id is not None or actor.actor_type != "HUMAN" or mfa_pause.paused():
+        return False
+    return mfa_applies(db, actor)
 
 
 def active_key_count(db: Session, actor_id: str) -> int:
@@ -186,6 +198,10 @@ def mfa_state(db: Session, actor: Actor, sess: AuthSession) -> dict:
     """What a session still owes before it may act: {"required": the account must confirm sign-in with a key,
     "verified": this session has, "enrolled": the account has a key to do it with}. Call inside the `auth` capability."""
     required = mfa_required(db, actor)
+    if not required and mfa_pause.paused() and mfa_applies(db, actor):
+        # The local development pause (app/mfa_pause.py): nothing is asked of the session, and the app is told why.
+        return {"required": False, "verified": sess.step_up_at is not None,
+                "enrolled": active_key_count(db, actor.actor_id) > 0, "paused": True}
     return {"required": required, "verified": sess.step_up_at is not None,
             "enrolled": active_key_count(db, actor.actor_id) > 0 if required else None}
 
@@ -361,6 +377,8 @@ def start_session(db: Session, actor: Actor, request: Request, *, reason: str | 
     db.add(sess)
     db.flush()
     set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)  # authenticated: its own registry rows are readable
+    if mfa_pause.paused() and mfa_applies(db, actor):  # the record says the key was not asked for (app/mfa_pause.py)
+        reason = "; ".join(filter(None, (reason, mfa_pause.AUDIT_NOTE)))
     audit(db, action="auth.login", object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id,
           reason=reason)
     db.commit()

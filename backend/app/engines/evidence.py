@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from ..db import CELL_ID, DATA_DIR
 from ..models import (EvidenceArtifact, EvidenceLedgerEvent, EvidencePackage, Issue, LedgerCheckpoint, LegalHold,
                       TenantLedgerHead, new_id, utcnow)
-from ..platform import canonical_json, emit, ensure_utc, next_record_seq, sha256_hex
+from ..platform import canonical_json, emit, ensure_utc, lock_record_seq, next_record_seq, sha256_hex
 from . import keys
 
 OBJECT_DIR = DATA_DIR / "objects"
@@ -43,7 +43,13 @@ def ledger_hash(tenant_id: str, seq: int, prev_hash: str, body: dict) -> str:
 
 def append_ledger_event(db: Session, *, tenant_id: str, evidence_id: str, event_type: str, body: dict,
                         actor_id: str, reason: str | None = None, batch_id: str | None = None) -> EvidenceLedgerEvent:
-    """Serialized atomic append under the tenant-head lock (EVD-REQ-005)."""
+    """Serialized atomic append under the tenant-head lock (EVD-REQ-005).
+
+    The cell's record-sequence row is taken first (app/platform.py lock_record_seq), then the head: the order of every
+    ledger write. A capture and a hold take the record sequence before they append (their record_seq); verification,
+    supersession, invalidation and erasure took the head first and the record sequence after it, for their event, so a
+    capture and one of them waited for each other and PostgreSQL failed one (P0, 16 December 2026)."""
+    lock_record_seq(db)
     head = db.execute(select(TenantLedgerHead).where(TenantLedgerHead.tenant_id == tenant_id).with_for_update()).scalars().first()
     if head is None:
         head = TenantLedgerHead(tenant_id=tenant_id, current_seq=0, current_event_hash=GENESIS_HASH)

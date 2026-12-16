@@ -23,7 +23,8 @@ What this slice is:
 * A principal who has lost its keys asks for recovery; another Super Admin approves it with their own key (an
   APPROVE_RECOVERY challenge naming the request; never the requester, D6) and receives a single-use RECOVERY code once,
   to hand over in person or by another channel. Enrolling with it revokes every earlier key and ends the principal's
-  other sessions. With no second Super Admin, the operator command issues the code under dual control (D7).
+  other sessions. With no second Super Admin, the operator command issues the code under dual control (D7). Rejecting
+  a request needs a confirmation of that rejection with the rejecting Super Admin's key too (T4-11, REJECT_RECOVERY).
 * POST /auth/step-up verifies an assertion against a single-use challenge bound to the principal and the session that
   asked for it, then replaces the session with a new one (new ID and token, same expiry) marked as stepped up. The old
   token stops working at once.
@@ -80,9 +81,9 @@ from .engines.locks import xact_lock
 from .enrolment import RECOVERY, RECOVERY_REQUEST_HOURS, EnrolmentError, display, issue_code, take_code
 from .models import (Actor, AuthCredential, AuthEnrolmentCode, AuthRecoveryRequest, AuthSession, AuthWebauthnChallenge,
                      AuthWebauthnCredential)
-from .platform import audit, ensure_utc, utc_instants
+from .platform import audit, ensure_utc, lock_record_seq, utc_instants
 from .security import Ctx, authenticated, authorize, step_up_fresh_until
-from . import security, webauthn_config
+from . import mfa_pause, security, webauthn_config
 
 router = APIRouter(prefix="/auth")
 
@@ -93,10 +94,29 @@ ALGORITHMS = [COSEAlgorithmIdentifier.ECDSA_SHA_256, COSEAlgorithmIdentifier.EDD
 # Anything the library or the parsing of a malformed credential raises: answered as one failed verification.
 BAD_CREDENTIAL = (WebAuthnException, ValueError, KeyError, TypeError, AttributeError)
 
-PLATFORM_SELF = authenticated(human=True, platform=True)  # enrolment and step-up: HUMAN platform principals only
+def _unless_paused(guard):
+    """`guard`, then a refusal (409 MFA_PAUSED, nothing changed) while the TEMPORARY local-development pause of the Super
+    Admin's security-key MFA is in effect (app/mfa_pause.py): no key is enrolled, asked for, revoked or recovered then,
+    and no challenge is issued. The caller is authenticated and authorised by `guard` first, as always."""
+    def paused_guard(ctx: Ctx = Depends(guard)) -> Ctx:
+        if mfa_pause.paused():
+            raise HTTPException(409, mfa_pause.MFA_PAUSED)
+        return ctx
+    paused_guard.za_requirement, paused_guard.za_entity = guard.za_requirement, guard.za_entity
+    return paused_guard
+
+
+# enrolment and step-up: HUMAN platform principals only
+PLATFORM_SELF = _unless_paused(authenticated(human=True, platform=True))
 SIGNED_IN = authenticated()                                # status: any signed-in principal, about itself
 # D6: the independent approver of a recovery is another Super Admin (the role that holds manage_organisations).
-RECOVERY_APPROVER = authorize("manage_organisations", human=True, platform=True)
+RECOVERY_APPROVER = _unless_paused(authorize("manage_organisations", human=True, platform=True))
+# T4-11: rejecting a recovery request needs a confirmation of that rejection with the approver's own key, as every other
+# platform write (security review D2). Registered like a guarded action, so POST /auth/step-up/action-options issues
+# it; consumed by reject_recovery itself, once the request row is locked.
+REJECT_RECOVERY = "recovery_request.reject"
+security.register_step_up_action(REJECT_RECOVERY, "request_id", "Reject a security-key recovery request",
+                                 (("Reason", "reason"),))
 
 ENROLMENT_CODE_REQUIRED = {"error": "ENROLMENT_CODE_REQUIRED",
                            "message": "Your first security key needs the one-time enrolment code your platform operator "
@@ -229,6 +249,10 @@ def _authorisation(ctx: Ctx, sid: str, purpose: str, keys: list[AuthWebauthnCred
 
 
 def _end_other_sessions(ctx: Ctx, sid: str, now: datetime) -> int:
+    """End the caller's sessions other than `sid`; returns how many. The caller has locked its challenge, code and keys.
+    The record sequence comes before any session (app/platform.py lock_record_seq): a write in flight on one of those
+    sessions may hold it and need its session to commit."""
+    lock_record_seq(ctx.db)
     n = 0
     for s in ctx.db.execute(select(AuthSession).where(AuthSession.actor_id == ctx.actor.actor_id,
                                                       AuthSession.revoked_at.is_(None),
@@ -282,8 +306,10 @@ def step_up_status(ctx: Ctx = Depends(SIGNED_IN)):
         keys = [{"id": c.id, "label": c.label, "created_at": c.created_at, "last_used_at": c.last_used_at}
                 for c in _credentials(ctx)]
         out = _status(ctx)
-    return utc_instants({"credentials": keys, **out,
-                         "available": ctx.actor.tenant_id is None and ctx.actor.actor_type == "HUMAN"})
+    available = ctx.actor.tenant_id is None and ctx.actor.actor_type == "HUMAN"
+    if available and mfa_pause.paused():  # the local development pause (app/mfa_pause.py): said so, keys listed as ever
+        out = {**out, "paused": True}
+    return utc_instants({"credentials": keys, **out, "available": available})
 
 
 @router.post("/webauthn/registration/options")
@@ -423,10 +449,12 @@ def step_up(body: AssertionIn, request: Request, response: Response, ctx: Ctx = 
         # SA5 BE-02: serialised with a deactivation of this account, which locks the same credential row before it
         # revokes the account's sessions (app/iam.py set_account_status), as sign-in does (app/auth.py). A step-up
         # that waited for a deactivation reads its session revoked below and is refused; a deactivation that waited
-        # for a step-up finds and revokes the session it created. Credential, then session: the order sign-in,
-        # password change and deactivation take them in.
+        # for a step-up finds and revokes the session it created. Credential, record sequence, then session: the order
+        # sign-in, password change and deactivation take them in (app/platform.py lock_record_seq).
         db.get(AuthCredential, ctx.actor.actor_id, with_for_update=True)
-        old = db.get(AuthSession, sid, with_for_update=True)  # a concurrent logout or second step-up waits or wins
+        lock_record_seq(db)
+        # A concurrent logout or second step-up waits or wins; read again now that it is locked.
+        old = db.get(AuthSession, sid, with_for_update=True, populate_existing=True)
         if old is None or old.revoked_at is not None or ensure_utc(old.expires_at) <= now:
             raise HTTPException(401, "Session is no longer valid; sign in again")
         # ZA-IAM-001 §03: a new session ID after step-up. Same expiry: a step-up never extends a session.
@@ -458,7 +486,7 @@ BODY_MAX_CHARS = 16_384
 NONCE_BYTES = 32
 # What the target of each kind of action is called where the person is shown it (by the route parameter naming it).
 TARGET_KIND = {"tenant_id": "Organisation", "actor_id": "Organisation Admin", "principal_id": "Account",
-               "appointment_id": "Appointment request"}
+               "appointment_id": "Appointment request", "request_id": "Recovery request"}
 BODY_MISMATCH_MESSAGE = ("The security key confirmed different values from the ones sent, so nothing was changed. "
                          "Check the values and confirm again.")
 
@@ -557,7 +585,8 @@ def _proof(text: str) -> tuple[str, dict] | None:
 
 
 def consume_action_proof(ctx: Ctx, action: str, subject_id: str | None) -> None:
-    """Called by Ctx.check for a route guarded with ``authorize(..., step_up=<action>)``, after the permission check.
+    """Called by Ctx.check for a route guarded with ``authorize(..., step_up=<action>)``, after the permission check,
+    and by reject_recovery itself, after it has locked the request (REJECT_RECOVERY, register_step_up_action).
     Accept the request's X-Step-Up confirmation only if it answers a PLATFORM_ACTION challenge issued to this principal
     and this session for exactly `action` on `subject_id`, not yet used and not expired, with a valid user-verified
     assertion from one of the principal's enrolled keys. The challenge is marked used in the request's own transaction
@@ -578,6 +607,15 @@ def consume_action_proof(ctx: Ctx, action: str, subject_id: str | None) -> None:
     db = ctx.db
     sid = db.info.get("auth_session_id")
     target = f"action {action}" + (f" on {subject_id}" if subject_id is not None else "")
+    if mfa_pause.paused():
+        # TEMPORARY local-development pause (app/mfa_pause.py): no key is asked for. The permission was checked before
+        # this, as always; the action is recorded instead as auth.step_up_action_paused, when (and only if) it commits.
+        db.info.setdefault(security.STEP_UP_AUDITS, []).append(dict(
+            action=mfa_pause.PAUSED_ACTION, object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
+            tenant_id=None, new="NOT_CONFIRMED",
+            reason=(f"{target}; body sha256 {body_digest(ctx.step_up_body).hex()}; {mfa_pause.AUDIT_NOTE}; "
+                    f"session {sid}")[:2000]))
+        return
     if sid is None or not ctx.step_up_proof:  # the development identity header has no session to bind a proof to
         raise ctx.deny("STEP_UP_REQUIRED", f"{target} needs a WebAuthn confirmation of this action.",
                        public=security.step_up_required(action, subject_id))
@@ -808,11 +846,19 @@ def approve_recovery(request_id: str, body: ReasonedAssertionIn, response: Respo
 
 
 @router.post("/webauthn/recovery-requests/{request_id}/reject")
-def reject_recovery(request_id: str, body: ReasonIn, ctx: Ctx = Depends(RECOVERY_APPROVER)):
-    """Refuse another Super Admin's recovery request. Audited as auth.recovery_rejected."""
+def reject_recovery(request_id: str, body: ReasonIn, ctx: Ctx = Depends(RECOVERY_APPROVER),
+                    raw: bytes = Depends(security.request_body)):
+    """Refuse another Super Admin's recovery request, confirmed with the rejecting Super Admin's own key (T4-11): the
+    X-Step-Up confirmation of REJECT_RECOVERY on this request, for this exact body, as every other platform write
+    (POST /auth/step-up/action-options; 403 STEP_UP_REQUIRED or STEP_UP_FAILED otherwise). It is consumed after the
+    request row is locked, the order of the approval (request row, challenge, key), so an approval and a rejection of
+    one request never wait for each other in a circle; a request that cannot be decided is refused first, as there, and
+    its confirmation is then not consumed. Audited as auth.recovery_rejected (and auth.step_up_action)."""
     sid, db = _session_id(ctx), ctx.db
     with capability(db, "auth"):
         r = _decidable(ctx, request_id, lock=True)
+        ctx.step_up_body = raw
+        consume_action_proof(ctx, REJECT_RECOVERY, r.request_id)
         now = _now()
         r.status, r.decided_by, r.decided_at = "REJECTED", ctx.actor.actor_id, now
         r.decided_session_id, r.decision_reason = sid, body.reason

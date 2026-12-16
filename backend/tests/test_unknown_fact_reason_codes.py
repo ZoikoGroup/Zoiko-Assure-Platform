@@ -136,14 +136,17 @@ def test_a_golden_vector_can_no_longer_certify_known_absence(client):
         fds, sets = appl.load_fact_defs(db), appl.load_sets(db)
 
     def vec(expected, reason="KNOWN_ABSENT"):
-        return {"vector_id": f"v-{expected}", "effective_at": "2027-12-02", "facts": {SEED_FACT: {"unknown": reason}},
-                "expected_outcome": expected}
+        # T2-02: one ID per vector (the two UNCERTAIN vectors used to share "v-UNCERTAIN", so only the later was checked)
+        return {"vector_id": f"v-{expected}-{reason}", "effective_at": "2027-12-02",
+                "facts": {SEED_FACT: {"unknown": reason}}, "expected_outcome": expected}
     for ast, claimed in ((_exists(), "DOES_NOT_APPLY"), (_not_exists(), "APPLIES")):
         res = {r["vector_id"]: r for r in rules.run_golden_vectors(ast, [vec(claimed), vec("UNCERTAIN"),
                                                                        vec("UNCERTAIN", "MISSING_REQUIRED_FACT")],
                                                                    fds, sets)["results"]}
-        assert (res[f"v-{claimed}"]["passed"], res[f"v-{claimed}"]["actual"]) == (False, "UNCERTAIN"), res
-        assert res["v-UNCERTAIN"]["passed"] is True, res
+        own = res[f"v-{claimed}-KNOWN_ABSENT"]
+        assert (own["passed"], own["actual"]) == (False, "UNCERTAIN"), res
+        assert res["v-UNCERTAIN-KNOWN_ABSENT"]["passed"] is True, res
+        assert res["v-UNCERTAIN-MISSING_REQUIRED_FACT"]["passed"] is True, res
 
 
 @pytest.fixture(scope="module")

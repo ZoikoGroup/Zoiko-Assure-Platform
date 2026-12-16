@@ -257,6 +257,74 @@ def versions(db, tenant_id: str, lineage_id: str) -> list[SatisfactionExpression
         .order_by(SatisfactionExpressionVersion.version, SatisfactionExpressionVersion.expression_version_id)).scalars().all()
 
 
+def control_obligation_links(db, tenant_id: str, ci: ControlImplementation) -> list[tuple]:
+    """The obligations of ``tenant_id`` whose control mappings reach implementation ``ci`` (T2-10: control to its
+    obligations), the reverse of the forward trace obligation -> SatisfactionExpressionVersion -> CONTROL leaf ->
+    implementation. No relationship of its own: a mapping is a CONTROL leaf of an immutable version (this module's
+    docstring; DOM §7.1 ControlMapping), and a leaf reaches ``ci`` exactly as the evaluator lets it:
+
+      * EXACT: the leaf names ``ci`` (control_implementation_id). Listed with ``problem``, binding_problem's reason when
+        the stored binding is not a valid mapping for the obligation (the evaluator refuses it, CONTROL_MAPPING_INVALID),
+        else None;
+      * SELECTOR: the leaf selects ``ci``'s control key and ``ci`` is held by the obligation's subject or that subject's
+        legal entity (scope_subject_ids: the implementations engines/assurance.py _resolve_impl can resolve the selector
+        to, the same candidates _leaf_implementation_candidates counts). Which of them a given window resolves to is the
+        caller's question (_resolve_impl); an obligation whose subject cannot be found resolves none.
+
+    Every version of each obligation is read, as the dossier's forward trace reads them (its ``controls`` take the keys
+    of all versions); each mapping names its version and that version's valid period. One entry per obligation, its
+    current revision (the one GET /obligations/{lineage} answers; two current revisions are AmbiguousSelection, never
+    one chosen by row order), with its mappings in version, then path order. Obligations in record order (record_from_seq,
+    then revision ID), as the register. Read-only; scoped to ``tenant_id`` in every query, not only by row-level
+    security. Returns [(obligation revision, subject or None, mappings)]."""
+    from .selection import one_or_none
+    cd = db.get(ControlDefinition, ci.control_definition_id)
+    key = cd.key if cd is not None else None
+    found: dict[str, list[dict]] = {}
+    for e in db.execute(select(SatisfactionExpressionVersion).where(SatisfactionExpressionVersion.tenant_id == tenant_id)
+                        .order_by(SatisfactionExpressionVersion.obligation_lineage_id,
+                                  SatisfactionExpressionVersion.version,
+                                  SatisfactionExpressionVersion.expression_version_id)).scalars():
+        for path, n in leaves(e.ast):
+            exact = n.get("control_implementation_id")
+            if exact is not None:
+                if exact != ci.control_implementation_id:
+                    continue
+                binding = "EXACT"
+            elif key is None or n.get("control_key") != key:
+                continue
+            else:
+                binding = "SELECTOR"
+            found.setdefault(e.obligation_lineage_id, []).append({
+                "expression_version_id": e.expression_version_id, "version": e.version, "valid_from": e.valid_from,
+                "valid_to": e.valid_to, "path": path, "node_id": n.get("node_id"), "control_key": n.get("control_key"),
+                "binding": binding})
+    out = []
+    for lineage, mappings in found.items():
+        o = one_or_none(db.execute(select(ObligationInstance).where(
+            ObligationInstance.tenant_id == tenant_id, ObligationInstance.lineage_id == lineage,
+            ObligationInstance.record_to_seq.is_(None))).scalars(),
+            record_type="ObligationInstance", selection="obligation_current", id_attr="revision_id")
+        if o is None:
+            continue
+        subject = db.get(Subject, o.subject_id)
+        subject = subject if subject is not None and subject.tenant_id == tenant_id else None
+        scope = scope_subject_ids(db, tenant_id, subject) if subject is not None else []
+        kept = []
+        for m in mappings:
+            if m["binding"] == "SELECTOR":
+                if ci.subject_id in scope:
+                    kept.append({**m, "problem": None})
+            else:
+                kept.append({**m, "problem": binding_problem(db, tenant_id, subject, m["control_key"],
+                                                             ci.control_implementation_id)
+                             if subject is not None else f"obligation subject {o.subject_id} not found"})
+        if kept:
+            out.append((o, subject, kept))
+    out.sort(key=lambda t: (t[0].record_from_seq, t[0].revision_id))
+    return out
+
+
 def create_version(ctx, *, lineage_id: str, ast: dict, valid_from: datetime, valid_to: datetime | None,
                    rationale: str) -> SatisfactionExpressionVersion:
     """Release a new SatisfactionExpressionVersion for one obligation: validate, number, record and audit it in one
