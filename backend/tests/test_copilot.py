@@ -263,12 +263,13 @@ def test_responses_carry_no_html_or_urls_to_other_sites(client):
 
 # ---- defence in depth: the per-tool check is the REST endpoint's own decision, not the turn gate's ----------------------------
 def _ctx_for(actor_id):
-    from app.db import IS_POSTGRES, SessionLocal
-    if IS_POSTGRES:
-        pytest.skip("builds a Ctx directly; PostgreSQL needs the signed request context (covered through the API above)")
+    from app.db import IS_POSTGRES, SessionLocal, set_principal
     from app.models import Actor
     from app.security import Ctx
     db = SessionLocal()
+    if IS_POSTGRES:   # a request's signed database context (organisation + person) is what lets the actor row be read at all
+        from app.seed import DEMO_TENANT_ID
+        set_principal(db, DEMO_TENANT_ID, actor_id)
     return db, Ctx(db=db, actor=db.get(Actor, actor_id), route="TEST /copilot")
 
 
