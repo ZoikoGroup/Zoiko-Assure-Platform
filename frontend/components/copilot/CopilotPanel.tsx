@@ -34,6 +34,8 @@ export default function CopilotPanel({ actorId }: { actorId: string }) {
   const dictBase = useRef("");
   const mic = useSpeechInput({ lang: "en-GB", onText: (t) => setText((dictBase.current ? dictBase.current + " " : "") + t) });
   const voice = useSpeechOutput("en-GB");
+  // Whichever way the panel is hidden (minimise, close, Escape, following a citation), listening and reading aloud stop with it.
+  useEffect(() => { if (!open) { mic.stop(); voice.cancel(); } }, [open]);   // eslint-disable-line react-hooks/exhaustive-deps
   const toggleMic = () => { if (!mic.listening) { voice.cancel(); dictBase.current = text.trim(); } mic.toggle(); };
   const persist = (next: Chat[]) => { setChats(next); try { sessionStorage.setItem(chatsKey(actorId), JSON.stringify(next)); } catch { /* storage unavailable: history just won't survive a reload */ } };
   useEffect(() => { try { setChats(parseChats(sessionStorage.getItem(chatsKey(actorId)))); } catch { /* none */ } }, [actorId]);
