@@ -172,7 +172,7 @@ const widget = readFileSync(evidoxSources.find((f) => f.endsWith("EvidoxWidget.t
 test("isolation: the assistant imports nothing from the tenant application", () => {
   for (const f of evidoxSources) for (const m of readFileSync(f, "utf8").matchAll(/(?:from|import)\s+["']([^"']+)["']/g)) {
     const spec = m[1];
-    assert.ok(spec === "react" || spec === "lucide-react" || spec.startsWith("@/lib/evidox/") || spec.startsWith("./"), `${f} imports ${spec}`);
+    assert.ok(spec === "react" || spec === "lucide-react" || spec.startsWith("@/lib/evidox/") || spec.startsWith("@/lib/voice/") || spec.startsWith("@/components/voice/") || spec.startsWith("./"), `${f} imports ${spec}`);   // lib/voice + components/voice: browser speech only, import nothing from the tenant app
   }
 });
 

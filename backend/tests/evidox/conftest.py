@@ -1,3 +1,10 @@
+import os
+import sys
+
+# The Evidox tests import their helpers by bare name (evx_helpers, evx_corpus). This folder is a package so that this file
+# is not a second top-level `conftest` module (tests/conftest.py is the platform's, and 170 tests import from it).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import dataclasses
 
 import pytest
