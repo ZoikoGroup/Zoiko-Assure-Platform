@@ -177,7 +177,7 @@ jobs:
   backend-postgres:
     name: backend-postgres
     runs-on: ubuntu-24.04
-    timeout-minutes: 45   # the suite now includes the Evidox assistant tests; it ran ~28 min of the old 30
+    timeout-minutes: 60   # the suite includes the Evidox assistant tests; it ran 28 min on main and 32-46 min here (runner speed varies)
     defaults:
       run:
         working-directory: backend
