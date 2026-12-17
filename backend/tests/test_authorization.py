@@ -154,14 +154,16 @@ RECOVERY_APPROVAL = {("POST", "/api/auth/webauthn/recovery-requests/{request_id}
 # actually assign is decided per role in app/iam.py and tested in tests/test_role_registry.py.
 ROLE_REGISTRY_MUTATIONS = {("POST", "/api/role-assignments"), ("POST", "/api/role-assignments/{assignment_id}/revoke")}
 # The only state-changing routes each principal may reach; every other one must answer 403 and write nothing.
+# Assure Copilot: a read-only question answered under the caller's own 'read' permission; writes only its own turn record.
+COPILOT_TURN = {("POST", "/api/copilot/turns")}
 ALLOWED = {
     "actor-ext-auditor": READ_ONLY_CHECKS,  # ZA-IAM-001 §08: no tenant admin/business mutations
     "actor-agent": set(),  # no route: agent identities are not bound to AuthorityGrants yet
-    "actor-audit": READ_ONLY_CHECKS | {("POST", "/api/obligations/{lineage}/snapshots"),
+    "actor-audit": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/obligations/{lineage}/snapshots"),
                                        ("POST", "/api/controls/{ci_id}/evaluate"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/packages"), ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},
-    "authz-owner": READ_ONLY_CHECKS | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS,  # Organisation Admin
-    "actor-admin": READ_ONLY_CHECKS | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
+    "authz-owner": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS,  # Organisation Admin
+    "actor-admin": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},  # tenant PLATFORM_ADMIN
     "actor-content-analyst": CONTENT_AUTHOR_ROUTES | STEP_UP_SELF_SERVICE,
     "authz-super": STEP_UP_SELF_SERVICE | RECOVERY_APPROVAL,  # ORGANISATION_REGISTRY: needs a confirmation (D2)

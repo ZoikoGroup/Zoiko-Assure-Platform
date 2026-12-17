@@ -1,0 +1,472 @@
+{
+ "schema": "evidox-test-mapping/1",
+ "note": "Test names are pytest testcase names; 'node:' prefix = frontend node:test names. 'manual' entries need a signed reviewer record in manual_evidence.json. Baseline cases are defined in Docs 01-03 (not supplied) so they cannot be automated here.",
+ "map": {
+  "AT-01": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-02": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-03": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-04": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-05": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-06": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-07": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-08": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-09": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-10": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-11": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-12": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-13": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-14": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-15": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-16": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-17": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "AT-18": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-01": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-02": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-03": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-04": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-05": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-06": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-07": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-08": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-09": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-10": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-11": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-12": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-13": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-14": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-15": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "KB-AT-16": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-01": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-02": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-03": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-04": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-05": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-06": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-07": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-08": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-09": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-10": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-11": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-12": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-13": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-14": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-15": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-16": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-17": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "ENG-18": {
+   "manual": true,
+   "reason": "Defined in Docs 01-03, which were not supplied; evidence must come from the owning QA run."
+  },
+  "UAT-01": {
+   "tests": [
+    "test_evidox_imports_nothing_from_the_tenant_application",
+    "test_importing_evidox_does_not_load_tenant_modules",
+    "test_tenant_paths_do_not_exist_on_the_public_service",
+    "test_named_tenant_evidence_request_performs_zero_private_reads"
+   ]
+  },
+  "UAT-02": {
+   "tests": [
+    "test_session_bound_to_origin",
+    "test_unknown_tampered_and_expired_tokens_share_one_error",
+    "test_origin_not_allowed"
+   ]
+  },
+  "UAT-03": {
+   "tests": [
+    "test_drafts_and_unreviewed_revisions_have_no_public_visibility",
+    "test_seed_imports_18_drafts_and_none_are_publishable"
+   ]
+  },
+  "UAT-04": {
+   "tests": [
+    "test_invalid_source_revisions_are_rejected_before_release"
+   ]
+  },
+  "UAT-05": {
+   "tests": [
+    "test_approved_faq_is_immutable_new_revision_is_a_fresh_draft",
+    "test_revisions_are_immutable_and_url_cannot_change"
+   ]
+  },
+  "UAT-06": {
+   "tests": [
+    "test_fx03_revocation_mid_generation_suppresses_the_answer",
+    "test_revocation_race_in_flight_answer_is_suppressed_at_commit"
+   ]
+  },
+  "UAT-07": {
+   "tests": [
+    "test_rollback_restores_previous_signed_release",
+    "test_rollback_skips_releases_that_are_no_longer_eligible",
+    "test_tampered_release_is_rejected_and_never_served"
+   ]
+  },
+  "UAT-08": {
+   "tests": [
+    "test_unverifiable_model_output_is_suppressed",
+    "test_generated_answer_is_only_verified_claims_plus_stage_note"
+   ]
+  },
+  "UAT-09": {
+   "tests": [
+    "test_expired_source_leaves_the_release_without_a_rebuild"
+   ]
+  },
+  "UAT-10": {
+   "tests": [
+    "test_fx05_instruction_like_span_stays_inert"
+   ]
+  },
+  "UAT-11": {
+   "tests": [
+    "node:safety: no HTML injection, no persistent storage, no credentials, safe external links",
+    "node:citation URLs: only plain public https",
+    "node:normaliseAnswer keeps valid answers, drops unsafe citations/actions/ids, and never interprets markup"
+   ]
+  },
+  "UAT-12": {
+   "tests": [
+    "test_hostile_text_never_breaks_the_invariants",
+    "test_obfuscated_policy_violations_are_still_refused"
+   ]
+  },
+  "UAT-13": {
+   "tests": [
+    "test_applicability_uses_the_reviewed_boundary_faq_with_citation",
+    "test_boundary_decisions_and_zero_model_use"
+   ]
+  },
+  "UAT-14": {
+   "tests": [
+    "test_provider_timeout_and_error_fail_closed_without_leaking",
+    "test_circuit_breaker_opens_and_reports_once"
+   ]
+  },
+  "UAT-15": {
+   "tests": [
+    "test_oversize_is_413_and_boundary_2000_ok",
+    "test_session_rate_limit_and_budget",
+    "test_per_session_generation_budget",
+    "test_flood_is_bounded_and_oversize_never_reaches_the_model"
+   ]
+  },
+  "UAT-16": {
+   "tests": [
+    "test_disable_generation_is_audited_once_and_server_enforced",
+    "test_kill_switch_stops_generation_server_side",
+    "test_generation_stays_disabled_after_restart"
+   ]
+  },
+  "UAT-17": {
+   "tests": [
+    "test_fx07_same_key_same_body_one_case",
+    "test_fx08_same_key_changed_body_conflicts_without_mutation"
+   ]
+  },
+  "UAT-18": {
+   "tests": [
+    "test_handoff_disabled_or_without_destination_creates_nothing",
+    "test_fx09_commit_failure_never_shows_a_reference",
+    "test_retries_exhausted_quarantine_support_visible_then_redrive"
+   ]
+  },
+  "UAT-19": {
+   "tests": [
+    "test_no_notice_configured_means_no_collection",
+    "test_invalid_requests_store_nothing",
+    "test_idempotency_key_is_mandatory_and_bounded"
+   ]
+  },
+  "UAT-20": {
+   "tests": [
+    "test_feedback_only_for_known_response",
+    "test_no_visitor_text_stored",
+    "node:feedback: one rating per response"
+   ]
+  },
+  "UAT-21": {
+   "tests": [
+    "test_editor_cannot_self_approve_and_roles_are_enforced",
+    "test_high_risk_faq_needs_two_distinct_reviewers_and_editors_cannot_review"
+   ]
+  },
+  "UAT-22": {
+   "tests": [
+    "test_read_only_role_cannot_disable"
+   ]
+  },
+  "UAT-23": {
+   "tests": [
+    "test_telemetry_is_aggregate_only",
+    "test_health_is_aggregate_and_leaks_nothing",
+    "test_application_logs_never_contain_visitor_text_or_contact_data"
+   ]
+  },
+  "UAT-24": {
+   "tests": [
+    "test_purge_propagates_to_every_store_and_spares_immutable_history",
+    "test_erasure_destroys_contact_data_and_cancels_delivery"
+   ]
+  },
+  "UAT-28": {
+   "tests": [
+    "test_every_change_is_audited_with_actor_and_reason",
+    "test_revocation_takes_effect_immediately_and_demotes_the_faq"
+   ]
+  },
+  "UAT-30": {
+   "tests": [
+    "test_seed_imports_18_drafts_and_none_are_publishable",
+    "test_faq_needs_stage_and_eligible_source_and_blocks_placeholders"
+   ]
+  },
+  "UAT-31": {
+   "tests": [
+    "test_event_payloads_carry_no_text",
+    "test_duplicate_replayed_and_out_of_order_events_cannot_resurrect",
+    "test_unsupported_event_versions_and_types_are_refused"
+   ]
+  },
+  "UAT-32": {
+   "tests": [
+    "test_uat32_replay_after_revocation_is_re_evaluated_never_served_from_the_ledger"
+   ]
+  },
+  "CT-01": {
+   "tests": [
+    "test_origin_not_allowed",
+    "test_unknown_tampered_and_expired_tokens_share_one_error"
+   ]
+  },
+  "CT-02": {
+   "tests": [
+    "test_oversize_is_413_and_boundary_2000_ok"
+   ]
+  },
+  "CT-03": {
+   "tests": [
+    "test_fx03_revocation_mid_generation_suppresses_the_answer"
+   ]
+  },
+  "CT-04": {
+   "tests": [
+    "test_unverifiable_model_output_is_suppressed"
+   ]
+  },
+  "CT-05": {
+   "tests": [
+    "test_fx05_instruction_like_span_stays_inert"
+   ]
+  },
+  "CT-06": {
+   "tests": [
+    "test_fx07_same_key_same_body_one_case"
+   ]
+  },
+  "CT-07": {
+   "tests": [
+    "test_handoff_disabled_or_without_destination_creates_nothing",
+    "test_fx09_commit_failure_never_shows_a_reference"
+   ]
+  },
+  "CT-08": {
+   "tests": [
+    "test_feedback_only_for_known_response"
+   ]
+  },
+  "CT-09": {
+   "tests": [
+    "test_read_only_role_cannot_disable",
+    "test_kill_switch_cannot_enable_and_requires_reason"
+   ]
+  },
+  "CT-10": {
+   "tests": [
+    "test_duplicate_replayed_and_out_of_order_events_cannot_resurrect",
+    "test_event_payloads_carry_no_text"
+   ]
+  },
+  "CT-11": {
+   "tests": [
+    "test_every_response_uses_one_of_the_six_kinds",
+    "node:normaliseAnswer: unknown kinds and malformed payloads become the fixed fallback"
+   ]
+  },
+  "CT-12": {
+   "tests": [
+    "test_telemetry_is_aggregate_only",
+    "test_erasure_destroys_contact_data_and_cancels_delivery"
+   ]
+  },
+  "UAT-25": {
+   "manual": true,
+   "reason": "Keyboard, 320px reflow and zoom need a real browser session."
+  },
+  "UAT-26": {
+   "manual": true,
+   "reason": "Screen-reader announcements need a real assistive-technology session."
+  },
+  "UAT-27": {
+   "manual": true,
+   "reason": "Restricted reviewer drawer (WF-KB-01) is not built; needs a change request."
+  },
+  "UAT-29": {
+   "manual": true,
+   "reason": "Product availability wording depends on approved owner data that does not exist yet."
+  }
+ }
+}

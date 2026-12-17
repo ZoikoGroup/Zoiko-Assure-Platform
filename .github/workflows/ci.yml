@@ -66,6 +66,12 @@ jobs:
       - name: Type-check (tsc --noEmit)
         run: npx tsc --noEmit
 
+      - name: Evidox assistant tests (node:test)
+        run: node --test lib/evidox/evidox.test.mjs
+
+      - name: Assure Copilot tests (node:test)
+        run: node --test lib/copilot/copilot.test.mjs
+
       # `next lint` is not run: the project has no ESLint configuration yet and the command would prompt to set
       # one up. Add a lint step here once a lint configuration is committed.
       - name: Production build (next build)
@@ -139,6 +145,16 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/reports"
           python -m pytest tests -ra --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/reports/backend-unit.xml"
+
+      # Evidox evidence merge gate: every mapped acceptance/contract case must have a real, non-skipped passing test.
+      # It reads the pytest report above; the node:test cases are gated by the frontend job.
+      - name: Evidox evidence merge gate
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: >-
+          python -m app.evidox.evidence
+          --pytest-junit "$RUNNER_TEMP/reports/backend-unit.xml"
+          --build-commit "$GITHUB_SHA" --skip-node --check-merge
+          --out "$RUNNER_TEMP/reports/evidox-evidence.json"
 
       - name: Test gate
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
