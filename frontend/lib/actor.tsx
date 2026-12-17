@@ -240,11 +240,15 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("online", onOnline);
   }, [sessionProblem, loadSession]);
 
+  // The anonymous public-assistant preview (components/Shell.tsx draws it with no chrome and no tenant data) must not be
+  // bounced to registration. It is not an account page, so it is not in PUBLIC_AUTH_PATHS.
+  const isOpenPreview = (p: string | null | undefined) => (p ?? "").replace(/\/+$/, "") === "/public-assistant";
   // Signed out on a protected page: every new user registers first, so a device that has never signed in is sent to
   // registration and one that has to sign-in (lib/authFlow.ts). The public account pages stay where they are. Not while
   // the session is unconfirmed, which shows nothing about it.
   useEffect(() => {
     if (!ready || sessionProblem) return;
+    if (!me && isOpenPreview(path)) return;   // the anonymous assistant preview stays put
     if (!me && !isPublicAuthPath(path)) router.replace(signedOutDestination(path, isReturningDevice()));
     // Signed in to an organisation awaiting review: its review status is the only page; once approved, that page leads
     // to the dashboard. The backend refuses a pending organisation's people every other route whatever is shown.
