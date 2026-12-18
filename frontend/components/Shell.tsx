@@ -14,6 +14,7 @@ import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
 import { AccessDenied } from "./AccessDenied";
 import { ActionConfirmationHost } from "./ActionConfirmation";
+import CopilotPanel from "./copilot/CopilotPanel";
 import { IdleSignOut } from "./IdleSignOut";
 import { PLATFORM_SCREENS, PlatformFrame } from "./PlatformShell";
 import { StepUpPanel } from "./StepUp";
@@ -34,6 +35,8 @@ type OpenWork = { issues: number; facts: number; entities: number | null };
  *  with `permissions`. Generated from the backend guards (lib/screen-access.json `shell`): a read that would be refused
  *  is not made, so an ordinary page view never records a refusal (every refusal is an audit record, IAM-REQ-037). */
 const SHELL = SCREEN_ACCESS.shell;
+/** Assure Copilot (the signed-in assistant): compiled in only when the build opts in; the server still decides per person. */
+const COPILOT_ON = process.env.NEXT_PUBLIC_COPILOT_ENABLED === "true";
 const mayRead = (read: { perms: string[] }, permissions?: readonly string[]) => read.perms.some((p) => permissions?.includes(p));
 
 /* A page that shows synthetic demonstration figures raises the header's "Synthetic demo data" badge while mounted. */
@@ -98,6 +101,8 @@ function Frame({ children }: { children: React.ReactNode }) {
   // app chrome and need no session. They are drawn for the light theme only (fixed artwork and colours), so they keep
   // the light palette in either theme.
   if (isPublicAuthPath(path)) return <div data-theme="light" className="contents">{children}</div>;
+  // The public assistant preview is anonymous and holds no tenant data: no sign-in gate, no application chrome.
+  if (path === "/public-assistant") return <div data-theme="light" className="contents">{children}</div>;
   // The session was neither confirmed nor refused: nothing protected is shown (or requested) until it is.
   if (sessionProblem) return <SessionUnconfirmed />;
   if (!ready || !me) return <ShellSkeleton narrow={collapsed} />;
@@ -154,6 +159,7 @@ function Frame({ children }: { children: React.ReactNode }) {
           <Header path={path} org={org} synthetic={synthetic} alerts={work} onMenu={() => setMobile(true)} />
           <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{page}</main>
         </div>
+        {COPILOT_ON && org && <CopilotPanel key={me.actor_id} actorId={me.actor_id} />}
       </div>
     </SyntheticCtx.Provider>
   );

@@ -1,0 +1,5 @@
+{
+ "schema": "evidox-approvals/1",
+ "note": "Empty. Record fields: gate_id, approver, role (one of the gate's signoff_roles), approved_at_utc (ISO-8601 UTC), build_commit, evidence_digest (printed by `release_gate --digests`). Only a named human may add a record.",
+ "approvals": []
+}

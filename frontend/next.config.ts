@@ -43,7 +43,7 @@ function buildStamp(): Record<string, string> {
      X-Content-Type-Options: nosniff ........................ responses are used only as their declared type
      Referrer-Policy: strict-origin-when-cross-origin ....... other sites receive this site's origin at most, never a
                                                               page address (record pages carry organisation and record IDs)
-     Permissions-Policy ..................................... camera, microphone, geolocation, payment and USB are off
+     Permissions-Policy ..................................... camera, geolocation, payment and USB are off; microphone is same-origin only (assistant voice input)
    Report-only (Content-Security-Policy-Report-Only): a description of what the application loads and connects to. A
    browser reports anything outside it, in its console, and blocks nothing: the policy is observed before it is ever
    enforced. Its limits:
@@ -69,14 +69,14 @@ function apiOrigin(url: string): string | null {
 }
 
 /** The report-only policy. `dev`: next dev also evaluates code (React Refresh, source maps), which a build never does. */
-function contentSecurityPolicy(dev: boolean, api: string | null): string {
+function contentSecurityPolicy(dev: boolean, api: string | null, evidox: string | null = null): string {
   return [
     "default-src 'self'",
     `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""}`,
     "style-src 'self' 'unsafe-inline'",  // React style attributes
     "img-src 'self' data:",               // app/globals.css draws the select arrow as a data: image
     "font-src 'self'",                    // IBM Plex is served from this app (next/font, app/layout.tsx)
-    `connect-src 'self'${api ? ` ${api}` : ""}`,
+    `connect-src 'self'${api ? ` ${api}` : ""}${evidox && evidox !== api ? ` ${evidox}` : ""}`,   // evidox: the public assistant's own API, only when configured
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -94,14 +94,15 @@ const nextConfig: NextConfig = {
   async headers() {
     const dev = process.env.NODE_ENV !== "production";
     const api = apiOrigin(process.env.NEXT_PUBLIC_API_URL || DEFAULT_API_URL);
+    const evidox = process.env.NEXT_PUBLIC_EVIDOX_API_BASE ? apiOrigin(process.env.NEXT_PUBLIC_EVIDOX_API_BASE) : null;
     return [{
       source: "/:path*",
       headers: [
-        { key: "Content-Security-Policy-Report-Only", value: contentSecurityPolicy(dev, api) },
+        { key: "Content-Security-Policy-Report-Only", value: contentSecurityPolicy(dev, api, evidox) },
         { key: "X-Frame-Options", value: "DENY" },
         { key: "X-Content-Type-Options", value: "nosniff" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-        { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()" },
+        { key: "Permissions-Policy", value: "camera=(), microphone=(self), geolocation=(), payment=(), usb=()" },
       ],
     }];
   },

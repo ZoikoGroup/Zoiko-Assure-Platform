@@ -1,0 +1,307 @@
+{
+ "schema": "evidox-gates/1",
+ "note": "Mirrors Doc 09 G01-G10. A gate is open only when its decisions are APPROVED with evidence, every required case has a real pass, required drills pass, and a complete signed approval whose evidence_digest matches the evidence computed at decision time.",
+ "gates": [
+  {
+   "id": "G01",
+   "evidence_id": "BRD-01",
+   "decision": "Product approves public-only V1; no unsupported feature or statutory claims.",
+   "required_adrs": [
+    "D-02",
+    "D-08"
+   ],
+   "required_cases": [],
+   "required_drills": [],
+   "signoff_roles": [
+    "Product"
+   ]
+  },
+  {
+   "id": "G02",
+   "evidence_id": "SEC-01",
+   "decision": "Network and policy prove no tenant or vault access from public chat.",
+   "required_adrs": [
+    "D-01"
+   ],
+   "required_cases": [
+    "UAT-01",
+    "UAT-02",
+    "CT-01"
+   ],
+   "required_drills": [],
+   "signoff_roles": [
+    "Security Architecture"
+   ]
+  },
+  {
+   "id": "G03",
+   "evidence_id": "KBR-01",
+   "decision": "Approved public corpus, signed manifest, verified revoke race.",
+   "required_adrs": [
+    "D-03"
+   ],
+   "required_cases": [
+    "UAT-03",
+    "UAT-04",
+    "UAT-05",
+    "UAT-06",
+    "UAT-07",
+    "UAT-09",
+    "UAT-28",
+    "UAT-30",
+    "UAT-31",
+    "UAT-32",
+    "CT-03",
+    "CT-10"
+   ],
+   "required_drills": [
+    "RB-01",
+    "RB-07"
+   ],
+   "signoff_roles": [
+    "Knowledge Governance"
+   ]
+  },
+  {
+   "id": "G04",
+   "evidence_id": "AIQ-01",
+   "decision": "All material claims verified; negative legal / injection evaluations pass.",
+   "required_adrs": [
+    "D-03",
+    "D-04"
+   ],
+   "required_cases": [
+    "UAT-08",
+    "UAT-10",
+    "UAT-11",
+    "UAT-12",
+    "UAT-13",
+    "CT-04",
+    "CT-05"
+   ],
+   "required_drills": [
+    "RB-02",
+    "RB-03"
+   ],
+   "signoff_roles": [
+    "AI Quality",
+    "Security"
+   ]
+  },
+  {
+   "id": "G05",
+   "evidence_id": "FE-01",
+   "decision": "WF-01-04 public UX plus WF-KB-01/01B & WF-OPS-01 restricted permissions pass.",
+   "required_adrs": [
+    "D-02"
+   ],
+   "required_cases": [
+    "UAT-25",
+    "UAT-26",
+    "UAT-27",
+    "UAT-29",
+    "CT-11"
+   ],
+   "required_drills": [],
+   "signoff_roles": [
+    "Frontend",
+    "Accessibility"
+   ]
+  },
+  {
+   "id": "G06",
+   "evidence_id": "CRM-01",
+   "decision": "Consent, idempotent case acceptance, outbox and failure states pass.",
+   "required_adrs": [
+    "D-05"
+   ],
+   "required_cases": [
+    "UAT-17",
+    "UAT-18",
+    "UAT-19",
+    "UAT-20",
+    "CT-06",
+    "CT-07",
+    "CT-08"
+   ],
+   "required_drills": [
+    "RB-05"
+   ],
+   "signoff_roles": [
+    "CRM / Support Operations"
+   ]
+  },
+  {
+   "id": "G07",
+   "evidence_id": "DPR-01",
+   "decision": "Privacy notice, data classes, retention, transfers and deletion pass.",
+   "required_adrs": [
+    "D-04",
+    "D-06",
+    "D-08"
+   ],
+   "required_cases": [
+    "UAT-23",
+    "UAT-24",
+    "CT-12"
+   ],
+   "required_drills": [],
+   "signoff_roles": [
+    "Data Protection"
+   ]
+  },
+  {
+   "id": "G08",
+   "evidence_id": "QA-01",
+   "decision": "52/52 release-blocking acceptance cases pass with traceable evidence.",
+   "required_adrs": [],
+   "required_cases": [
+    "AT-01",
+    "AT-02",
+    "AT-03",
+    "AT-04",
+    "AT-05",
+    "AT-06",
+    "AT-07",
+    "AT-08",
+    "AT-09",
+    "AT-10",
+    "AT-11",
+    "AT-12",
+    "AT-13",
+    "AT-14",
+    "AT-15",
+    "AT-16",
+    "AT-17",
+    "AT-18",
+    "KB-AT-01",
+    "KB-AT-02",
+    "KB-AT-03",
+    "KB-AT-04",
+    "KB-AT-05",
+    "KB-AT-06",
+    "KB-AT-07",
+    "KB-AT-08",
+    "KB-AT-09",
+    "KB-AT-10",
+    "KB-AT-11",
+    "KB-AT-12",
+    "KB-AT-13",
+    "KB-AT-14",
+    "KB-AT-15",
+    "KB-AT-16",
+    "ENG-01",
+    "ENG-02",
+    "ENG-03",
+    "ENG-04",
+    "ENG-05",
+    "ENG-06",
+    "ENG-07",
+    "ENG-08",
+    "ENG-09",
+    "ENG-10",
+    "ENG-11",
+    "ENG-12",
+    "ENG-13",
+    "ENG-14",
+    "ENG-15",
+    "ENG-16",
+    "ENG-17",
+    "ENG-18",
+    "CT-01",
+    "CT-02",
+    "CT-03",
+    "CT-04",
+    "CT-05",
+    "CT-06",
+    "CT-07",
+    "CT-08",
+    "CT-09",
+    "CT-10",
+    "CT-11",
+    "CT-12",
+    "UAT-01",
+    "UAT-02",
+    "UAT-03",
+    "UAT-04",
+    "UAT-05",
+    "UAT-06",
+    "UAT-07",
+    "UAT-08",
+    "UAT-09",
+    "UAT-10",
+    "UAT-11",
+    "UAT-12",
+    "UAT-13",
+    "UAT-14",
+    "UAT-15",
+    "UAT-16",
+    "UAT-17",
+    "UAT-18",
+    "UAT-19",
+    "UAT-20",
+    "UAT-21",
+    "UAT-22",
+    "UAT-23",
+    "UAT-24",
+    "UAT-25",
+    "UAT-26",
+    "UAT-27",
+    "UAT-28",
+    "UAT-29",
+    "UAT-30",
+    "UAT-31",
+    "UAT-32"
+   ],
+   "required_drills": [],
+   "signoff_roles": [
+    "QA"
+   ]
+  },
+  {
+   "id": "G09",
+   "evidence_id": "OPS-01",
+   "decision": "Pilot targets approved; dashboards, incident drill, rollback owner on duty.",
+   "required_adrs": [
+    "D-07"
+   ],
+   "required_cases": [
+    "UAT-14",
+    "UAT-15",
+    "UAT-16",
+    "UAT-22",
+    "CT-02",
+    "CT-09"
+   ],
+   "required_drills": [
+    "RB-03",
+    "RB-04",
+    "RB-06"
+   ],
+   "signoff_roles": [
+    "Operations"
+   ]
+  },
+  {
+   "id": "G10",
+   "evidence_id": "AUT-01",
+   "decision": "Governing architecture and production release signatures reconciled.",
+   "required_adrs": [
+    "D-01",
+    "D-02",
+    "D-03",
+    "D-04",
+    "D-05",
+    "D-06",
+    "D-07",
+    "D-08"
+   ],
+   "required_cases": [],
+   "required_drills": [],
+   "signoff_roles": [
+    "CTO",
+    "Security Architecture"
+   ]
+  }
+ ]
+}

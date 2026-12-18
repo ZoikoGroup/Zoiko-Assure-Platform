@@ -81,7 +81,7 @@ test("the enforced headers: no framing, no type sniffing, no page addresses to o
   assert.equal(h["X-Frame-Options"], "DENY");
   assert.equal(h["X-Content-Type-Options"], "nosniff");
   assert.equal(h["Referrer-Policy"], "strict-origin-when-cross-origin");
-  assert.equal(h["Permissions-Policy"], "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+  assert.equal(h["Permissions-Policy"], "camera=(), microphone=(self), geolocation=(), payment=(), usb=()");
 });
 
 test("the existing configuration is kept", () => {
