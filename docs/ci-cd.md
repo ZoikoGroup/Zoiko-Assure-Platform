@@ -32,7 +32,7 @@ Older CI runs on the same PR or branch are cancelled when a new commit arrives. 
 
 | Job (check name) | Does | Fails on |
 |---|---|---|
-| `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors |
+| `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `node --test lib/teamAccess.test.mjs` (Team & Access helpers and their backend drift checks) → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors; any Team & Access unit test failed or skipped, or fewer than 22 passed |
 | `backend-unit` | Python 3.12 in a fresh venv: `pip install -r backend/requirements.txt` → `pip check` → `pytest tests` on the throwaway SQLite database that `conftest.py` creates | install or dependency conflicts; any failure or error; any skip not marked `PostgreSQL-only` |
 | `backend-postgres` | PostgreSQL 17 → migration tool on a fresh database → RLS tests → full backend suite (details below) | the database is unavailable; any migration command fails; any RLS test skipped or failed; any failure, error or skip in the full suite |
 | `security` | repository hygiene; `npm audit` as a report only | committed secrets or private runtime files (npm advisories never fail it) |

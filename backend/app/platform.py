@@ -119,10 +119,33 @@ def audit(db: Session, *, action: str, object_type: str, object_id: str, actor=N
                       reason=reason, record_seq=record_seq if record_seq is not None else next_record_seq(db)))
 
 
-def to_dict(obj) -> dict:
-    """Serialize an ORM row (bytes columns are never exposed)."""
+# Columns of rows every organisation can read (no RLS, shared) whose values are not for every organisation: cross-
+# organisation or platform-internal content that a response carries only when its route names the column (security
+# review L2). The routes that do are reviewed in tests/test_restricted_serialization.py.
+#   * evidence_ledger_checkpoint.leaves: each organisation's tenant ID, ledger position and head hash in a checkpoint;
+#   * catalog_rule_draft.shadow_report, catalog_content_release.shadow_summary: the content-operations shadow run's counts
+#     over every organisation's subjects (API-001 §17; engines/corrections.shadow_summary_for).
+RESTRICTED_COLUMNS: dict[str, frozenset[str]] = {
+    "evidence_ledger_checkpoint": frozenset({"leaves"}),
+    "catalog_rule_draft": frozenset({"shadow_report"}),
+    "catalog_content_release": frozenset({"shadow_summary"}),
+}
+
+
+def to_dict(obj, *, include_restricted: tuple[str, ...] = ()) -> dict:
+    """Serialize an ORM row (bytes columns are never exposed).
+
+    Restricted columns (RESTRICTED_COLUMNS) are left out unless the caller names them in ``include_restricted``: a new
+    response that serialises one of these rows cannot leak them by default. Naming a column that is not restricted in
+    this row's table is a programming error (TypeError), so a misspelt opt-in fails instead of passing silently."""
+    restricted = RESTRICTED_COLUMNS.get(obj.__table__.name, frozenset())
+    included = frozenset(include_restricted)
+    if not included <= restricted:
+        raise TypeError(f"to_dict: {sorted(included - restricted)} are not restricted columns of {obj.__table__.name}")
     out = {}
     for col in obj.__table__.columns:
+        if col.key in restricted and col.key not in included:
+            continue
         v = getattr(obj, col.key)
         if isinstance(v, (bytes, bytearray)):
             continue

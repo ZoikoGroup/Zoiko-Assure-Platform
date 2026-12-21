@@ -1,6 +1,6 @@
 # Zoiko Assure CI. Documented in docs/ci-cd.md.
 #
-#   frontend          npm ci -> tsc --noEmit -> next build                 (public NEXT_PUBLIC_* config only)
+#   frontend          npm ci -> tsc --noEmit -> Team & Access unit tests -> next build  (public NEXT_PUBLIC_* config only)
 #   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL)
 #   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite
 #   security          repository hygiene (secrets / private runtime files) + npm advisories (report only)
@@ -71,6 +71,20 @@ jobs:
 
       - name: Assure Copilot tests (node:test)
         run: node --test lib/copilot/copilot.test.mjs
+
+      # Node's built-in runner; Node 22.18 and later strip the TypeScript types of lib/teamAccess.ts. node --test
+      # passes when a file defines no tests, so the TAP summary is checked: at least 22 passed, none failed or skipped.
+      - name: Team & Access unit tests (node --test lib/teamAccess.test.mjs)
+        run: |
+          tap="$RUNNER_TEMP/team-access.tap"
+          node --test --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination="$tap" lib/teamAccess.test.mjs
+          passed="$(sed -n 's/^# pass //p' "$tap")"; failed="$(sed -n 's/^# fail //p' "$tap")"
+          skipped="$(sed -n 's/^# skipped //p' "$tap")"; todo="$(sed -n 's/^# todo //p' "$tap")"
+          if [ "${passed:-0}" -lt 22 ] || [ "${failed:-1}" != 0 ] || [ "${skipped:-1}" != 0 ] || [ "${todo:-1}" != 0 ]; then
+            echo "::error title=Team & Access tests::expected at least 22 passed and none failed, skipped or todo; got pass=${passed:-?} fail=${failed:-?} skipped=${skipped:-?} todo=${todo:-?}"
+            exit 1
+          fi
 
       # `next lint` is not run: the project has no ESLint configuration yet and the command would prompt to set
       # one up. Add a lint step here once a lint configuration is committed.
@@ -521,7 +535,7 @@ jobs:
           --require test_recovery_rejection_confirmation=19
           --require test_golden_vector_id_validation=47
           --require test_creation_idempotency=48
-          --require test_team_access_role_administration=12
+          --require test_team_access_role_administration=18
           --require test_control_obligation_lookup=10
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL

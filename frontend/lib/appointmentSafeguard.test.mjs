@@ -129,7 +129,14 @@ test("removal: only a Super Admin removes an Organisation Admin or deactivates t
   // Suspension also ends their access (sessions revoked, sign-in refused while suspended), as rejecting a registration does.
   assert.match(PLATFORM, /revoked = _end_organisation_sessions\(db, tenant_id\) if body\.status == "SUSPENDED" else 0/);
   assert.match(PLATFORM, /revoked = 0 if approve else _end_organisation_sessions\(db, tenant_id\)/);
-  assert.match(PLATFORM, /def _end_organisation_sessions\([\s\S]*?AuthSession\.revoked_at\.is_\(None\)\)\)\.scalars\(\):\n\s+s\.revoked_at, revoked = now, revoked \+ 1/);
+  // Every live session of the organisation's own people is revoked in one statement (a bulk UPDATE since the lock-order
+  // fix, T1-01): the record sequence is locked first, then only that organisation's people, only sessions not yet
+  // revoked, and the number revoked is what the caller reports.
+  const endSessions = PLATFORM.slice(PLATFORM.indexOf("def _end_organisation_sessions("), PLATFORM.indexOf("class ReviewIn("));
+  assert.match(endSessions, /^    lock_record_seq\(db\)/m);
+  assert.match(endSessions, /ids = \[a for \(a,\) in db\.execute\(select\(Actor\.actor_id\)\.where\(Actor\.tenant_id == tenant_id\)\)\]/);
+  assert.match(endSessions, /with capability\(db, "auth"\):[^\n]*\n\s+return db\.execute\(update\(AuthSession\)\.where\(AuthSession\.actor_id\.in_\(ids\), AuthSession\.revoked_at\.is_\(None\)\)\n\s+\.values\(revoked_at=datetime\.now\(timezone\.utc\)\)\n\s+\.execution_options\(synchronize_session=False\)\)\.rowcount/);
+  assert.ok(endSessions.indexOf("lock_record_seq(db)") < endSessions.indexOf("update(AuthSession)"), "the sequence is locked before any session");
 });
 
 test("the acknowledgement is not sent: the API refuses unknown fields, and the dialogs' requests are unchanged", () => {

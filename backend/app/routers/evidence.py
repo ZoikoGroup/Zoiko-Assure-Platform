@@ -19,7 +19,7 @@ from ..models import (ApplicabilityEvaluation, AssuranceSnapshot, EvidenceArtifa
                       EvidenceConflictEvent, EvidenceLedgerEvent, EvidencePackage, LedgerCheckpoint, LegalEntity,
                       LegalHold, LegalHoldEvent, ObligationInstance, PopulationManifest, SourceRun, TenantLedgerHead)
 from ..platform import audit, current_watermark, emit, ensure_utc, next_record_seq, to_dict
-from ..security import DOSSIER_READ, Ctx, authorize, entity_of, system_scope
+from ..security import DOSSIER_READ, Ctx, authorize, entity_of
 
 router = APIRouter()
 # Stage 4: how evidence and packages resolve to their legal entity, so entity-scoped roles reach their entity only.
@@ -93,10 +93,10 @@ def get_evidence(evidence_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, e
     head = ctx.db.get(TenantLedgerHead, ctx.tenant)
     cp = None
     if head and head.last_checkpointed_seq >= a.ledger_seq:
-        for c in ctx.db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at)).scalars():
-            if any(l["tenant_id"] == ctx.tenant and l["head_seq"] >= a.ledger_seq for l in c.leaves):
-                cp = c
-                break
+        # The earliest of the organisation's own checkpoints covering the artifact's manifest event; a cell checkpoint
+        # is never shown to an organisation (security review L1).
+        cp = next((c for c, leaf in reversed(evd.tenant_checkpoints(ctx.db, ctx.tenant))
+                   if leaf["head_seq"] >= a.ledger_seq), None)
     d["checkpoint"] = {"checkpoint_id": cp.checkpoint_id, "merkle_root": cp.merkle_root, "tsa_status": cp.tsa_status,
                        "created_at": cp.created_at.isoformat()} if cp else None
     if a.source_run_id:
@@ -313,16 +313,24 @@ def conflicts(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
 
 
 # ------------------------------------------------------------------ ledger / checkpoints (WF-EVD-03)
+def _checkpoint_view(cp: LedgerCheckpoint) -> dict:
+    """One of the organisation's own checkpoints as organisation routes show it: its recorded fields without the leaf
+    list (a restricted column, platform.to_dict) and without leaf_count, which in a cell checkpoint counts the
+    organisations with ledger activity in its window (security review L1)."""
+    d = to_dict(cp)
+    d.pop("leaf_count", None)
+    return d
+
+
 @router.get("/ledger")
 def ledger(limit: int = 200, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     head = ctx.db.get(TenantLedgerHead, ctx.tenant)
     events = ctx.db.execute(select(EvidenceLedgerEvent).where(EvidenceLedgerEvent.tenant_id == ctx.tenant)
                             .order_by(EvidenceLedgerEvent.ledger_seq.desc()).limit(limit)).scalars().all()
-    cps = ctx.db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc()).limit(20)).scalars().all()
+    # The organisation's own 20 latest checkpoints only: not the cell's checkpoint history (security review L1).
+    cps = [cp for cp, _ in evd.tenant_checkpoints(ctx.db, ctx.tenant)[:20]]
     return {"head": to_dict(head) if head else None, "events": [to_dict(e) for e in events],
-            "checkpoints": [{**{k: v for k, v in to_dict(c).items() if k != "leaves"},
-                             "includes_tenant": any(l["tenant_id"] == ctx.tenant for l in c.leaves)} for c in cps],
-            "signer_key_id": keys.signer_key_id()}
+            "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.signer_key_id()}
 
 
 @router.post("/ledger/verify")
@@ -334,10 +342,11 @@ def verify_ledger(ctx: Ctx = Depends(authorize("read", "verify"))):  # an integr
 
 @router.post("/ledger/checkpoint")
 def checkpoint(ctx: Ctx = Depends(authorize("checkpoint", "package"))):
-    with system_scope(ctx.db, "cell ledger checkpoint over all tenant heads"):
-        cp = evd.create_checkpoint(ctx.db)
+    """An organisation checkpoint: the caller's own organisation's ledger head only, taken in its own tenant context.
+    An organisation role no longer starts the cell job that updated every organisation's head (security review L1)."""
+    cp = evd.create_checkpoint(ctx.db, tenant_id=ctx.tenant)
     ctx.db.commit()
-    return {k: v for k, v in to_dict(cp).items() if k != "leaves"} if cp else {"message": "No changed tenant heads since last checkpoint"}
+    return _checkpoint_view(cp) if cp else {"message": "No new ledger events since this organisation's last checkpoint"}
 
 
 # ------------------------------------------------------------------ packages (WF-EVD-05/06)

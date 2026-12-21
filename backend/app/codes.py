@@ -6,6 +6,16 @@ COMPLIANT / NON_COMPLIANT code anywhere in this module (GLS-REQ-002).
 """
 from __future__ import annotations
 
+
+class ClientSafeValueError(ValueError):
+    """A ValueError whose message is approved for the API caller (security review I2). app/main.py ``value_error``
+    returns only this class's message to the client; any other ValueError gets a fixed message and a reference, and its
+    detail goes to the server log. Still a ValueError, so every existing ``except ValueError`` and
+    ``pytest.raises(ValueError)`` treats it exactly as before. Defined here, with no import, because this module is
+    part of the applicability evaluator's closure, which may load no other application module
+    (tests/test_applicability_evaluator_purity.py)."""
+
+
 DICTIONARY_VERSION = "ZA-GLS-001:1.0"
 ROLLUP_ENGINE_VERSION = "ZA-STA-001:rollup-1.0"
 EVALUATOR_BUILD = "za-applicability-evaluator:1.0.0"
@@ -177,9 +187,10 @@ ACTOR_TYPES = ["HUMAN", "SERVICE", "AGENT", "SIGNED_CONTENT", "EXTERNAL_AUDITOR"
 
 
 def assert_code(dimension: str, code: str) -> str:
-    """Reject undeclared controlled codes (GLS-REQ-001)."""
+    """Reject undeclared controlled codes (GLS-REQ-001). The refusal names only the dimension and the refused code, so
+    the API may show it to the caller (ClientSafeValueError)."""
     if code not in DIMENSIONS[dimension]:
-        raise ValueError(f"Undeclared {dimension} code: {code}")
+        raise ClientSafeValueError(f"Undeclared {dimension} code: {code}")
     return code
 
 
@@ -187,7 +198,7 @@ def assert_reason_code(code: str) -> str:
     """Reject reason codes the dictionary does not define (GLS-REQ-008, §08: REASON_CODES). Exact, case-sensitive
     membership, as assert_code: nothing is trimmed, upper-cased or replaced."""
     if code not in REASON_CODES:
-        raise ValueError(f"Undeclared reason code: {code}")
+        raise ClientSafeValueError(f"Undeclared reason code: {code}")
     return code
 
 
