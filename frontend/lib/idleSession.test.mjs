@@ -6,7 +6,7 @@
 // cannot run here); its behaviour is covered in the browser. Nothing is written.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import {
   ACTIVITY_CHANNEL, ACTIVITY_EVENTS, ACTIVITY_MESSAGE, IDLE_SIGN_OUT_MS, IDLE_WARNING_MS, SHARE_EVERY_MS, activityTime, countdown,
   durationText, idleState, nextTickIn, sessionEndText,
@@ -128,4 +128,54 @@ test("signing out is the usual sign-out, the server session is never said to be 
   assert.doesNotMatch(IDLE, /extends? your session|session (is|was) extended/i);
   // The note the sign-in page shows once (lib/actor.tsx SESSION_ENDED_KEY, app/login/page.tsx).
   assert.match(read("../app/login/page.tsx"), /Your session has ended, so you were signed out\./);
+});
+
+/* ------------------------------------------- the warning was drawn under other dialogs (SA5 audit, fixed in T3) */
+// Drawn in place at z-index 60, the warning was covered by any design-system dialog (components/ds Modal, also 60 and
+// portaled to the end of <body> as it opens) and by the security-key confirmation (65), while it still took Escape and
+// Tab as the topmost dialog: the countdown ran on, unseen, to the sign-out.
+
+/** A Tailwind z-index class's value: z-60 and z-[60] are both 60. */
+const zIndex = (cls) => { const m = /^z-\[?(\d+)\]?$/.exec(cls); assert.ok(m, cls); return Number(m[1]); };
+/** Every .tsx file under `dir` (a URL), recursively. */
+const tsxUnder = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory()
+  ? tsxUnder(new URL(`${e.name}/`, dir)) : e.name.endsWith(".tsx") ? [new URL(e.name, dir)] : []);
+
+test("the warning is drawn above every page dialog and the security-key confirmation, below the toasts", () => {
+  const layer = /^const LAYER = "relative (z-\S+)";$/m.exec(IDLE);
+  assert.ok(layer, "the warning is drawn in a layer of its own");
+  const z = zIndex(layer[1]);
+  const UI = read("../components/ui.tsx");
+  const FEEDBACK = read("../components/ds/Feedback.tsx");
+  const CONFIRM = read("../components/ActionConfirmation.tsx");
+  const uiModal = /export function Modal\([\s\S]*?className="za-overlay-in fixed inset-0 (z-\S+) /.exec(UI);
+  const dsModal = /export function Modal\([\s\S]*?createPortal\(\n\s+<div className="fixed inset-0 (z-\S+) /.exec(FEEDBACK);
+  const confirm = /^const LAYER = "relative (z-\S+)";$/m.exec(CONFIRM);
+  assert.ok(uiModal && dsModal && confirm, "the other dialogs' layers");
+  for (const [what, cls] of [["the shared Modal", uiModal[1]], ["the design-system Modal", dsModal[1]], ["the security-key confirmation", confirm[1]]]) {
+    assert.ok(z > zIndex(cls), `above ${what} (${cls}): ${layer[1]}`);
+  }
+  // Above every full-screen overlay of the app, and below the toasts, as the confirmation is.
+  const overlays = [new URL("../components/", import.meta.url), new URL("../app/", import.meta.url)].flatMap(tsxUnder)
+    .flatMap((f) => [...readFileSync(f, "utf8").matchAll(/\bfixed inset-0 (?:[\w/[\].:-]+ )*?(z-\[?\d+\]?)/g)].map((m) => [f.pathname, zIndex(m[1])]));
+  assert.ok(overlays.length >= 3, "the overlays were found");
+  for (const [file, oz] of overlays) assert.ok(oz < z, `${file}: a full-screen overlay at z-index ${oz} would cover the warning (${z})`);
+  const toasts = [/export function ToastProvider[\s\S]*?"fixed bottom-4 right-4 (z-\S+) /.exec(UI), / fixed bottom-4 right-4 (z-\S+) /.exec(FEEDBACK)];
+  for (const t of toasts) assert.ok(t && z < zIndex(t[1]), "below the toasts");
+
+  // Portaled to <body> in that layer, as the confirmation is, so no ancestor's stacking context can hold it under a
+  // page dialog; and only while a warning is due, so nothing touches <body> before (or on the server).
+  assert.match(IDLE, /^import \{ createPortal \} from "react-dom";$/m);
+  assert.match(IDLE, /if \(!open\) return null;\n\s+return createPortal\(\n\s+<div className=\{LAYER\}>\n\s+<Modal open=\{open\} onClose=\{stay\} /);
+  assert.match(IDLE, /<\/Modal>\n\s+<\/div>,\n\s+document\.body,\n\s+\);\n\}\n?$/);
+  // Every hook runs before that return, on every render, so the timer, listeners and focus are kept as they were.
+  const body = IDLE.slice(IDLE.indexOf("export function IdleSignOut()"));
+  const early = body.indexOf("if (!open) return null;");
+  assert.ok(early > 0);
+  assert.doesNotMatch(body.slice(early), /\buse[A-Z]\w*\(/, "no hook after the early return");
+  assert.match(body.slice(0, early), /useEffect\(\(\) => \{ if \(open\) stayButton\.current\?\.focus\(\); \}, \[open\]\);/);
+  // The shared Modal still, so it is one more dialog on the same stack: once open over another, it is the topmost and
+  // takes Escape (Stay signed in) and Tab. No second modal system.
+  assert.match(IDLE, /^import \{ Modal \} from "\.\/ui";$/m);
+  assert.doesNotMatch(IDLE, /from "\.\/ds"|role="dialog"|fixed inset-0/);
 });

@@ -18,8 +18,10 @@
      cancelled     the request was aborted on purpose
      unexpected    anything else: a fault in the page itself, never shown in its own technical words
    For a write (POST, PUT, PATCH, DELETE) whose answer never arrived or was a server fault, the outcome is unknown: the
-   server may have saved it. The wording says so and asks the person to check before trying again, because no write
-   endpoint takes an idempotency key and repeating one may duplicate it. */
+   server may have saved it. The wording says so and asks the person to check before trying again, because most write
+   endpoints take no idempotency key and repeating one may duplicate it. The exceptions are the Super Admin's four
+   organisation registry writes (create, rename, status change, appointment: SA5 BE-04, lib/registryRetry.ts), which
+   carry an Idempotency-Key; their own dialogs say that trying again cannot apply a change twice. */
 
 /** A troubleshooting identifier the server sent with a response. */
 export type ErrorReference = { label: string; value: string };
@@ -150,6 +152,9 @@ export const retryHelps = (e: unknown) => ["offline", "timeout", "malformed", "r
 
 /* ------------------------------------------------------------------------------------------------------ wording */
 const LOCATIONS = new Set(["body", "query", "path", "header", "cookie"]);
+/** Codes left out after their message: a security-key confirmation that did not happen (lib/api.ts confirmAction) or
+ *  was not accepted, whose message says all there is to do; the code would only read as something still required (T6). */
+const UNSHOWN_CODES = new Set(["STEP_UP_REQUIRED", "STEP_UP_FAILED"]);
 
 /** Readable text for an API `detail`: server sentences as written (but never an HTML error page), validation lists as
  *  "field: message" (without echoing the submitted input), and coded objects as their message plus a short summary of
@@ -174,7 +179,7 @@ export function describeDetail(d: unknown): string {
     if (issues.length) parts.push(`${issues.length} validation error(s): ${issues.slice(0, 3).map((i: any) => i.message).join("; ")}${issues.length > 3 ? "; …" : ""}`);
     if (typeof o.vectors?.failed === "number" && typeof o.vectors?.total === "number") parts.push(`${o.vectors.failed} of ${o.vectors.total} golden vectors failed`);
     const text = parts.join(". ");
-    const code = typeof o.error === "string" ? o.error : "";
+    const code = typeof o.error === "string" && !(text && UNSHOWN_CODES.has(o.error)) ? o.error : "";
     return code ? (text ? `${text} (${code})` : code) : text;
   }
   return String(d);

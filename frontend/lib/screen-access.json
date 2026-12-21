@@ -224,6 +224,7 @@
     "content_legal_review",
     "content_peer_review",
     "content_release",
+    "manage_organisations",
     "read"
    ]
   },

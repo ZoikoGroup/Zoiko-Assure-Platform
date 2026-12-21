@@ -4,11 +4,13 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { api, errText, replaceSession } from "@/lib/api";
 import { useAuth } from "@/lib/actor";
+import { recoveryErrorText } from "@/lib/keyRecovery";
 import {
-  ENROLMENT_CODE_LENGTH, assertionJSON, browserKeyProblem, creationOptions, enrolmentCode, registrationJSON, requestOptions,
-  webauthnAvailable, type Challenge, type CreationOptionsJSON, type RequestOptionsJSON, type StepUpResult, type StepUpStatus,
+  ENROLMENT_CODE_LENGTH, assertionJSON, browserKeyProblem, creationOptions, enrolmentCode, keyLabel, keysToUse, registrationJSON,
+  requestOptions, webauthnAvailable, type Challenge, type CreationOptionsJSON, type RequestOptionsJSON, type StepUpResult, type StepUpStatus,
 } from "@/lib/webauthn";
 import { Alert, Button, Field, Skeleton, TextInput } from "@/components/ds";
+import { LostKeyRecovery } from "./KeyRecovery";
 
 /* Security-key confirmation of a platform Super Admin's sign-in (security review D2; backend app/step_up.py, SA1 BE-07;
    ZA-IAM-001 IAM-REQ-006). The password alone opens nothing: until the session is confirmed with an enrolled key the
@@ -17,9 +19,12 @@ import { Alert, Button, Field, Skeleton, TextInput } from "@/components/ds";
 
    - With no key registered, it offers to register one. The signed-in session alone is not enough (BE-01 F1): the first
      key also needs the single-use enrolment code a platform operator issued for this account and gave the person by
-     another channel (backend app/enrolment.py). A further key needs a confirmation with a key already registered, and a
-     lost key is replaced through recovery approved by another Super Admin; neither is offered here (the server enforces
-     all of it).
+     another channel (backend app/enrolment.py). A further key needs a confirmation with a key already registered: it is
+     added from Users & Roles › Your Access (components/SecurityKeys.tsx, T9), not here (the server enforces all of it).
+   - With a key registered but lost, "Lost your key?" asks another Super Admin for recovery (components/KeyRecovery.tsx,
+     T8) and registers the replacement key with the one-time recovery code they hand over: the same two calls as a first
+     key, with that code as the enrolment code. The server then revokes every earlier key and ends the account's other
+     sessions, and the new key confirms the sign-in like any other.
    - Confirming replaces this session with a new one (new token, same expiry), which the app takes over at once
      (lib/actor.tsx adoptSession).
    - There is no other way to confirm: nothing weaker stands in for a security key (ZA-IAM-001 §20). */
@@ -34,7 +39,10 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
   const [statusError, setStatusError] = useState<unknown>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [problem, setProblem] = useState<string | null>(null);
-  const [registered, setRegistered] = useState(false);
+  // Which registration just succeeded: a first key, or a replacement registered with a recovery code.
+  const [registered, setRegistered] = useState<"first" | "recovery" | null>(null);
+  // "Lost your key?" was chosen: the recovery request and the replacement key's registration are shown instead.
+  const [recovering, setRecovering] = useState(false);
   const [label, setLabel] = useState("");
   const [code, setCode] = useState("");
   const enrolment_code = enrolmentCode(code);
@@ -55,7 +63,8 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { onBusy?.(phase !== "idle"); }, [phase, onBusy]);
 
-  const run = async (next: Phase, work: () => Promise<void>) => {
+  /** `refusal`: words for an API refusal this step knows better than the application's own (errText). */
+  const run = async (next: Phase, work: () => Promise<void>, refusal?: (e: unknown) => string | null) => {
     if (running.current) return;
     running.current = true;
     setPhase(next);
@@ -63,14 +72,17 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
     try {
       await work();
     } catch (e) {
-      setProblem(browserKeyProblem(e, next === "registering") ?? errText(e));
+      setProblem(browserKeyProblem(e, next === "registering") ?? refusal?.(e) ?? errText(e));
     } finally {
       running.current = false;
       setPhase("idle");
     }
   };
 
-  const register = () => run("registering", async () => {
+  /** Registers a key with the code typed in: the operator's enrolment code for a first key or, with `recovery`, the
+   *  recovery code another Super Admin handed over, which replaces the lost keys (lib/keyRecovery.ts). The same two calls
+   *  either way; the server tells the codes apart and refuses one that does not apply. */
+  const register = (recovery: boolean) => run("registering", async () => {
     if (!enrolment_code) return;  // the button waits for a whole code
     const o = await api<Challenge<CreationOptionsJSON>>("/auth/webauthn/registration/options", { method: "POST", json: { enrolment_code } });
     const created = await navigator.credentials.create({ publicKey: creationOptions(o.public_key) });
@@ -82,11 +94,23 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
         label: label.trim() || null, enrolment_code,
       },
     });
-    setRegistered(true);
+    // Said only now, after the server has answered 201: the key is registered (and, for a recovery, the lost ones revoked).
+    setRegistered(recovery ? "recovery" : "first");
+    setRecovering(false);
     setLabel("");
     setCode("");
     await load();
-  });
+  }, recovery ? (e) => recoveryErrorText(e, true) : undefined);
+
+  // Entering or leaving recovery starts afresh: no code, name or message is carried from one form to the other.
+  const recover = (on: boolean) => {
+    if (phase !== "idle") return;
+    setRecovering(on);
+    setCode("");
+    setLabel("");
+    setProblem(null);
+    setRegistered(null);
+  };
 
   const confirm = () => run("confirming", async () => {
     const o = await api<Challenge<RequestOptionsJSON>>("/auth/step-up/options", { method: "POST" });
@@ -113,7 +137,13 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
       </div>
 
       {problem && <Alert tone="critical" live="assertive">{problem}</Alert>}
-      {registered && !problem && <Alert tone="verified" live="polite">Security key registered. Now use it to confirm.</Alert>}
+      {registered && !problem && (
+        <Alert tone="verified" live="polite">
+          {registered === "recovery"
+            ? "Replacement security key registered. Your earlier keys no longer work and your other sessions have ended. Now use the new key to confirm."
+            : "Security key registered. Now use it to confirm."}
+        </Alert>
+      )}
 
       {status?.paused ? (
         // The TEMPORARY local-development pause (backend app/mfa_pause.py): the server refuses every key ceremony, so
@@ -152,22 +182,57 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
           <Field label="Key name" optional hint="Helps you tell your keys apart later, for example “YubiKey 5C”.">
             <TextInput value={label} maxLength={100} onChange={(e) => setLabel(e.target.value)} disabled={phase !== "idle"} autoComplete="off" />
           </Field>
-          <Button variant="primary" icon={KeyRound} onClick={() => void register()} loading={phase === "registering"}
+          <Button variant="primary" icon={KeyRound} onClick={() => void register(false)} loading={phase === "registering"}
             disabled={phase !== "idle" || !enrolment_code}>
             {phase === "registering" ? "Waiting for your security key…" : "Register a security key"}
           </Button>
         </div>
+      ) : recovering ? (
+        <div className="space-y-4">
+          <LostKeyRecovery />
+          <div className="space-y-3 border-t border-line pt-4">
+            <div>
+              <h4 className="type-secondary font-semibold text-fg">Register your replacement key</h4>
+              <p className="mt-0.5 type-caption text-fg-secondary">
+                Enter the one-time recovery code the Super Admin who approved your request gave you (or, in an emergency, your platform
+                operator), then register a new security key with it. A code works once, for your account only, and only for a short time.
+              </p>
+            </div>
+            <Field label="Recovery code" required hint={`${ENROLMENT_CODE_LENGTH} letters and digits, as they were given to you. Spaces and hyphens don't matter.`}>
+              <TextInput value={code} maxLength={64} onChange={(e) => setCode(e.target.value)} disabled={phase !== "idle"}
+                autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+                className="font-mono" />
+            </Field>
+            <Field label="Key name" optional hint="Helps you tell your keys apart later, for example “YubiKey 5C”.">
+              <TextInput value={label} maxLength={100} onChange={(e) => setLabel(e.target.value)} disabled={phase !== "idle"} autoComplete="off" />
+            </Field>
+            <Button variant="primary" icon={KeyRound} onClick={() => void register(true)} loading={phase === "registering"}
+              disabled={phase !== "idle" || !enrolment_code}>
+              {phase === "registering" ? "Waiting for your new security key…" : "Register replacement key"}
+            </Button>
+          </div>
+          <button type="button" onClick={() => recover(false)} disabled={phase !== "idle"}
+            className="type-caption font-semibold text-accent-fg underline-offset-4 hover:underline disabled:opacity-50">
+            I have my key: confirm with it instead
+          </button>
+        </div>
       ) : (
         <div className="space-y-3">
           <p className="type-caption text-fg-secondary">
+            {/* Keys by the names the person gave them, never by their IDs (T6; lib/webauthn.ts keyLabel). */}
             {status.credentials.length === 1
-              ? <>Registered key: <b className="text-fg">{status.credentials[0].label ?? "Unnamed key"}</b>.</>
-              : <>{status.credentials.length} keys registered: use any of them.</>}{" "}
+              ? <>Registered key: <b className="text-fg">{keyLabel(status.credentials[0].label)}</b>.</>
+              : <><b className="text-fg">{keysToUse(status.credentials)}</b> can confirm it.</>}{" "}
             When you continue, your browser asks for the key; touch it or unlock it as it asks.
           </p>
           <Button variant="primary" icon={KeyRound} onClick={() => void confirm()} loading={phase === "confirming"} disabled={phase !== "idle"}>
             {phase === "confirming" ? "Waiting for your security key…" : "Confirm with security key"}
           </Button>
+          <p className="type-caption text-fg-secondary">
+            <button type="button" onClick={() => recover(true)} disabled={phase !== "idle"}
+              className="font-semibold text-accent-fg underline-offset-4 hover:underline disabled:opacity-50">Lost your key?</button>{" "}
+            Ask another Super Admin to approve replacing it.
+          </p>
         </div>
       )}
     </section>

@@ -4,7 +4,9 @@
    lib/backendDependencies.test.mjs checks it, and components/platformDemo.tsx BackendRequired shows it.
 
    This describes gaps, never values. When a capability is built, its screen's data hook (use…Data.ts) is the seam
-   where the live read replaces the demonstration data, and its entry here is removed. */
+   where the live read replaces the demonstration data, and its entry here is removed. Source Integrity is live since
+   T20 (its hook reads and verifies the content releases); its entry is what it still waits for, a trust anchor, which
+   components/source-integrity/SourceIntegrity.tsx shows. */
 
 export type BackendDependency = {
   /** The SA1 backend item. */
@@ -22,14 +24,12 @@ export const BACKEND_DEPENDENCIES: Record<DemoScreen, readonly BackendDependency
   "/source-integrity": [
     {
       id: "BE-18",
-      title: "Platform read of content releases and their verification",
-      needs: "A read of the published content releases (/catalog/releases) and their verification (/catalog/releases/{id}/verify) "
-        + "that the Super Admin may make, and a trust anchor for content-release signatures (RUL-ADR-06, C-07), so that an "
-        + "intact release can verify as VALID.",
-      // backend/app/routers/catalog.py CATALOG_READ (= security.py DOSSIER_READ + CONTENT_READERS); verify_release.
-      today: "Both reads serve organisation readers and content staff only: the Super Admin's one permission, "
-        + "manage_organisations, is not among those that read the catalogue. No trust anchor exists, so an intact release "
-        + "verifies as UNVERIFIABLE, never VALID.",
+      title: "Trust anchor for content-release signatures",
+      needs: "A trust anchor for content-release signatures (RUL-ADR-06, C-07), so that an intact release can verify as VALID.",
+      // backend/app/routers/catalog.py RELEASE_READER (T14) on releases and verify_release; verify_release's docstring.
+      today: "The Super Admin may list the published content releases (/catalog/releases) and verify them "
+        + "(/catalog/releases/{id}/verify); the backend records a result the first time this account sees it and whenever "
+        + "it changes. No trust anchor exists, so an intact release verifies as UNVERIFIABLE, never VALID.",
     },
   ],
   "/jit-access": [

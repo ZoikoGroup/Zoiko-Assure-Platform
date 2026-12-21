@@ -79,6 +79,24 @@ test("password (security review D1): no appointment creates, returns or shows a 
   }
 });
 
+test("password (security review D1): every Super Admin screen describes the enrolment link, none a temporary password", () => {
+  const REGISTRATION = read("../../backend/app/registration.py");
+  // What the backend does: no password from anyone; a single-use link, 72 hours, emailed to the appointee's own address.
+  assert.match(REGISTRATION, /^ADMIN_ENROLMENT_TTL = timedelta\(hours=72\)/m);
+  assert.match(REGISTRATION, /Their account is created without one and a single-use ADMIN_ENROLMENT link \(72 hours;/);
+  const identity = read("../components/PlatformIdentity.tsx");
+  assert.match(identity, /\{ title: "Enrolment links for Organisation Admins", icon: TicketCheck,\n\s+detail: "Creating an organisation or appointing an Organisation Admin creates their account without a password and emails them a single-use enrolment link, valid for 72 hours, through which they choose their own password\. No temporary password is created, shown or sent, and nobody else ever sees theirs\." \},/);
+  assert.match(identity, /no temporary password exists \.+ registration\.py, routers\/platform\.py/, "the page's own account of its sources");
+  const queue = read("../components/PlatformActionQueue.tsx");
+  assert.match(queue, /text: "Whether a newly appointed admin has used their emailed enrolment link to choose a password is not served to the Super Admin role\." \}/);
+  const demo = read("../app/design-system/super-admin/_planes/Tenants.tsx");
+  assert.match(demo, /In the application the admin is emailed a single-use enrolment link to choose their own password; this demonstration sends none\./);
+  const stale = /one-time password|issues a temporary password|temporary password, shown|replace(?:s|d)? (?:it|their temporary password)|admin&apos;s temporary password|One-time credentials/i;
+  for (const [name, src] of [["PlatformIdentity.tsx", identity], ["PlatformActionQueue.tsx", queue], ["design-system Tenants", demo], ["PlatformAdmin.tsx", ADMIN]]) {
+    assert.doesNotMatch(src, stale, name);
+  }
+});
+
 test("second approval (security review D1): an organisation with an active admin gets a request another Super Admin decides", () => {
   const appoint = PLATFORM.slice(PLATFORM.indexOf("def appoint_admin("), PLATFORM.indexOf("class DecisionIn"));
   assert.match(appoint, /owners = _active_owners\(db, tenant_id\)\n\s+if not owners:\n\s+_, enrolment = _appoint_admin\(/);
@@ -138,7 +156,8 @@ test("the acknowledgement is not sent: the API refuses unknown fields, and the d
   }
   // The bodies only; the SA5 BE-04 Idempotency-Key travels as a header (lib/registryRetry.ts).
   assert.match(ADMIN, /const json = \{\n\s+legal_name: f\.legal_name\.trim\(\),\n\s+entity: \{ legal_name: f\.entity_name\.trim\(\), country: f\.country\.trim\(\)\.toUpperCase\(\), registration_ref: f\.registration_ref\.trim\(\) \|\| null \},\n\s+admin: \{ display_name: f\.admin_name\.trim\(\), email: f\.admin_email\.trim\(\) \},\n\s+\};\n[^\n]*api\("\/platform\/organisations", \{ method: "POST", json, headers: keys\.headersFor\(json\) \}\)/);
-  assert.match(RECORD, /const json = \{ display_name: name\.trim\(\), email: email\.trim\(\) \};\n[\s\S]{0,400}?\/admins`, \{ method: "POST", json, headers: keys\.headersFor\(\{ org: org\.tenant_id, \.\.\.json \}\) \}\)/);
+  // T6: the request also names its target for the security-key confirmation (a client-side option, never sent).
+  assert.match(RECORD, /const json = \{ display_name: name\.trim\(\), email: email\.trim\(\) \};\n[\s\S]{0,400}?\/admins`, \{ method: "POST", json, headers: keys\.headersFor\(\{ org: org\.tenant_id, \.\.\.json \}\), confirmSubject: \{ id: org\.tenant_id, name: org\.legal_name \} \}\)/);
 });
 
 test("the acknowledgement is given for one address: changing it withdraws the acknowledgement", () => {

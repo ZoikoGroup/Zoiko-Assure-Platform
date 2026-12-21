@@ -88,7 +88,7 @@ test("after sign-in nobody is sent back to an account page; other same-origin pa
 
 test("lib/actor.tsx and the Shell use these rules (no page but the public ones is shown signed out)", () => {
   const actor = read("./actor.tsx");
-  assert.match(actor, /if \(!me && !isPublicAuthPath\(path\)\) router\.replace\(signedOutDestination\(path, isReturningDevice\(\)\)\)/);
+  assert.match(actor, /if \(!me && !isPublicAuthPath\(path\)\) router\.replace\(signedOutDestination\(`\$\{path\}\$\{window\.location\.search\}\$\{window\.location\.hash\}`, isReturningDevice\(\)\)\)/);
   assert.match(actor, /if \(actor\) markReturningDevice\(\)/);
   const shell = read("../components/Shell.tsx");
   assert.match(shell, /if \(isPublicAuthPath\(path\)\) return <div data-theme="light" className="contents">\{children\}<\/div>;/);
@@ -113,7 +113,8 @@ test("a signed-in person whose organisation awaits review sees only its status p
   assert.match(AUTH_PY, /d\["tenant_status"\] = t\.status if t else None/);
   assert.match(SECURITY_PY, /if tenant_status\(db, actor\) == ORG_PENDING_REVIEW:\n\s+raise HTTPException\(403, ORGANISATION_PENDING_REVIEW\)/);
   assert.match(read("./actor.tsx"), /reviewRedirect\(path, isPendingReview\(me\)\)/);
-  assert.match(read("../components/auth/hooks.ts"), /if \(isPendingReview\(me\)\) return APPROVAL_STATUS_PATH;/);
+  assert.match(read("./redirect.ts"), /if \(isPendingReview\(me\)\) return APPROVAL_STATUS_PATH;/);
+  assert.match(read("../components/auth/hooks.ts"), /return signInDestination\(me, next, window\.location\.origin,/);
   assert.match(read("../components/Shell.tsx"), /pending && path === APPROVAL_STATUS_PATH \? <div/);
 });
 

@@ -4,8 +4,9 @@
 //     node --test lib/backendDependencies.test.mjs
 // Each screen's dependencies (lib/backendDependencies.ts) are checked against the backend source they describe, which
 // is only read: if the backend gains the capability, or changes what it offers, this fails and the panel must change.
-// The screens' wiring is checked in their source: each shows its panel and still takes its data from its own data hook
-// (the seam a live read will replace). Nothing is written and no request is made.
+// The screens' wiring is checked in their source: each demonstration screen shows its panel and still takes its data
+// from its own data hook (the seam a live read will replace). Source Integrity is live since T20 (its own checks are in
+// lib/sourceIntegrity.test.mjs) and still shows the item it waits for. Nothing is written and no request is made.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -20,7 +21,8 @@ const backendTree = (dir) => readdirSync(path.join(FRONTEND, "../backend", dir),
   .filter((f) => String(f).endsWith(".py")).map((f) => backend(path.posix.join(dir, String(f).replace(/\\/g, "/"))));
 
 const SCREENS = {
-  "/source-integrity": { file: "components/source-integrity/SourceIntegrity.tsx", hook: "useSourceIntegrityData()", ids: ["BE-18"] },
+  // Live since T20: it reads and verifies the content releases, and BE-18 is what it still waits for.
+  "/source-integrity": { file: "components/source-integrity/SourceIntegrity.tsx", hook: "useSourceIntegrityData()", ids: ["BE-18"], live: true },
   "/jit-access": { file: "components/jit-access/JitAccess.tsx", hook: "useJitAccessData()", ids: ["BE-19"] },
   "/administrative-audit": { file: "components/administrative-audit/AdministrativeAudit.tsx", hook: "useAdministrativeAuditData(preview)", ids: ["BE-09", "BE-10"] },
 };
@@ -38,8 +40,9 @@ test("every demonstration screen names its SA1 backend items, each with what is 
   }
 });
 
-test("each screen shows its panel and keeps its data-hook seam; the panel itself makes no request", () => {
-  for (const [screen, { file, hook }] of Object.entries(SCREENS)) {
+test("each demonstration screen shows its panel and keeps its data-hook seam; the panel itself makes no request", () => {
+  for (const [screen, { file, hook, live }] of Object.entries(SCREENS)) {
+    if (live) continue;
     const src = read(file);
     assert.ok(src.includes(`<BackendRequired screen="${screen}" />`), `${file} shows the panel`);
     assert.ok(src.includes(hook), `${file} still reads through ${hook}`);
@@ -52,15 +55,32 @@ test("each screen shows its panel and keeps its data-hook seam; the panel itself
   assert.doesNotMatch(read("lib/backendDependencies.ts"), /^import /m, "plain data");
 });
 
+test("Source Integrity is live (T20) and still shows BE-18, without the demonstration panel or markers", () => {
+  const { file, hook } = SCREENS["/source-integrity"];
+  const src = read(file);
+  assert.ok(src.includes(hook), `${file} reads through ${hook}`);
+  assert.ok(src.includes('BACKEND_DEPENDENCIES["/source-integrity"]'), "it lists what it still waits for");
+  // BackendRequired says the screen shows demonstration data, which is no longer so.
+  assert.doesNotMatch(src, /<BackendRequired\b|useSyntheticDataBadge|DemoTag/);
+});
+
 /* --------------------------------------------------------------------------- each "today" against the backend */
-test("BE-18: the catalogue release reads are not served to the Super Admin, and an intact release cannot verify as VALID", () => {
+test("BE-18: the Super Admin may list and verify content releases (T14), but no trust anchor exists, so an intact release cannot verify as VALID", () => {
   const catalog = backend("app/routers/catalog.py");
   const security = backend("app/security.py");
+  // The catalogue read itself is unchanged and still excludes the Super Admin's permission...
   assert.match(catalog, /^CATALOG_READ = \(\*DOSSIER_READ, \*CONTENT_READERS\)$/m);
   const tuple = (name) => security.match(new RegExp(`^${name} = \\(([^)]*)\\)`, "m"))[1];
   assert.ok(!`${tuple("DOSSIER_READ")} ${tuple("CONTENT_READERS")}`.includes("manage_organisations"), "the Super Admin's permission is not a catalogue reader");
-  assert.match(catalog, /@router\.get\("\/releases"\)\ndef releases\(ctx: Ctx = Depends\(authorize\(\*CATALOG_READ\)\)\)/);
-  assert.match(catalog, /@router\.get\("\/releases\/\{release_id\}\/verify"\)\ndef verify_release\([^)]*authorize\(\*CATALOG_READ\)/);
+  // ...and only the two release routes add it, for a named HUMAN platform principal (security owner decision D2).
+  assert.match(catalog, /^RELEASE_READ = \(\*CATALOG_READ, "manage_organisations"\)$/m);
+  assert.match(catalog, /^_SUPER_ADMIN_READER = authorize\("manage_organisations", human=True, platform=True\)/m);
+  assert.match(catalog, /@router\.get\("\/releases"\)\ndef releases\(ctx: Ctx = Depends\(RELEASE_READER\)\)/);
+  assert.match(catalog, /@router\.get\("\/releases\/\{release_id\}\/verify"\)\ndef verify_release\([^)]*Depends\(RELEASE_READER\)\)/);
+  assert.equal(catalog.match(/Depends\(RELEASE_READER\)/g).length, 2, "no other catalogue route");
+  // "Today" says what is recorded: a result new for the caller, not every repeat.
+  assert.match(catalog, /A result is recorded \(content\.verify; ZA-SEC-001 §18\) when it is new for the\s+caller: the first verification and every change of result\. An identical repeat is a plain read and writes nothing\./);
+  // The remaining dependency: no trust anchor.
   assert.match(catalog, /while no content-release trust anchor exists \(RUL-ADR-06, C-07\) an intact release is\s+UNVERIFIABLE, never VALID/);
 });
 

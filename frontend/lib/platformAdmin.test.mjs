@@ -8,9 +8,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  ACCOUNT_STATUSES, HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX, REVIEW_DECISIONS, SIGN_IN_TYPES,
-  SWITCHABLE_STATUSES, USERS_TABS,
-  accountChangePath, accountStatus, accountTarget, adminAccountApplied, changeOutcome, filterHistory, reviewApplied, reviewOutcome,
+  ACCOUNT_STATUSES, EMAIL_TAKEN, EMAIL_UNAVAILABLE, HISTORY_KINDS, HISTORY_KIND_LABEL, NO_REGISTRY_FILTERS, ORG_STATUSES, REGISTRY_SEARCH_MAX,
+  REVIEW_DECISIONS, SIGN_IN_TYPES, SWITCHABLE_STATUSES, USERS_TABS,
+  accountChangePath, accountStatus, accountTarget, adminAccountApplied, appointmentDecision, appointmentNotDecidedText, appointmentOutcome,
+  approvedAppointmentText, changeOutcome, emailUnavailableText, filterHistory, foldRevocations, isEmailTaken, isEmailUnavailable, recheckOutcome,
+  reviewApplied, reviewOutcome, sentEnrolment,
   historyCounts, historyKind, holdsAdmin, lastActiveAdmin, matchesAdminSearch, nameApplied, namesActors, noActiveAdmin, readRegistryFilters, readUsersTab,
   registryQuery, staffAccountChangeable, staffAccountStatus, staffNames, statusApplied, targetStatus, withRegistryFilters,
 } from "./platformAdmin.ts";
@@ -387,7 +389,8 @@ test("BE-02: the dialog leaves the key confirmation to lib/api.ts and is used fo
   const users = fe("components/PlatformUsers.tsx");
   for (const [name, src] of [["organisation record", page], ["Users & Roles", users]]) {
     assert.match(src, /<ChangeAccountStatus<\w+>/, name);
-    assert.match(src, /api<\w+>\(accountChangePath\(\w+\.actor_id, target\), \{ method: "POST", json: \{ reason \} \}\)/, name);
+    // T6: named for the security-key confirmation by the account's name, not its ID (a client-side option, never sent).
+    assert.match(src, /api<\w+>\(accountChangePath\((\w+)\.actor_id, target\), \{ method: "POST", json: \{ reason \}, confirmSubject: \{ id: \1\.actor_id, name \} \}\)/, name);
     assert.doesNotMatch(src, /\/principals\/\$\{[^}]*\}\/(de|re)activate/, `${name}: the address is built in one place (accountChangePath)`);
   }
   assert.match(users, /staffAccountChangeable\(r, me\.actor_id\)/, "the list offers no change for one's own account");
@@ -403,4 +406,335 @@ test("BE-01 / BE-02: every account or role action the record's history can hold 
   const labels = page.match(/const EVENT_LABEL: Record<string, string> = \{([\s\S]*?)\n\};/);
   assert.ok(labels, "the history's label map");
   for (const a of actions) assert.match(labels[1], new RegExp(`"${a.replace(/\./g, "\.")}": "[^"]+"`), a);
+});
+
+/* ---------------------------------------------------------- SA5 contract fixes (T1): refusals, keys, history */
+const REGISTRATION = read("app/registration.py");
+const RETRY = read("app/engines/platform_retry.py");
+const PLATFORM_CORE = read("app/platform.py");
+const UNAVAILABLE = { status: 503, detail: { error: "EMAIL_UNAVAILABLE", message: "Email can't be sent right now, so this step isn't available. Try again later or contact support." } };
+
+test("EMAIL_UNAVAILABLE: the server refuses before it writes anything, so the outcome is never in doubt", () => {
+  assert.match(block(REGISTRATION, "def _require_mail("), /raise HTTPException\(503, \{"error": "EMAIL_UNAVAILABLE",/);
+  assert.equal(EMAIL_UNAVAILABLE, "EMAIL_UNAVAILABLE");
+  assert.ok(REGISTRATION.replace(/"\s*\n\s*"/g, "").includes(`"message": "${UNAVAILABLE.detail.message}"`), "the fixture's message is the server's");
+  // Create Organisation, Appoint Admin and Approve Appointment each check first: before the email check and any write.
+  for (const [marker, write] of [
+    ['@router.post("/organisations", status_code=201)', "provision_organisation("],
+    ['@router.post("/organisations/{tenant_id}/admins", status_code=201)', "_appoint_admin("],
+    ['@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve")', "_appoint_admin("],
+  ]) {
+    const route = block(PLATFORM, marker);
+    const check = route.indexOf("_require_mail()");
+    assert.ok(check > 0, `${marker} checks that email can be sent`);
+    assert.ok(check < route.indexOf("_email_taken("), `${marker}: before the email address check`);
+    assert.ok(check < route.indexOf(write), `${marker}: before ${write}`);
+  }
+  // A failed request leaves no Idempotency-Key record, so trying again runs again (it is never "in progress").
+  assert.match(RETRY, /The record is written in the action's own transaction: a failed request leaves none and its retry runs again\./);
+
+  assert.equal(isEmailUnavailable(UNAVAILABLE), true);
+  assert.equal(changeOutcome(UNAVAILABLE), "refused", "not an unknown outcome: nothing is read again as if it may have been saved");
+  assert.equal(changeOutcome({ status: 503 }), "unknown", "any other 503 may still hide a saved change");
+  assert.equal(changeOutcome({ status: 503, detail: { error: "OTHER" } }), "unknown");
+  assert.equal(isEmailUnavailable({ status: 500, detail: { error: "EMAIL_UNAVAILABLE" } }), false);
+  assert.equal(isEmailUnavailable({ status: 503, detail: "EMAIL_UNAVAILABLE" }), false);
+  assert.equal(emailUnavailableText(UNAVAILABLE), `${UNAVAILABLE.detail.message} Nothing was saved.`, "the server's own message");
+  assert.match(emailUnavailableText({ status: 503, detail: { error: "EMAIL_UNAVAILABLE" } }), /^Email can't be sent right now\b.* Nothing was saved\.$/);
+  for (const e of [{ status: 503 }, { status: 409, detail: EMAIL_TAKEN }, null, new TypeError("Failed to fetch")]) assert.equal(emailUnavailableText(e), null);
+});
+
+test("EMAIL_TAKEN: a refusal of the address, never a sign that the organisation's record changed", () => {
+  assert.match(PLATFORM, /^EMAIL_TAKEN = "An account with this email already exists"$/m);
+  assert.equal(EMAIL_TAKEN, "An account with this email already exists");
+  const approve = block(PLATFORM, '@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve")');
+  assert.match(approve, /if _email_taken\(db, a\.email\):\n\s+raise HTTPException\(409, EMAIL_TAKEN\)/);
+  assert.ok(approve.indexOf("_email_taken(") < approve.indexOf("_appoint_admin("), "refused before the account is created");
+  const taken = { status: 409, detail: EMAIL_TAKEN };
+  assert.equal(isEmailTaken(taken), true);
+  assert.equal(changeOutcome(taken), "refused");
+  assert.equal(isEmailTaken({ status: 400, detail: EMAIL_TAKEN }), false);
+  assert.equal(isEmailTaken({ status: 409, detail: { error: "APPOINTMENT_DECIDED" } }), false);
+  // Every other 409 is still checked by one fresh read (a decided or expired appointment, a status already held …).
+  assert.equal(changeOutcome({ status: 409, detail: { error: "APPOINTMENT_DECIDED", message: "This appointment has been decided." } }), "stale");
+  assert.equal(changeOutcome({ status: 409, detail: "Account is already DEACTIVATED" }), "stale");
+});
+
+test("the record's dialogs show a refusal as one: Create Organisation, Appoint Admin and every registry change", () => {
+  const admin = fe("components/PlatformAdmin.tsx");
+  const page = fe("app/organisations/[id]/page.tsx");
+  // One text for a refusal: a key refusal, EMAIL_UNAVAILABLE's own message, or the server's explanation (EMAIL_TAKEN's).
+  assert.match(admin, /export function refusalText\(e: unknown\): string \{\n\s+return retryRefusalText\(e\) \?\? emailUnavailableText\(e\) \?\? errText\(e\);\n\}/);
+  // EMAIL_UNAVAILABLE is not an unknown outcome: no "may have been created / appointed" warning, no re-read.
+  assert.match(admin, /export function outcomeUnknown\(e: unknown\): boolean \{\n\s+if \(isEmailUnavailable\(e\)\) return false;/);
+  assert.match(admin, /\) : <Alert tone="critical" live="assertive">\{refusalText\(a\.error\)\}<\/Alert>\)\}/, "Create Organisation");
+  assert.match(page, /\) : <Alert tone="critical" live="assertive">\{refusalText\(a\.error\)\}<\/Alert>\)\}/, "Appoint Organisation Admin");
+  assert.match(page, /if \(problem\.kind === "refused"\) return <Alert tone="critical" live="assertive">\{refusalText\(problem\.error\)\}<\/Alert>;/,
+    "rename, status, review and appointment decisions");
+  assert.doesNotMatch(codeOf(admin) + codeOf(page), /retryRefusalText\(a\.error\) \?\? errText/);
+  // Approve Appointment goes through the shared change hook, so it takes the same refusal handling.
+  const decide = page.slice(page.indexOf("function DecideAppointment("));
+  assert.match(decide, /const c = useRegistryChange\(props\);/);
+  assert.match(decide, /\{c\.problem && <ChangeProblemAlert problem=\{c\.problem\} \/>\}/);
+});
+
+test("SA5 BE-04: an Idempotency-Key refusal of a rename or status change is shown as such, never as a changed record", () => {
+  const page = fe("app/organisations/[id]/page.tsx");
+  const hook = page.slice(page.indexOf("function useRegistryChange("), page.indexOf("function ChangeProblemAlert("));
+  const keyCheck = hook.indexOf("if (retryRefusalText(err) !== null) { registry.invalidate({ inProgress: isRetryInProgress(err) }); setProblem({ kind: \"refused\", error: err }); return; }");
+  assert.ok(keyCheck > 0, "the hook tells a key refusal apart");
+  assert.ok(keyCheck < hook.indexOf("const outcome = changeOutcome(err);"), "before a 409 is taken as a changed record");
+  // Both dialogs send a key, and the comments no longer say these endpoints take none.
+  for (const name of ["EditName", "ChangeStatus"]) {
+    const dialog = page.slice(page.indexOf(`function ${name}(`), page.indexOf("\n}\n", page.indexOf(`function ${name}(`)));
+    assert.match(dialog, /const c = useRegistryChange\(props\);/, name);
+    assert.match(dialog, /headers: keys\.headersFor\(\{ org: org\.tenant_id, \.\.\.json \}\)/, name);
+  }
+  assert.doesNotMatch(page, /Neither endpoint takes an idempotency key/);
+  assert.match(page, /A rename and a status change carry an Idempotency-Key/);
+  for (const op of ["RENAME", "STATUS"]) assert.match(RETRY, new RegExp(`^${op} = "platform\\.organisation\\.${op.toLowerCase()}"$`, "m"));
+});
+
+test("BE-01 / BE-02: the shared account and role actions have kinds of their own, not 'other'", () => {
+  assert.equal(historyKind("role.revoked"), "admin");
+  assert.equal(historyKind("account.deactivated"), "account");
+  assert.equal(historyKind("account.reactivated"), "account");
+  const shared = PLATFORM.match(/^SHARED_ADMIN_ACTIONS = \(([^)]*)\)$/m);
+  for (const a of [...shared[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1])) assert.notEqual(historyKind(a), "other", a);
+  assert.ok(HISTORY_KINDS.includes("account") && HISTORY_KIND_LABEL.account, "the filter offers account changes, labelled");
+  assert.deepEqual([...historyCounts([{ action: "account.deactivated" }, { action: "account.reactivated" }, { action: "role.revoked" }])],
+    [["admin", 1], ["account", 2]]);
+});
+
+test("BE-01: one removal writes role.revoked record(s), then organisation.admin_revoked, in the forms foldRevocations reads", () => {
+  assert.match(ACCOUNTS, /^ORG_ADMIN_ROLE = "TENANT_OWNER"$/m);
+  const service = block(PLATFORM, "def revoke_org_admin(");
+  const close = service.indexOf("close_assignment(db, a, actor=ctx.actor, reason=reason, authority=list(ctx.authority))");
+  const removal = service.indexOf('audit(db, action="organisation.admin_revoked"');
+  assert.ok(close > 0 && removal > close, "the role records first, then the removal's own, by the same actor");
+  assert.match(service, /for a in held:\n\s+close_assignment\(/, "one role record per assignment closed");
+  assert.match(service, /actor=ctx\.actor,\n\s+tenant_id=tenant_id, prior=ORG_ADMIN_ROLE, new="REVOKED",\n\s+reason=f"\{reason\} \(\{revoked\} session\(s\) revoked\); session \{db\.info\.get\('auth_session_id'\)\}"\[:2000\]\)/);
+  const closeFn = block(IAM, "def close_assignment(");
+  assert.match(closeFn, /audit\(db, action="role\.revoked", object_type="RoleAssignment", object_id=a\.assignment_id, actor=actor,/);
+  assert.match(closeFn, /reason=\(f"\{a\.role_code\} for \{a\.principal_id\} at \{a\.scope_type\} \{a\.scope_id\}; grantor authority "\n\s+f"\{','\.join\(authority\)\}; policy \{AUTHZ_POLICY_VERSION\}; \{a\.revoke_reason\}"\)\[:2000\]\)/);
+  assert.match(closeFn, /a\.revoke_reason, a\.revoked_record_seq = \(\n\s+REVOKED, now, actor\.actor_id, reason\.strip\(\), seq\)/, "the role record ends with the removal's reason");
+  // One locked counter numbers every record, so one transaction's records are consecutive, with no other change between.
+  assert.match(block(PLATFORM_CORE, "def next_record_seq("), /\.values\(current_seq=RecordSequence\.current_seq \+ 1\)/);
+  assert.equal([...PLATFORM.matchAll(/\bclose_assignment\(/g)].length, 1, "the platform routes revoke a role only in a removal");
+});
+
+test("foldRevocations: a removal is one entry carrying its role records; any other record stays an entry of its own", () => {
+  const ev = (seq, action, actor, reason) => ({ action, actor_id: actor, prior_state: null, new_state: null, reason, recorded_at: "2026-12-15T10:00:00Z", record_seq: seq });
+  const why = "Left the company";
+  const removal = (seq, actor = "sa-1", reason = why) => ev(seq, "organisation.admin_revoked", actor, `${reason} (1 session(s) revoked); session s-9`);
+  const role = (seq, actor = "sa-1", reason = why, who = "adm-1") =>
+    ev(seq, "role.revoked", actor, `TENANT_OWNER for ${who} at TENANT t-1; grantor authority manage_organisations; policy ZA-AUTHZ-1; ${reason}`);
+
+  const one = foldRevocations([removal(11), role(10), ev(5, "organisation.created", "sa-1", null)]);
+  assert.deepEqual(one.map((e) => e.record_seq), [11, 5], "newest first, one entry per change");
+  assert.deepEqual(one[0].revocations.map((r) => r.record_seq), [10]);
+  assert.equal(one[1].revocations, undefined);
+  assert.deepEqual([...historyCounts(one)], [["admin", 1], ["created", 1]], "a removal is counted once");
+  assert.equal(filterHistory(one, "admin").length, 1);
+
+  const two = foldRevocations([removal(12), role(11), role(10)]);
+  assert.equal(two.length, 1, "every assignment the removal closed");
+  assert.deepEqual(two[0].revocations.map((r) => r.record_seq), [10, 11], "oldest first");
+
+  const pair = foldRevocations([removal(21, "sa-1", "B"), role(20, "sa-1", "B", "adm-2"), removal(11, "sa-1", "B"), role(10, "sa-1", "B")]);
+  assert.deepEqual(pair.map((e) => [e.record_seq, e.revocations.map((r) => r.record_seq)]), [[21, [20]], [11, [10]]], "each removal keeps its own");
+
+  const odd = "Moved team (2 session(s) revoked); session note";
+  assert.equal(foldRevocations([removal(11, "sa-1", odd), role(10, "sa-1", odd)]).length, 1, "a reason that looks like the server's suffix");
+
+  for (const [label, events] of [
+    ["another actor", [removal(11), role(10, "sa-2")]],
+    ["another reason", [removal(11), role(10, "sa-1", "Something else")]],
+    ["another role", [removal(11), ev(10, "role.revoked", "sa-1", `SECURITY_ADMIN for x at TENANT t-1; grantor authority a; policy p; ${why}`)]],
+    ["another change between them", [removal(11), ev(10, "organisation.updated", "sa-1", "Renamed"), role(9)]],
+    ["no removal", [role(10)]],
+    ["a role record newer than the removal", [role(12), removal(11)]],
+    ["a removal recorded in another form", [ev(11, "organisation.admin_revoked", "sa-1", why), role(10)]],
+    ["a removal without an actor", [removal(11, null), role(10, null)]],
+    ["a role record without a reason", [removal(11), ev(10, "role.revoked", "sa-1", null)]],
+  ]) {
+    const out = foldRevocations(events);
+    assert.equal(out.length, events.length, `${label}: nothing folded, nothing lost`);
+    assert.ok(out.every((e) => !e.revocations), label);
+  }
+
+  const input = [removal(11), role(10)];
+  foldRevocations(input);
+  assert.equal(input.length, 2);
+  assert.equal("revocations" in input[0], false, "the record's own entries are never changed");
+
+  // The page folds before it counts, filters and lists, and still shows each role record with its removal.
+  const page = fe("app/organisations/[id]/page.tsx");
+  assert.match(page, /const events = useMemo\(\(\) => foldRevocations\(recorded\), \[recorded\]\);\n\s+const counts = useMemo\(\(\) => historyCounts\(events\), \[events\]\);/);
+  assert.match(page, /const shown = useMemo\(\(\) => filterHistory\(events, active\), \[events, active\]\);/);
+  assert.match(page, /\{e\.revocations\?\.map\(\(r\) => \(/);
+});
+
+test("D1: an approval says where the enrolment link went and when it expires, as far as its answer gives them", () => {
+  // The approval answers with the record, the decided request and what send_admin_enrolment returned: where the link
+  // went and when it expires (never the link). It takes no Idempotency-Key, so its answer is never a replay.
+  const approve = block(PLATFORM, '@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve")');
+  assert.match(approve, /admin, enrolment = _appoint_admin\(ctx, t, a\.display_name, a\.email, tasks, basis=basis\)/);
+  assert.match(approve, /out\["admin_enrolment"\] = enrolment/);
+  assert.doesNotMatch(approve, /idempotency_key|IdempotencyKey/);
+  assert.match(block(PLATFORM, "def _appoint_admin("), /enrolment = send_admin_enrolment\(ctx\.db, tasks, admin, t\.legal_name\)[\s\S]*return admin, enrolment/);
+  assert.match(REGISTRATION, /return \{"email": actor\.email, "status": "LINK_SENT", "expires_at": expires\}/);
+
+  const link = { email: "new.admin@acme.example", status: "LINK_SENT", expires_at: "2026-12-18T10:00:00+00:00" };
+  assert.deepEqual(sentEnrolment(link), { email: "new.admin@acme.example", expiresAt: "2026-12-18T10:00:00+00:00" });
+  assert.deepEqual(sentEnrolment({ ...link, expires_at: null }), { email: "new.admin@acme.example", expiresAt: null });
+  assert.deepEqual(sentEnrolment({ ...link, email: " " }), { email: null, expiresAt: "2026-12-18T10:00:00+00:00" });
+  for (const none of [undefined, null, "LINK_SENT", 42, {}, { ...link, status: "FAILED" }, { status: "LINK_SENT" },
+    { status: "LINK_SENT", email: "", expires_at: "" }, { status: "LINK_SENT", email: 7, expires_at: {} }]) {
+    assert.equal(sentEnrolment(none), null, JSON.stringify(none));
+  }
+
+  const who = "Ada Lovelace (ada@acme.example)";
+  const when = (iso) => `[${iso}]`;
+  const told = "The organisation's active Organisation Admins were told.";
+  const full = approvedAppointmentText(who, "Acme", link, when);
+  assert.ok(full.startsWith(`${who} is now an Organisation Admin of Acme. Enrolment link sent to new.admin@acme.example; it expires [2026-12-18T10:00:00+00:00].`), full);
+  assert.match(full, /They choose their own password through it; no password is shown to you or anyone else\./);
+  assert.match(full, /If the link expires unused, they can use “Forgot password” on the sign-in page\./);
+  assert.ok(full.endsWith(` ${told}`), full);
+  assert.doesNotMatch(full, /undefined|null|\[object/);
+  assert.match(approvedAppointmentText(who, "Acme", { ...link, expires_at: undefined }, when), /Enrolment link sent to new\.admin@acme\.example\. They choose/);
+  assert.match(approvedAppointmentText(who, "Acme", { ...link, email: null }, when), /Enrolment link emailed to them; it expires \[2026-12-18T10:00:00\+00:00\]\. They choose/);
+  // Nothing to name (the approval confirmed only by reading the record again, or an answer without the link): the
+  // message the page gave before, unchanged.
+  for (const missing of [undefined, null, {}, { ...link, status: "FAILED" }]) {
+    assert.equal(approvedAppointmentText(who, "Acme", missing, when),
+      `${who} is now an Organisation Admin of Acme and was emailed a single-use link to choose their own password. ${told}`);
+  }
+
+  // The page keeps this attempt's own answer about the link for its message (appointmentDecision, T4); an attempt with
+  // no answer has none.
+  const page = fe("app/organisations/[id]/page.tsx");
+  const decide = page.slice(page.indexOf("function DecideAppointment("));
+  assert.match(decide, /let enrolment: unknown = null;[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s+const d = appointmentDecision\(\{ appointmentId: appointment\.appointment_id, decision, who, organisation: org\.legal_name,\n\s+enrolment: \(\) => enrolment, when: \(iso\) => fmtDate\(iso, true\) \}\);\n\s+c\.send\(async \(\) => \{\n\s+const \{ admin_enrolment, appointment: _decided, \.\.\.record \} = await api<AppointmentResult>\(url, [^\n]*\n\s+enrolment = admin_enrolment;\n\s+return record;\n\s+\}, d\.applied, d\);/);
+  assert.doesNotMatch(decide, /admin_enrolment: _link/);
+  const own = appointmentDecision({ appointmentId: "ap-1", decision: "APPROVE", who, organisation: "Acme", enrolment: () => link, when });
+  assert.equal(own.saved(), full, "an approval's message is approvedAppointmentText with this attempt's own answer");
+  assert.equal(appointmentDecision({ appointmentId: "ap-1", decision: "APPROVE", who, organisation: "Acme", enrolment: () => undefined, when }).saved(),
+    `${who} is now an Organisation Admin of Acme and was emailed a single-use link to choose their own password. ${told}`);
+  // Rejecting, a refusal, a decision made elsewhere and an unknown outcome stay the shared change hook's, as before.
+  assert.match(decide, /const c = useRegistryChange\(props\);/);
+  const rejected = appointmentDecision({ appointmentId: "ap-1", decision: "REJECT", who, organisation: "Acme", enrolment: () => link, when });
+  assert.equal(rejected.saved(), `The appointment of ${who} was rejected; no account was created. ${told}`);
+});
+
+/* ---------------------------------- T4: an approval whose answer was lost is said only as the record shows it */
+const T4_WHO = "Ada Lovelace (ada@acme.example)";
+const T4_WHEN = (iso) => `[${iso}]`;
+const withRequest = (status, id = "ap-1") => ({ tenant_id: "t-1", legal_name: "Acme", admin_appointments: [
+  { appointment_id: "ap-0", status: "APPROVED" }, ...(status === undefined ? [] : [{ appointment_id: id, status }])] });
+/** What DecideAppointment hands the shared change hook, for a decision whose own answer never arrived (no enrolment). */
+const decisionOf = (decision) => appointmentDecision({ appointmentId: "ap-1", decision, who: T4_WHO, organisation: "Acme",
+  enrolment: () => null, when: T4_WHEN });
+/** What the dialog does once the record has been read again after a lost answer ("unknown") or a 409 ("stale"). */
+const afterLost = (decision, record, cause = "unknown") => { const d = decisionOf(decision); return recheckOutcome(record, cause, d.applied, d); };
+const LOST = "The connection failed before the server answered, but the record read again shows the change was saved.";
+
+test("T4: the statuses a request can show are the backend's, and the record lists only its 20 most recent", () => {
+  assert.match(MODELS, /^APPOINTMENT_PENDING, APPOINTMENT_APPROVED, APPOINTMENT_REJECTED = "PENDING", "APPROVED", "REJECTED"$/m);
+  const view = block(PLATFORM, "def _appointment_view(");
+  assert.match(view, /expired = a\.status == APPOINTMENT_PENDING and ensure_utc\(a\.expires_at\) <= now/);
+  assert.match(view, /"status": "EXPIRED" if expired else a\.status/);
+  assert.match(PLATFORM, /\.order_by\(AdminAppointment\.requested_at\.desc\(\)\)\.limit\(20\)\)\.scalars\(\)\]/);
+  // The approval writes APPROVED in the transaction that creates the account; a rejection REJECTED; neither runs on a
+  // request already decided or expired (409), so a record showing another state means this decision was not made.
+  assert.match(block(PLATFORM, '@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve")'), /a\.status, a\.decided_by, a\.decided_at = APPOINTMENT_APPROVED,/);
+  assert.match(block(PLATFORM, '@router.post("/organisations/{tenant_id}/admin-appointments/{appointment_id}/reject")'), /a\.status, a\.decided_by, a\.decided_at = APPOINTMENT_REJECTED,/);
+  assert.match(block(PLATFORM, "def _decidable_appointment("), /if a\.status != APPOINTMENT_PENDING:\n\s+raise HTTPException\(409, \{"error": "APPOINTMENT_DECIDED"/);
+
+  assert.deepEqual(appointmentOutcome(withRequest("APPROVED"), "ap-1", "APPROVE"), { kind: "decided" });
+  assert.deepEqual(appointmentOutcome(withRequest("REJECTED"), "ap-1", "REJECT"), { kind: "decided" });
+  assert.deepEqual(appointmentOutcome(withRequest("PENDING"), "ap-1", "APPROVE"), { kind: "pending" });
+  assert.deepEqual(appointmentOutcome(withRequest("REJECTED"), "ap-1", "APPROVE"), { kind: "other", status: "REJECTED" });
+  assert.deepEqual(appointmentOutcome(withRequest("APPROVED"), "ap-1", "REJECT"), { kind: "other", status: "APPROVED" });
+  assert.deepEqual(appointmentOutcome(withRequest("EXPIRED"), "ap-1", "APPROVE"), { kind: "other", status: "EXPIRED" });
+  assert.deepEqual(appointmentOutcome(withRequest("CANCELLED"), "ap-1", "APPROVE"), { kind: "other", status: "CANCELLED" });
+  // Not listed (an older request), or nothing readable: no conclusion. Another request's state is never taken for it.
+  for (const record of [withRequest(undefined), withRequest("APPROVED", "ap-9"), { admin_appointments: null }, {}, null, undefined,
+    { admin_appointments: "x" }, { admin_appointments: [null, 7, { appointment_id: "ap-1" }] }, withRequest(""), withRequest(42)]) {
+    assert.deepEqual(appointmentOutcome(record, "ap-1", "APPROVE"), { kind: "unknown" }, JSON.stringify(record));
+  }
+});
+
+test("T4: a lost approval answer, then a record showing it approved: success, said as confirmed by the record", () => {
+  const next = afterLost("APPROVE", withRequest("APPROVED"));
+  assert.ok("done" in next, "the dialog closes as made");
+  assert.equal(next.done, `${LOST} ${T4_WHO} is now an Organisation Admin of Acme and was emailed a single-use link to choose their own password. `
+    + "The organisation's active Organisation Admins were told.");
+  assert.doesNotMatch(next.done, /Enrolment link sent to|expires/, "no recipient or expiry is invented when no answer gave them");
+  // A 409 (another attempt or Super Admin approved it first), then the record shows it approved: said as already done.
+  const already = afterLost("APPROVE", withRequest("APPROVED"), "stale");
+  assert.match(already.done, /^Ada Lovelace \(ada@acme\.example\) had already been appointed: an earlier attempt or another Super Admin approved the request\./);
+});
+
+test("T4: a lost approval answer, then a record showing it rejected or expired: that state, never success", () => {
+  for (const [status, title, appointed] of [
+    ["REJECTED", "Not approved: the request was rejected", "Nobody was appointed through it."],
+    ["EXPIRED", "Not approved: the request expired before it was decided", "Nobody was appointed through it."],
+    ["CANCELLED", "Not approved: the request is recorded as CANCELLED", null],
+  ]) {
+    for (const cause of ["unknown", "stale"]) {
+      const next = afterLost("APPROVE", withRequest(status), cause);
+      assert.ok(!("done" in next), `${status}/${cause}: the dialog stays open`);
+      assert.equal(next.problem, cause === "stale" ? "stale" : "unconfirmed");
+      assert.equal(next.explained.title, title);
+      assert.match(next.explained.text, /shows that the request to appoint Ada Lovelace \(ada@acme\.example\) /);
+      assert.match(next.explained.text, /so your approval was not recorded\./);
+      if (appointed) assert.ok(next.explained.text.includes(appointed), status);
+      else assert.doesNotMatch(next.explained.text, /appointed through it|was appointed\./, "an unknown status says nothing of who was appointed");
+      assert.doesNotMatch(`${next.explained.title} ${next.explained.text}`, /is now an Organisation Admin|was saved|password/);
+    }
+  }
+  // A rejection that the record shows approved instead says so, and that they were appointed.
+  const reject = afterLost("REJECT", withRequest("APPROVED"));
+  assert.equal(reject.explained.title, "Not rejected: the request was approved");
+  assert.match(reject.explained.text, /so your rejection was not recorded\. Ada Lovelace \(ada@acme\.example\) was appointed\./);
+});
+
+test("T4: a lost approval answer, then a record that cannot settle it: the outcome is said to be unconfirmed", () => {
+  // Not listed (older than the 20 the record lists, or nothing readable): the outcome could not be confirmed.
+  for (const record of [withRequest(undefined), { tenant_id: "t-1", admin_appointments: null }, withRequest(7)]) {
+    const next = afterLost("APPROVE", record);
+    assert.equal(next.problem, "unconfirmed");
+    assert.equal(next.explained.title, "The outcome could not be confirmed");
+    assert.match(next.explained.text, /does not list the request to appoint Ada Lovelace \(ada@acme\.example\) \(it lists the 20 most recent requests\), so whether it was approved is not known\./);
+  }
+  // Still PENDING: not made; the dialog's usual "not confirmed" (sending again is safe: a decided request is refused).
+  const pending = afterLost("APPROVE", withRequest("PENDING"));
+  assert.deepEqual(pending, { problem: "unconfirmed", explained: null });
+  assert.equal(appointmentNotDecidedText({ kind: "pending" }, "APPROVE", T4_WHO), null);
+  assert.equal(appointmentNotDecidedText({ kind: "decided" }, "APPROVE", T4_WHO), null);
+  // Success is never said because the request was sent: only a record that shows the change closes the dialog.
+  const never = recheckOutcome({}, "unknown", () => false, { saved: () => "saved", already: () => "already" });
+  assert.deepEqual(never, { problem: "unconfirmed", explained: null });
+
+  // The page: the shared hook decides through recheckOutcome; a specific reason is shown as such; a record that could
+  // not be read again still says the change may have been saved and asks for a reload.
+  const page = fe("app/organisations/[id]/page.tsx");
+  const hook = page.slice(page.indexOf("function useRegistryChange("), page.indexOf("function ChangeProblemAlert("));
+  assert.match(hook, /const next = recheckOutcome\(now, outcome, applied, say\);\n\s+if \("done" in next\) \{\n\s+onDone\(next\.done\);\n\s+onClose\(\);\n\s+return;\n\s+\}\n\s+setProblem\(\{ kind: next\.problem, error: err, explained: next\.explained \?\? undefined \}\);/);
+  assert.doesNotMatch(hook, /applied\(now\)/, "no other path takes the change as made");
+  assert.match(hook, /catch \(again\) \{[\s\S]*?registry\.invalidate\(\);\n\s+setProblem\(\{ kind, error: err, recheckError: again \}\);/);
+  const alert = page.slice(page.indexOf("function ChangeProblemAlert("), page.indexOf("function EditName("));
+  assert.match(alert, /if \(problem\.explained\) \{\n\s+return \(\n\s+<Alert tone="warning" live="assertive" title=\{problem\.explained\.title\}>/);
+  assert.match(alert, /title=\{problem\.recheckError \? "The change may have been saved" : "The change was not confirmed"\}/);
+  assert.match(alert, /could not be read again to check/);
+});
+
+test("T4: the rename and status changes keep their own rule: success only when the record shows it", () => {
+  const say = { saved: () => "Renamed.", already: () => "Already renamed." };
+  assert.deepEqual(recheckOutcome({ legal_name: "B" }, "unknown", (r) => r.legal_name === "B", say), { done: `${LOST} Renamed.` });
+  assert.deepEqual(recheckOutcome({ legal_name: "B" }, "stale", (r) => r.legal_name === "B", say), { done: "Already renamed." });
+  assert.deepEqual(recheckOutcome({ legal_name: "A" }, "unknown", (r) => r.legal_name === "B", say), { problem: "unconfirmed", explained: null });
+  assert.deepEqual(recheckOutcome({ legal_name: "A" }, "stale", (r) => r.legal_name === "B", say), { problem: "stale", explained: null });
 });

@@ -7,25 +7,26 @@ import type { FormEvent } from "react";
 import { CircleCheck, CirclePause, CirclePlay, CircleX, Hourglass, Pencil, UserCheck, UserMinus, UserPlus, UserRound, UserX } from "lucide-react";
 import { api, errText, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { isAcknowledged } from "@/lib/appointmentSafeguard";
-import { isReplay, retryKeys, retryRefusalText } from "@/lib/registryRetry";
+import { isReplay, isRetryInProgress, retryKeys, retryRefusalText } from "@/lib/registryRetry";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import {
-  HISTORY_KIND_LABEL, accountChangePath, accountStatus, accountTarget, adminAccountApplied, changeOutcome, filterHistory, historyCounts, historyKind,
-  holdsAdmin, lastActiveAdmin, nameApplied, namesActors, noActiveAdmin, reviewApplied, staffNames, statusApplied, targetStatus, type HistoryKind,
-  type ReviewDecision,
+  HISTORY_KIND_LABEL, accountChangePath, accountStatus, accountTarget, adminAccountApplied, appointmentDecision, appointmentState, changeOutcome, filterHistory,
+  foldRevocations, historyCounts, historyKind, holdsAdmin, lastActiveAdmin, nameApplied, namesActors, nextAppointmentExpiry, noActiveAdmin, pendingAppointments,
+  recheckOutcome, recordReadPath, reviewApplied, staffNames, statusApplied, targetStatus, type HistoryKind, type NotShown, type ReviewDecision,
 } from "@/lib/platformAdmin";
 import { industryLabel, sizeLabel } from "@/lib/authFlow";
 import { AccountStatusBadge, ChangeAccountStatus } from "@/components/AccountStatus";
 import {
   Alert, Breadcrumbs, Button, DescriptionList, EmptyState, ErrorState, Field, Modal, Select, Skeleton, StateBadge, TextInput, Textarea, Timeline,
 } from "@/components/ds";
-import { ClassificationBadge } from "@/components/platformQueue";
+import { ClassificationBadge, count } from "@/components/platformQueue";
 import {
-  AdminEnrolmentSent, AppointmentAcknowledgement, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, actionRequiredByOrganisation,
-  outcomeUnknown, unconfirmedReason, type AdminAppointment, type AdminEvent, type AppointmentResult, type RegistryAdmin, type RegistryRecord,
+  AdminEnrolmentSent, AppointmentAcknowledgement, OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, queuedByOrganisation,
+  outcomeUnknown, refusalText, unconfirmedReason, type AdminAppointment, type AdminEvent, type AppointmentResult, type RegistryAdmin,
+  type RegistryRecord,
 } from "@/components/PlatformAdmin";
 import { PlatformOnly } from "@/components/PlatformOnly";
 import { useRegistrySnapshot } from "@/components/RegistrySnapshot";
@@ -44,7 +45,7 @@ type Dialog = "edit" | "status" | "admin" | "approve" | "reject" | null;
 
 function OrganisationRecord() {
   const { id } = useParams<{ id: string }>();
-  const org = useApi<RegistryRecord>(`/platform/organisations/${id}`, [], { keepOnFailure: false });
+  const org = useApi<RegistryRecord>(recordReadPath(id), [], { keepOnFailure: false });
   const [dialog, setDialog] = useState<Dialog>(null);
   const o = org.data;
   const { setTitle } = usePageTitle();
@@ -55,8 +56,20 @@ function OrganisationRecord() {
   const pending = o?.status === "PENDING_REVIEW";
   const rejected = o?.status === "REJECTED";
   const profile = o?.profile && Object.values(o.profile).some(Boolean) ? o.profile : null;
-  // The Action Queue's own rule decides whether a missing Organisation Admin needs action (ACTIVE organisations).
-  const needsAdmin = useMemo(() => (o ? actionRequiredByOrganisation([o]).get(o.tenant_id) : undefined), [o]);
+  // The Action Queue's own rule decides whether a missing Organisation Admin needs action: an ACTIVE organisation with no
+  // active one (none appointed, or every one listed deactivated). A registration awaiting review is its own alert below,
+  // never this one, as its Organisation Admin may well be active.
+  const needsAdmin = useMemo(() => (o ? queuedByOrganisation([o], "no-active-admin").get(o.tenant_id) : undefined), [o]);
+  // Appointment requests still awaiting a decision (security review D1): never an approved, rejected or expired one, judged
+  // again as each one's decision window closes. This record is where each is decided; the registry screens and the Action
+  // Queue only link here (#appointments, T11). A REJECTED organisation's requests await nobody's decision (pre-push audit
+  // M4): its rejection is final and the server refuses to approve them, so none is pending here, as none is in the
+  // registry; Appointment requests below shows each as final, with no decision offered.
+  const { me } = useAuth();
+  const requestsNow = useAppointmentClock(o?.admin_appointments);
+  const pendingRequests = useMemo(() => pendingAppointments(rejected ? null : o?.admin_appointments, me?.actor_id, requestsNow),
+    [rejected, o?.admin_appointments, me?.actor_id, requestsNow]);
+  useSectionFromAddress(!!o);
   // What the last rename, suspension or reactivation did, once its dialog has closed. Opening another dialog clears it.
   const [notice, setNotice] = useState<string | null>(null);
   const openDialog = (d: Dialog) => { setNotice(null); setDialog(d); };
@@ -126,6 +139,7 @@ function OrganisationRecord() {
               Nobody in it can sign in. A rejected registration is final and cannot be reactivated.
             </Alert>
           )}
+          {pendingRequests.toDecide.length + pendingRequests.yours.length > 0 && <PendingAppointments pending={pendingRequests} />}
           <RegistryScope>
             <span className="font-semibold text-fg">Registry metadata only.</span> Status, placement, legal entities and Organisation Admins.
             This organisation&apos;s evidence, facts and assurance records are not reachable from this role.
@@ -193,6 +207,22 @@ function OrganisationRecord() {
                   <Button variant="primary" size="sm" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>
                 </div>
               ) : (
+                <>
+                {/* Admins are listed but none has an active account (every one deactivated): Action required, by the queue's
+                    own rule (needsAdmin, lib/registryFigures.ts, which is lib/platformAdmin.ts noActiveAdmin). */}
+                {needsAdmin && (
+                  <div className="mb-4 flex flex-col items-start gap-3 rounded-card border border-dashed border-line-strong p-4">
+                    <ClassificationBadge classification={needsAdmin.classification} />
+                    <div className="min-w-0">
+                      <p className="type-secondary font-semibold text-fg">No active Organisation Admin</p>
+                      <p className="mt-0.5 type-caption text-fg-secondary">
+                        None of the Organisation Admins listed here has an active account. {needsAdmin.why} Reactivate the account
+                        of one listed below, or appoint an Organisation Admin.
+                      </p>
+                    </div>
+                    <Button variant="primary" size="sm" icon={UserPlus} onClick={() => openDialog("admin")}>Appoint Organisation Admin</Button>
+                  </div>
+                )}
                 <ul aria-label="Organisation Admins" className="divide-y divide-line">
                   {o.admins.map((a) => {
                     const status = accountStatus(a.status);  // an account whose status is not known is offered no change
@@ -222,8 +252,9 @@ function OrganisationRecord() {
                     );
                   })}
                 </ul>
+                </>
               )}
-              {(o.admin_appointments?.length ?? 0) > 0 && <AppointmentRequests requests={o.admin_appointments ?? []} onDecide={openDecision} />}
+              {(o.admin_appointments?.length ?? 0) > 0 && <AppointmentRequests requests={o.admin_appointments ?? []} now={requestsNow} final={rejected} onDecide={openDecision} />}
             </RegistrySection>
           </div>
 
@@ -296,14 +327,16 @@ function eventTitle(e: AdminEvent): string {
  *  names. The record carries each actor's ID only. Platform changes are made by Zoiko staff accounts, which the staff
  *  directory (GET /actors) names: it is served to this role, lists tenant-less accounts only and records no audit entry,
  *  so it is read once, and only when an entry names an actor. An ID it does not name stays an ID. Filtering is done on
- *  the entries already read and makes no request. */
-function AdministrativeHistory({ events }: { events: AdminEvent[] }) {
+ *  the entries already read and makes no request. An Organisation Admin's removal is one entry, which also shows the
+ *  role records it wrote (lib/platformAdmin.ts foldRevocations), so it is neither listed nor counted twice. */
+function AdministrativeHistory({ events: recorded }: { events: AdminEvent[] }) {
   const { me } = useAuth();
   const [kind, setKind] = useState<HistoryKind | "">("");
+  const events = useMemo(() => foldRevocations(recorded), [recorded]);
   const counts = useMemo(() => historyCounts(events), [events]);
   const active = kind && counts.has(kind) ? kind : "";  // a kind the record no longer holds falls back to every entry
   const shown = useMemo(() => filterHistory(events, active), [events, active]);
-  const staff = useApi<unknown>(namesActors(events) ? "/actors" : null, [], { keepOnFailure: false });
+  const staff = useApi<unknown>(namesActors(recorded) ? "/actors" : null, [], { keepOnFailure: false });
   const names = useMemo(() => staffNames(staff.data), [staff.data]);
   const options = [{ value: "", label: `All recorded changes (${events.length})` },
     ...[...counts].map(([k, n]) => ({ value: k, label: `${HISTORY_KIND_LABEL[k]} (${n})` }))];
@@ -356,8 +389,8 @@ function EventMeta({ e, name, you }: { e: AdminEvent; name?: string; you?: boole
   );
 }
 
-function EventDetail({ e }: { e: AdminEvent }) {
-  if (!e.prior_state && !e.new_state && !e.reason) return null;
+function EventDetail({ e }: { e: AdminEvent & { revocations?: AdminEvent[] } }) {
+  if (!e.prior_state && !e.new_state && !e.reason && !e.revocations?.length) return null;
   return (
     <div className="space-y-0.5">
       {(e.prior_state || e.new_state) && (
@@ -367,6 +400,12 @@ function EventDetail({ e }: { e: AdminEvent }) {
         </p>
       )}
       {e.reason && <p className="break-words">{e.reason}</p>}
+      {/* The role records this removal wrote (foldRevocations), kept with it rather than listed as removals of their own. */}
+      {e.revocations?.map((r) => (
+        <p key={r.record_seq} className="break-words">
+          Also recorded as <code className="type-code">{r.action}</code>{r.reason ? <>: {r.reason}</> : null}
+        </p>
+      ))}
     </div>
   );
 }
@@ -377,23 +416,31 @@ type DialogProps = { org: RegistryRecord; onClose: () => void; onSaved: (o: Regi
 type ChangeProps = DialogProps & { onDone: (message: string) => void };
 
 /** Why a change did not go through, as its dialog explains it.
- *  - refused: the server refused it (403, 404, 422 …); nothing was changed.
+ *  - refused: the server refused it (403, 404, 422 …; an Idempotency-Key refusal; EMAIL_UNAVAILABLE or EMAIL_TAKEN);
+ *    nothing was changed.
  *  - stale: the server answered 409 (the organisation already had that status), and the record read again does not
  *    show the change either, so its state moved on while the page showed an older one.
  *  - unconfirmed: no answer, or a server fault, and the record read again does not show the change.
- *  `recheckError`: the record could not be read again, so nothing is known yet. */
-type ChangeProblem = { kind: "refused" | "stale" | "unconfirmed"; error: unknown; recheckError?: unknown };
+ *  `recheckError`: the record could not be read again, so nothing is known yet. `explained`: the record read again shows
+ *  something more specific than "not shown" (an appointment request decided another way, expired, or not listed). */
+type ChangeProblem = { kind: "refused" | "stale" | "unconfirmed"; error: unknown; recheckError?: unknown; explained?: NotShown };
 
-/** One registry change (rename, suspend or reactivate) sent from a dialog.
+/** One registry change (rename, suspend or reactivate; also a registration review and an appointment decision) sent
+ *  from a dialog.
  *
  *  While it is sent nothing closes the dialog (Cancel, Close, Escape, the backdrop) and a second submit is ignored: a
  *  ref, as in ConfirmDialog and CreateOrganisation, because the shared dialog keeps the close it was given when it opened
- *  and Enter can submit again before a re-render. Neither endpoint takes an idempotency key, so an answer that may hide
- *  a saved change (no answer, a server fault, or a 409 saying the status is already the one asked for) is followed by one
+ *  and Enter can submit again before a re-render. A rename and a status change carry an Idempotency-Key (SA5 BE-04,
+ *  lib/registryRetry.ts: the same key while the dialog sends the same request), so the server never applies one attempt
+ *  twice; a review and an appointment decision take none. The server's refusal of a key (409 idempotency_in_progress or
+ *  idempotency_conflict: this attempt did nothing) is shown as it is, and the shared registry snapshot is read again by
+ *  the next screen that needs it, since the earlier attempt's outcome is not known here. An answer that may hide a
+ *  saved change (no answer, a server fault, or a 409 saying the status is already the one asked for) is followed by one
  *  fresh read of the record (GET /platform/organisations/{id}; each read is recorded in that organisation's audit trail,
  *  so it is made once and never repeated on its own). The page takes that record either way. If it shows the change,
- *  the dialog closes and the page says so; if not, the dialog stays open with the reason, and trying again is safe: a
- *  rename to the name already held changes nothing, and a status already held is refused with a 409. */
+ *  the dialog closes and the page says so; if not, the dialog stays open with the reason, and trying again is safe: the
+ *  same request is sent under the same key, a rename to the name already held changes nothing, and a status already
+ *  held is refused with a 409. */
 function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
   const registry = useRegistrySnapshot();
   const busy = useRef(false);
@@ -401,7 +448,7 @@ function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
   const [problem, setProblem] = useState<ChangeProblem | null>(null);
   const close = () => { if (!busy.current) onClose(); };
   const send = (request: () => Promise<RegistryRecord>, applied: (r: RegistryRecord) => boolean,
-    say: { saved: (r: RegistryRecord) => string; already: (r: RegistryRecord) => string }) => {
+    say: { saved: (r: RegistryRecord) => string; already: (r: RegistryRecord) => string; otherwise?: (r: RegistryRecord) => NotShown | null }) => {
     if (busy.current) return;
     busy.current = true;
     setPhase("sending");
@@ -413,6 +460,9 @@ function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
         onDone(say.saved(r));
         onClose();
       } catch (err) {
+        // An Idempotency-Key refusal is a 409 too, but says nothing about the record: this attempt did nothing.
+        // Still being carried out (idempotency_in_progress): no registry read is taken as current until it can have landed.
+        if (retryRefusalText(err) !== null) { registry.invalidate({ inProgress: isRetryInProgress(err) }); setProblem({ kind: "refused", error: err }); return; }
         const outcome = changeOutcome(err);
         if (outcome === "refused") { setProblem({ kind: "refused", error: err }); return; }
         setPhase("checking");
@@ -420,13 +470,14 @@ function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
         try {
           const now = await api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { fresh: true });
           onSaved(now);
-          if (applied(now)) {
-            onDone(outcome === "stale" ? say.already(now)
-              : `The connection failed before the server answered, but the record read again shows the change was saved. ${say.saved(now)}`);
+          // Made only if the record shows it (lib/platformAdmin.ts recheckOutcome); otherwise the dialog says why not.
+          const next = recheckOutcome(now, outcome, applied, say);
+          if ("done" in next) {
+            onDone(next.done);
             onClose();
             return;
           }
-          setProblem({ kind, error: err });
+          setProblem({ kind: next.problem, error: err, explained: next.explained ?? undefined });
         } catch (again) {
           // Whether the change was saved is unknown: the shared registry snapshot is read again by the next screen that
           // needs it (SA4 · FE-04).
@@ -443,7 +494,17 @@ function useRegistryChange({ org, onClose, onSaved, onDone }: ChangeProps) {
 }
 
 function ChangeProblemAlert({ problem }: { problem: ChangeProblem }) {
-  if (problem.kind === "refused") return <Alert tone="critical" live="assertive">{errText(problem.error)}</Alert>;
+  if (problem.kind === "refused") return <Alert tone="critical" live="assertive">{refusalText(problem.error)}</Alert>;
+  if (problem.explained) {
+    return (
+      <Alert tone="warning" live="assertive" title={problem.explained.title}>
+        {problem.kind === "stale"
+          ? <>The server answered that this conflicts with the current state ({errText(problem.error)}).</>
+          : unconfirmedReason(problem.error)}{" "}
+        {problem.explained.text}
+      </Alert>
+    );
+  }
   if (problem.kind === "stale") {
     return (
       <Alert tone="warning" live="assertive" title="The organisation's record had changed">
@@ -476,7 +537,7 @@ function EditName(props: ChangeProps) {
     if (!valid) return;
     const wanted = name.trim();
     const json = { legal_name: wanted };
-    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { method: "PATCH", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) }),
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}`, { method: "PATCH", json, headers: keys.headersFor({ org: org.tenant_id, ...json }), confirmSubject: { id: org.tenant_id, name: org.legal_name } }),
       (r) => nameApplied(r, wanted),
       { saved: (r) => `Name changed to “${r.legal_name}”. The change is recorded in the organisation's audit trail.`,
         already: (r) => `The organisation is now named “${r.legal_name}”.` });
@@ -519,7 +580,7 @@ function ChangeStatus(props: ChangeProps) {
     if (!valid) return;
     const wanted = target;
     const json = { status: wanted, reason: reason.trim() };
-    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/status`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) }),
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/status`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }), confirmSubject: { id: org.tenant_id, name: org.legal_name } }),
       (r) => statusApplied(r, wanted),
       { saved: (r) => wanted === "SUSPENDED"
           ? `${r.legal_name} is suspended. Its people's active sessions were ended, and nobody in it can sign in until it is reactivated.`
@@ -583,7 +644,7 @@ function ReviewRegistration({ decision, ...props }: ChangeProps & { decision: Re
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!valid) return;
-    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/review`, { method: "POST", json: { decision, reason: reason.trim() } }),
+    c.send(() => api<RegistryRecord>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/review`, { method: "POST", json: { decision, reason: reason.trim() }, confirmSubject: { id: org.tenant_id, name: org.legal_name } }),
       (r) => reviewApplied(r, decision),
       { saved: (r) => approving
           ? `${r.legal_name} is approved. Its people can now use the modules their roles permit, and its Organisation Admins were emailed.`
@@ -640,10 +701,15 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
   // Close, Escape, the backdrop) and a second submit is ignored, so its outcome is always shown. Refs, as in ConfirmDialog
   // (components/ds/Feedback.tsx): the Escape handler keeps the close it was given when the dialog opened.
   const busy = useRef(false);
-  // An attempt in this dialog had an unknown outcome (outcomeUnknown; kept for the dialog's life, as a later refusal such
-  // as "already exists" may be that attempt's doing): the record is read again when the dialog closes, not at once,
-  // because this dialog is shown only while the record is, and a read that failed would take it (and its warning) away.
+  // An attempt in this dialog had an unknown outcome (outcomeUnknown), or the server refused its Idempotency-Key (an
+  // earlier attempt under it is still running, or the key went with another request: what that attempt did is not known
+  // here). Kept for the dialog's life, as a later refusal such as "already exists" may be that attempt's doing. The
+  // shared registry snapshot is marked out of date at once, which makes no request, so the next Super Admin screen reads
+  // it again even if this dialog is never closed (navigating away). The record is read again when the dialog closes, not
+  // at once, because this dialog is shown only while the record is, and a read that failed would take it (and its
+  // warning) away.
   const unconfirmed = useRef(false);
+  const registry = useRegistrySnapshot();
   const close = () => {
     if (busy.current) return;
     if (unconfirmed.current) onRefresh();
@@ -659,12 +725,12 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
         // Organisation Admin, so the appointment is a request that another Super Admin decides (security review D1). A
         // retry of an attempt whose answer never arrived is answered with the record as it is now, and neither (SA5 BE-04).
         const json = { display_name: name.trim(), email: email.trim() };
-        const r = await api<AppointmentResult>(`/platform/organisations/${org.tenant_id}/admins`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }) });
+        const r = await api<AppointmentResult>(`/platform/organisations/${encodeURIComponent(org.tenant_id)}/admins`, { method: "POST", json, headers: keys.headersFor({ org: org.tenant_id, ...json }), confirmSubject: { id: org.tenant_id, name: org.legal_name } });
         const { admin_enrolment: _link, appointment: _requested, ...record } = r;
         onSaved(record);  // the server's own updated record, so the page is current without a second read
         return r;
       } catch (err) {
-        if (outcomeUnknown(err)) unconfirmed.current = true;
+        if (outcomeUnknown(err) || retryRefusalText(err) !== null) { unconfirmed.current = true; registry.invalidate({ inProgress: isRetryInProgress(err) }); }
         throw err;
       } finally {
         busy.current = false;
@@ -698,7 +764,7 @@ function AppointAdmin({ org, onClose, onSaved, onRefresh }: DialogProps & { onRe
               again without changing anything: the server recognises this attempt and never appoints them twice. If they were
               appointed, they were emailed their enrolment link.
             </Alert>
-          ) : <Alert tone="critical" live="assertive">{retryRefusalText(a.error) ?? errText(a.error)}</Alert>)}
+          ) : <Alert tone="critical" live="assertive">{refusalText(a.error)}</Alert>)}
           <p>The new admin gets role TENANT_OWNER in {org.legal_name} only, and is emailed a single-use link to choose their own
             password. If {org.legal_name} already has an active Organisation Admin, another Super Admin must approve the appointment.</p>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -736,7 +802,7 @@ function AdminAccount({ admin, ...props }: ChangeProps & { admin: RegistryAdmin 
   return (
     <ChangeAccountStatus<RegistryRecord>
       name={name} target={target} recordedIn={`${org.legal_name}'s audit trail`} blocked={blocked}
-      send={(reason) => api<RegistryRecord>(accountChangePath(admin.actor_id, target), { method: "POST", json: { reason } })}
+      send={(reason) => api<RegistryRecord>(accountChangePath(admin.actor_id, target), { method: "POST", json: { reason }, confirmSubject: { id: admin.actor_id, name } })}
       onSaved={onSaved}
       recheck={async () => {
         const now = await api<RegistryRecord>(record, { fresh: true });
@@ -796,7 +862,7 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
       try {
         const { revocation, ...record } = await api<RegistryRecord & { revocation: { sessions_revoked: number } }>(
           `/platform/organisations/${encodeURIComponent(org.tenant_id)}/admins/${encodeURIComponent(admin.actor_id)}/revoke`,
-          { method: "POST", json: { reason: why } });
+          { method: "POST", json: { reason: why }, confirmSubject: { id: admin.actor_id, name } });
         onSaved(record);  // the server's own record, so the page is current without a second read
         const n = revocation?.sessions_revoked ?? 0;
         onDone(`${name} no longer holds the Organisation Admin role in ${record.legal_name}. ${n === 0 ? "They had no active session." : `${n} active session${n === 1 ? " was" : "s were"} ended.`} Their account remains. The removal and your reason are recorded in the organisation's audit trail.`);
@@ -874,18 +940,92 @@ function RemoveAdmin({ admin, ...props }: ChangeProps & { admin: RegistryAdmin }
 /* ------------------------------------------------------------------------------------ appointment requests (D1) */
 type AppointmentDecision = "APPROVE" | "REJECT";
 
+/** Follows a link to a section of this record (`#appointments`, as the Action Queue and the registry screens link an
+ *  appointment request, T11) once the record has loaded (`ready`): the browser looks for the section on arrival, before
+ *  the record has been read, and cannot find it then. Once per page, so it never moves the page after that; a section
+ *  this record does not show (for example no appointment requests) leaves the page where it is. Nothing is requested. */
+function useSectionFromAddress(ready: boolean) {
+  const done = useRef(false);
+  useEffect(() => {
+    if (!ready || done.current) return;
+    done.current = true;
+    let id = window.location.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch { /* taken as it stands */ }
+    if (id) document.getElementById(id)?.scrollIntoView({ block: "start" });
+  }, [ready]);
+}
+
+/** The time this record judges appointment requests by (lib/platformAdmin.ts appointmentState): when the page opened, and
+ *  again just after each pending request's decision window closes, so a request left on screen is never shown as
+ *  pending, nor offered a decision, past its window (the server would refuse it as APPOINTMENT_EXPIRED). Nothing is
+ *  requested: the record is read again only as before. */
+function useAppointmentClock(requests: readonly AdminAppointment[] | undefined): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const next = nextAppointmentExpiry(requests, now);
+    if (next === null) return;
+    // A timer holds at most 2^31 - 1 ms (about 24.8 days); a window further off is simply checked again then.
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(Math.max(next - Date.now(), 0) + 500, 2_147_483_647));
+    return () => clearTimeout(timer);
+  }, [requests, now]);
+  return now;
+}
+
+/** The appointment requests on this record still awaiting a decision (lib/platformAdmin.ts pendingAppointments), above
+ *  the record: those this Super Admin can decide (Action required of them), and those they requested, which another
+ *  Super Admin must decide. Approved, rejected and expired requests are never among them. Each is decided in Appointment
+ *  requests below, the existing dialog; nothing here decides anything. The Action Queue and the registry screens list
+ *  them too, from the registry rows (SA-04, T11), and link here to decide them. */
+function PendingAppointments({ pending }: { pending: { toDecide: AdminAppointment[]; yours: AdminAppointment[] } }) {
+  const { toDecide, yours } = pending;
+  const n = toDecide.length;
+  const line = (r: AdminAppointment) => (
+    <li key={r.appointment_id} className="break-words">
+      <span className="font-semibold text-fg">{r.display_name}</span> <span className="break-all">({r.email})</span>
+      {" "}· requested {fmtDate(r.requested_at, true)} · decide by {fmtDate(r.expires_at, true)}
+    </li>
+  );
+  return (
+    <Alert tone={n ? "warning" : "info"} title={n
+      ? `${count(n, "Organisation Admin appointment request")} ${n === 1 ? "awaits" : "await"} your decision`
+      : `${count(yours.length, "Organisation Admin appointment request")} you made ${yours.length === 1 ? "awaits" : "await"} another Super Admin's decision`}>
+      {n > 0 && <>
+        <p>Another Super Admin requested {n === 1 ? "it" : "them"} while this organisation had an active Organisation Admin, so a second Super
+          Admin decides. Approve or Reject {n === 1 ? "it" : "each"} before its decision window closes; either needs a reason and your security key.
+          Until then nobody is appointed.</p>
+        <ul aria-label="Appointment requests awaiting your decision" className="mt-1 list-disc space-y-0.5 pl-5">{toDecide.map(line)}</ul>
+      </>}
+      {yours.length > 0 && <>
+        <p className={n ? "mt-2" : ""}>{n
+          ? `Also pending: ${count(yours.length, "request")} you made, which another Super Admin must decide.`
+          : `You requested ${yours.length === 1 ? "it" : "them"}, so another Super Admin must decide ${yours.length === 1 ? "it" : "them"}. Until then nobody is appointed.`}</p>
+        <ul aria-label="Appointment requests you made" className="mt-1 list-disc space-y-0.5 pl-5">{yours.map(line)}</ul>
+      </>}
+      <p className="mt-2"><a href="#appointments" className="font-semibold text-accent-fg hover:underline">Go to Appointment requests</a></p>
+    </Alert>
+  );
+}
+
 /** An organisation's recent appointment requests (security review D1): an appointment to an organisation that already
  *  has an active Organisation Admin is requested by one Super Admin and approved or rejected by another, before it
- *  expires. The server refuses the requester's own decision (SELF_APPROVAL_FORBIDDEN); the page also offers none. */
-function AppointmentRequests({ requests, onDecide }: { requests: AdminAppointment[]; onDecide: (a: AdminAppointment, d: AppointmentDecision) => void }) {
+ *  expires. The server refuses the requester's own decision (SELF_APPROVAL_FORBIDDEN); the page also offers none. Each
+ *  request's state is judged at `now` (appointmentState), so one whose window has closed shows as expired and is offered
+ *  no decision, as the server would show it on reading the record again. When the organisation's registration was
+ *  rejected (`final`), no decision is offered at all (pre-push audit M4): the server refuses to approve any of its
+ *  requests (REJECTED_FINAL) and lists none as pending, and nothing decides one for anyone: it lapses with its window. */
+function AppointmentRequests({ requests, now, final, onDecide }:
+  { requests: AdminAppointment[]; now: number; final: boolean; onDecide: (a: AdminAppointment, d: AppointmentDecision) => void }) {
   const { me } = useAuth();
   return (
-    <div className="mt-4 border-t border-line pt-4">
+    <div id="appointments" className="mt-4 scroll-mt-24 border-t border-line pt-4">
       <h3 className="type-secondary font-semibold text-fg">Appointment requests</h3>
-      <p className="mt-0.5 type-caption text-fg-secondary">Each is decided by a Super Admin other than the one who requested it, and confirmed with a security key.</p>
+      <p className="mt-0.5 type-caption text-fg-secondary">{final
+        ? "This organisation's registration was rejected, which is final: none of these requests can be approved, and nobody is appointed by one."
+        : "Each is decided by a Super Admin other than the one who requested it, and confirmed with a security key."}</p>
       <ul aria-label="Appointment requests" className="mt-2 divide-y divide-line">
         {requests.map((r) => {
           const mine = r.requested_by === me?.actor_id;
+          const state = appointmentState(r, now);
           return (
             <li key={r.appointment_id} className="flex flex-wrap items-start gap-3 py-3 first:pt-0 last:pb-0">
               <Hourglass size={16} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
@@ -893,12 +1033,16 @@ function AppointmentRequests({ requests, onDecide }: { requests: AdminAppointmen
                 <p className="break-words type-secondary font-medium text-fg">{r.display_name}</p>
                 <p className="break-all type-code text-fg-muted">{r.email}</p>
                 <p className="mt-0.5 type-caption text-fg-muted">
-                  Requested {fmtDate(r.requested_at, true)}{r.status === "PENDING" ? ` · decide by ${fmtDate(r.expires_at, true)}` : ""}
+                  Requested {fmtDate(r.requested_at, true)}{state === "PENDING" ? ` · ${final ? "lapses" : "decide by"} ${fmtDate(r.expires_at, true)}`
+                    : state === "EXPIRED" ? ` · not decided by ${fmtDate(r.expires_at, true)}, so nobody was appointed` : ""}
                   {r.decision_reason ? ` · ${r.decision_reason}` : ""}
                 </p>
               </div>
-              <StateBadge code={r.status} size="sm" />
-              {r.status === "PENDING" && (mine ? (
+              {state && <StateBadge code={state} size="sm" />}
+              {state === "PENDING" && (final ? (
+                <p className="w-full type-caption text-fg-secondary">This organisation&apos;s registration was rejected, so this request can&apos;t be
+                  approved and nobody is appointed. It lapses when its decision window closes.</p>
+              ) : mine ? (
                 <p className="w-full type-caption text-fg-secondary">You requested this: another Super Admin must decide it.</p>
               ) : (
                 <div className="flex gap-2">
@@ -917,7 +1061,11 @@ function AppointmentRequests({ requests, onDecide }: { requests: AdminAppointmen
 /** Approve or reject another Super Admin's appointment request (POST .../admin-appointments/{id}/approve or /reject
  *  {reason}), confirmed with the security key (lib/api.ts). Approving creates the account without a password and emails
  *  the appointee a single-use enrolment link; either decision is recorded in the organisation's audit trail, naming both
- *  Super Admins, and its active Organisation Admins are told. */
+ *  Super Admins, and its active Organisation Admins are told. Once approved, the page says where the link was sent and
+ *  when it expires, as the approval's answer gives them (`admin_enrolment`); an approval confirmed only by reading the
+ *  record again (its answer lost) carries neither, and the page then says only that the link was emailed. A decision whose
+ *  answer was lost is taken as made only if the record read again shows it; if the record shows the request decided the
+ *  other way or expired, the dialog says so, and if it does not list the request, that the outcome is not known. */
 function DecideAppointment({ appointment, decision, ...props }: ChangeProps & { appointment: AdminAppointment; decision: AppointmentDecision }) {
   const { org } = props;
   const approving = decision === "APPROVE";
@@ -930,15 +1078,16 @@ function DecideAppointment({ appointment, decision, ...props }: ChangeProps & { 
     e.preventDefault();
     if (!valid) return;
     const url = `/platform/organisations/${encodeURIComponent(org.tenant_id)}/admin-appointments/${encodeURIComponent(appointment.appointment_id)}/${approving ? "approve" : "reject"}`;
+    let enrolment: unknown = null;  // this attempt's answer about the enrolment link; none if no answer arrived
+    // Made only when the answer, or the record read again, shows this very decision; a request the record shows decided
+    // the other way, expired, or not listed is said as such (lib/platformAdmin.ts appointmentDecision).
+    const d = appointmentDecision({ appointmentId: appointment.appointment_id, decision, who, organisation: org.legal_name,
+      enrolment: () => enrolment, when: (iso) => fmtDate(iso, true) });
     c.send(async () => {
-      const { admin_enrolment: _link, appointment: _decided, ...record } = await api<AppointmentResult>(url, { method: "POST", json: { reason: reason.trim() } });
+      const { admin_enrolment, appointment: _decided, ...record } = await api<AppointmentResult>(url, { method: "POST", json: { reason: reason.trim() }, confirmSubject: { id: appointment.appointment_id, name: who } });
+      enrolment = admin_enrolment;
       return record;
-    },
-      (r) => (r.admin_appointments ?? []).some((x) => x.appointment_id === appointment.appointment_id && x.status !== "PENDING"),
-      { saved: () => approving
-          ? `${who} is now an Organisation Admin of ${org.legal_name} and was emailed a single-use link to choose their own password. The organisation's active Organisation Admins were told.`
-          : `The appointment of ${who} was rejected; no account was created. The organisation's active Organisation Admins were told.`,
-        already: () => `The appointment of ${who} had already been decided or had expired. The page now shows the current record; nothing more was changed.` });
+    }, d.applied, d);
   };
   return (
     <Modal open onClose={c.close} title={approving ? "Approve appointment" : "Reject appointment"} size="md" footer={<>

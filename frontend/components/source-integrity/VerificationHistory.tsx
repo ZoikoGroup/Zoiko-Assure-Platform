@@ -1,100 +1,111 @@
 "use client";
 
-import { useId, useMemo, useState } from "react";
-import { ChevronDown, History } from "lucide-react";
+import { useState } from "react";
+import { History } from "lucide-react";
 import { Button, EmptyState, Modal, TBody, THead, Table, TabPanel, Tabs, Td, Th, Tr } from "@/components/ds";
 import { RegistrySection } from "@/components/PlatformAdmin";
 import { count } from "@/components/platformQueue";
+import { errText } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
-import { CHECK_RESULT, CHECK_TYPE_LABEL, CheckResultBadge, DemoTag, byNewest, fmtTimeUtc } from "./shared";
-import { CHECK_RESULTS, type CheckResult, type RegulatorySource, type VerificationCheck } from "./types";
-import { VerificationResult } from "./VerificationResult";
+import { OUTCOME, type Outcome, type Release, type Run } from "@/lib/sourceIntegrity";
+import { OutcomeBadge, VerificationBadge, fmtTimeUtc } from "./shared";
+import { RunProblem, VerificationResult } from "./VerificationResult";
 
-/* Verification history: every demonstration check, newest first, filtered by result. The first page shows STEP checks
-   and "Show more" reveals the next STEP. Details opens the check's result in a dialog. */
+/* Verification results: every verification run on this page since it opened, newest first, filtered by result. They
+   exist only in this page: leaving or reloading it clears them. The backend keeps its own record (content.verify in the
+   audit trail), which this screen cannot read (BE-09). The first page shows STEP runs and "Show more" reveals the next
+   STEP. Details opens a run's full report in a dialog. */
 
 const STEP = 8;
-type Filter = "ALL" | CheckResult;
+type Filter = "ALL" | Outcome | "FAILED";
+const FILTERS: { value: Filter; label: string }[] = [
+  { value: "ALL", label: "All" }, { value: "INVALID", label: OUTCOME.INVALID.label }, { value: "UNVERIFIABLE", label: OUTCOME.UNVERIFIABLE.label },
+  { value: "VALID", label: OUTCOME.VALID.label }, { value: "FAILED", label: "Could not be checked" },
+];
+const keyOf = (run: Run): Filter => (run.ok ? run.report.outcome : "FAILED");
 
-export function VerificationHistory({ checks, sources, onOpenSource }:
-  { checks: VerificationCheck[]; sources: Map<string, RegulatorySource>; onOpenSource: (id: string) => void }) {
+/** A run's badge: its outcome, or "Could not be checked". */
+function RunBadge({ run }: { run: Run }) {
+  return run.ok ? <OutcomeBadge outcome={run.report.outcome} size="sm" />
+    : <VerificationBadge v={{ kind: "failed", run }} size="sm" />;
+}
+
+/** What a run found, in a few words: its counts, or why it got no usable answer. */
+function RunSummary({ run }: { run: Run }) {
+  if (!run.ok) return <span className="type-caption text-fg-secondary">{errText(run.error)}</span>;
+  const s = run.report.summary;
+  return <span className="tabular-nums">{s.pass} passed · {s.fail} failed · {s.unverifiable} undecided</span>;
+}
+
+export function VerificationHistory({ runs, releases, onOpenRelease }:
+  { runs: readonly Run[]; releases: Map<string, Release>; onOpenRelease: (id: string) => void }) {
   const [filter, setFilter] = useState<Filter>("ALL");
   const [shown, setShown] = useState(STEP);
-  const [open, setOpen] = useState<VerificationCheck | null>(null);
-  const sorted = useMemo(() => [...checks].sort(byNewest), [checks]);
-  const rows = useMemo(() => sorted.filter((c) => filter === "ALL" || c.result === filter), [sorted, filter]);
+  const [open, setOpen] = useState<Run | null>(null);
+  const rows = runs.filter((r) => filter === "ALL" || keyOf(r) === filter);
   const visible = rows.slice(0, shown);
   const more = Math.min(STEP, rows.length - visible.length);
-  const name = (c: VerificationCheck) => sources.get(c.sourceId)?.name ?? c.sourceId;
   const choose = (f: string) => { setFilter(f as Filter); setShown(STEP); };
-  const openSource = (c: VerificationCheck) => { setOpen(null); onOpenSource(c.sourceId); };
-
-  const tabs = [{ value: "ALL", label: "All", count: sorted.length },
-    ...CHECK_RESULTS.map((r) => ({ value: r, label: CHECK_RESULT[r].label, count: sorted.filter((c) => c.result === r).length }))];
+  const openRelease = (run: Run) => { setOpen(null); onOpenRelease(run.releaseId); };
+  const tabs = FILTERS.map((f) => ({ value: f.value, label: f.label, count: runs.filter((r) => f.value === "ALL" || keyOf(r) === f.value).length }));
+  const filterLabel = FILTERS.find((f) => f.value === filter)?.label.toLowerCase() ?? "";
 
   return (
-    <RegistrySection title="Verification history"
-      aside={<span className="inline-flex items-center gap-2"><DemoTag /><span className="type-caption text-fg-muted">{count(sorted.length, "check")}</span></span>}
-      description="Integrity checks recorded in the demonstration data, newest first. Details shows each check's full result.">
-      <Tabs id="si-history" label="Filter checks by result" variant="pills" value={filter} onChange={choose} items={tabs} />
-      <TabPanel id="si-history" value={filter} className="mt-4 rounded-card">
+    <RegistrySection title="Verification results"
+      aside={<span className="type-caption text-fg-muted">{count(runs.length, "run")} on this page</span>}
+      description="The verifications run on this page since it opened, newest first. They are not kept when you leave or reload the page. The backend records each result for your account in its audit trail the first time it is seen and whenever it changes; that trail cannot be read here.">
+      <Tabs id="si-results" label="Filter verification results" variant="pills" value={filter} onChange={choose} items={tabs} />
+      <TabPanel id="si-results" value={filter} className="mt-4 rounded-card">
         {rows.length === 0 ? (
           filter === "ALL"
-            ? <EmptyState compact icon={History} title="No checks recorded" description="No check has been recorded for any source yet." />
-            : <EmptyState compact icon={History} title={`No ${CHECK_RESULT[filter].label.toLowerCase()} checks`}
-              description="No check in the demonstration data has this result." />
+            ? <EmptyState compact icon={History} title="No verification run yet"
+              description="Choose Verify on a release to check it. Nothing is verified until you do." />
+            : <EmptyState compact icon={History} title={`No ${filterLabel} results`} description="No verification run on this page has this result." />
         ) : (
           <>
-            <ul aria-label="Verification checks" className="grid gap-3 md:grid-cols-2 xl:hidden">
-              {visible.map((c) => (
-                <li key={c.id}>
-                  <article aria-label={`${c.id}, ${name(c)}`} className="flex h-full flex-col rounded-card border border-line bg-surface-card p-4 shadow-card">
+            <ul aria-label="Verification runs" className="grid gap-3 md:grid-cols-2 xl:hidden">
+              {visible.map((run) => (
+                <li key={run.seq}>
+                  <article aria-label={`Run ${run.seq}, ${run.label}`} className="flex h-full flex-col rounded-card border border-line bg-surface-card p-4 shadow-card">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <p className="break-words type-secondary font-semibold text-fg">{name(c)}</p>
-                        <p className="type-code text-fg-muted">{c.id} · v{c.version}</p>
+                        <p className="break-words type-secondary font-semibold text-fg">{run.label}</p>
+                        <p className="type-caption text-fg-muted">Run {run.seq} · <time dateTime={run.at}>{fmtDate(run.at, true)}</time></p>
                       </div>
-                      <span className="shrink-0"><CheckResultBadge result={c.result} size="sm" /></span>
+                      <span className="shrink-0"><RunBadge run={run} /></span>
                     </div>
-                    <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2">
-                      <div className="min-w-0"><dt className="type-caption text-fg-muted">Check date</dt>
-                        <dd className="type-secondary tabular-nums text-fg"><time dateTime={c.checkedAt}>{fmtDate(c.checkedAt, true)}</time></dd></div>
-                      <div className="min-w-0"><dt className="type-caption text-fg-muted">Check type</dt><dd className="type-secondary text-fg">{CHECK_TYPE_LABEL[c.type]}</dd></div>
-                      <div className="col-span-2 min-w-0"><dt className="type-caption text-fg-muted">Performed by</dt><dd className="type-secondary text-fg">{c.performedBy}</dd></div>
-                    </dl>
+                    <p className="mt-3 type-secondary text-fg"><RunSummary run={run} /></p>
                     <div className="mt-auto pt-3">
-                      <Button size="sm" variant="secondary" onClick={() => setOpen(c)}>Details<span className="sr-only"> of check {c.id}</span></Button>
+                      <Button size="sm" variant="secondary" onClick={() => setOpen(run)}>Details<span className="sr-only"> of run {run.seq}, {run.label}</span></Button>
                     </div>
                   </article>
                 </li>
               ))}
             </ul>
             <div className="hidden xl:block">
-              <Table caption={`Verification history, ${filter === "ALL" ? "all results" : `${CHECK_RESULT[filter].label.toLowerCase()} checks`}, newest first (demonstration data).`} minWidth="54rem">
+              <Table caption={`Verification results on this page, ${filter === "ALL" ? "all results" : `${filterLabel} results`}, newest first.`} minWidth="54rem">
                 <THead>
                   <tr>
-                    <Th>Check ID</Th><Th>Source</Th><Th>Version</Th><Th>Check date</Th><Th>Check type</Th><Th>Result</Th><Th>Performed by</Th>
+                    <Th>Run</Th><Th>Release</Th><Th>Answer received</Th><Th>Result</Th><Th>Checks</Th>
                     <Th><span className="sr-only">Details</span></Th>
                   </tr>
                 </THead>
                 <TBody>
-                  {visible.map((c) => (
-                    <Tr key={c.id}>
-                      <Td className="align-top"><code className="whitespace-nowrap type-code">{c.id}</code></Td>
-                      <Td className="align-top"><span className="break-words font-medium">{name(c)}</span></Td>
-                      <Td className="align-top"><span className="type-code">{c.version}</span></Td>
-                      <Td className="align-top whitespace-nowrap tabular-nums"><time dateTime={c.checkedAt}>{fmtDate(c.checkedAt)}<span className="block type-caption text-fg-muted">{fmtTimeUtc(c.checkedAt)}</span></time></Td>
-                      <Td className="align-top">{CHECK_TYPE_LABEL[c.type]}</Td>
-                      <Td className="align-top"><CheckResultBadge result={c.result} size="sm" /></Td>
-                      <Td className="align-top text-fg-secondary">{c.performedBy}</Td>
-                      <Td align="right" className="align-top"><Button size="sm" variant="secondary" onClick={() => setOpen(c)}>Details<span className="sr-only"> of check {c.id}</span></Button></Td>
+                  {visible.map((run) => (
+                    <Tr key={run.seq}>
+                      <Td className="align-top tabular-nums">{run.seq}</Td>
+                      <Td className="align-top"><span className="break-words font-medium">{run.label}</span></Td>
+                      <Td className="align-top whitespace-nowrap tabular-nums"><time dateTime={run.at}>{fmtDate(run.at)}<span className="block type-caption text-fg-muted">{fmtTimeUtc(run.at)}</span></time></Td>
+                      <Td className="align-top"><RunBadge run={run} /></Td>
+                      <Td className="align-top max-w-sm"><RunSummary run={run} /></Td>
+                      <Td align="right" className="align-top"><Button size="sm" variant="secondary" onClick={() => setOpen(run)}>Details<span className="sr-only"> of run {run.seq}, {run.label}</span></Button></Td>
                     </Tr>
                   ))}
                 </TBody>
               </Table>
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-              <p className="type-caption text-fg-muted" aria-live="polite">Showing {visible.length} of {count(rows.length, "check")}</p>
+              <p className="type-caption text-fg-muted" aria-live="polite">Showing {visible.length} of {count(rows.length, "run")}</p>
               <div className="flex gap-2">
                 {more > 0 && <Button size="sm" variant="secondary" onClick={() => setShown(shown + STEP)}>Show {more} more</Button>}
                 {shown > STEP && <Button size="sm" variant="ghost" onClick={() => setShown(STEP)}>Show fewer</Button>}
@@ -105,44 +116,22 @@ export function VerificationHistory({ checks, sources, onOpenSource }:
       </TabPanel>
 
       {open && (
-        <Modal open onClose={() => setOpen(null)} size="lg" title={`Check ${open.id}`}
-          description={`${CHECK_TYPE_LABEL[open.type]} of ${name(open)}, version ${open.version}`}
+        <Modal open onClose={() => setOpen(null)} size="lg" title={`Verification of ${open.label}`}
+          description={<>Run {open.seq} on this page · answer received <time dateTime={open.at}>{fmtDate(open.at, true)}</time></>}
           footer={<>
             <Button variant="secondary" onClick={() => setOpen(null)}>Close</Button>
-            {sources.has(open.sourceId) && <Button variant="primary" onClick={() => openSource(open)}>View source details</Button>}
+            {releases.has(open.releaseId) && <Button variant="primary" onClick={() => openRelease(open)}>View release details</Button>}
           </>}>
-          <VerificationResult check={open} source={sources.get(open.sourceId)} onOpenSource={() => openSource(open)} />
+          {open.ok ? (
+            <VerificationResult run={open} release={releases.has(open.releaseId) ? (
+              <button type="button" onClick={() => openRelease(open)}
+                className="rounded text-left font-medium text-accent-fg underline decoration-accent-fg/40 underline-offset-4 hover:decoration-accent-fg">
+                {open.label}<span className="sr-only">: view release details</span>
+              </button>
+            ) : <span className="font-medium">{open.label}</span>} />
+          ) : <RunProblem run={open} />}
         </Modal>
       )}
     </RegistrySection>
-  );
-}
-
-/** One source's checks, newest first, each expanding in place to its full result (in the source details drawer). */
-export function SourceCheckList({ checks }: { checks: VerificationCheck[] }) {
-  if (checks.length === 0) {
-    return <EmptyState compact icon={History} title="No checks recorded" description="This source has not been checked yet." />;
-  }
-  return <ol aria-label="Checks of this source, newest first" className="space-y-2">{checks.map((c) => <CheckDisclosure key={c.id} check={c} />)}</ol>;
-}
-
-function CheckDisclosure({ check }: { check: VerificationCheck }) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  return (
-    <li className="rounded-card border border-line bg-surface-card">
-      <button type="button" aria-expanded={open} aria-controls={`${id}-result`} onClick={() => setOpen(!open)}
-        className="flex w-full items-start gap-3 rounded-card px-3.5 py-3 text-left transition-colors hover:bg-fg/3">
-        <span className="min-w-0 flex-1">
-          <span className="block type-secondary font-semibold text-fg">{CHECK_TYPE_LABEL[check.type]} · version {check.version}</span>
-          <span className="block type-caption text-fg-muted"><span className="type-code">{check.id}</span> · {fmtDate(check.checkedAt, true)}</span>
-        </span>
-        <CheckResultBadge result={check.result} size="sm" />
-        <ChevronDown size={16} aria-hidden className={`mt-0.5 shrink-0 text-fg-muted transition-transform ${open ? "rotate-180" : ""}`} />
-      </button>
-      <div id={`${id}-result`} hidden={!open} className="border-t border-line px-3.5 py-4">
-        {open && <VerificationResult check={check} />}
-      </div>
-    </li>
   );
 }

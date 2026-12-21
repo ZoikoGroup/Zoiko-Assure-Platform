@@ -370,10 +370,13 @@ def test_each_visible_screen_loads_and_each_hidden_screen_is_refused(client, wor
 
 
 def test_hidden_screens_cover_the_role_administrators_and_platform_staff(client, world):
-    """A security administrator sees the directory but no business screen; the Super Admin sees no organisation screen."""
-    for actor in (SB_TSA, SB_SUPER):
+    """A security administrator sees the directory but no business screen. The Super Admin's permission opens no
+    organisation screen except Content Releases, whose one read (GET /catalog/releases) it may make since T14 (security
+    owner decision D2); the frontend offers that screen to organisation users and content staff only (components/nav.ts
+    `for: CONTENT`), so the Super Admin's own sidebar does not list it."""
+    for actor, reachable in ((SB_TSA, set()), (SB_SUPER, {"/admin/releases"})):
         perms = set(client.get("/api/me", headers=H(actor)).json()["permissions"])
-        assert not any(perms & set(s["perms"]) for s in _access().values()), actor
+        assert {href for href, s in _access().items() if perms & set(s["perms"])} == reachable, actor
     assert client.get("/api/actors", headers=H(SB_TSA)).status_code == 200
 
 

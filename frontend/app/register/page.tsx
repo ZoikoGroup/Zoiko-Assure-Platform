@@ -26,7 +26,7 @@ import {
   Checkbox, Divider, LINK, Notice, ORANGE_LINK, PasswordField, SECONDARY, SelectField, StepIndicator, SubmitButton, TextField, ViewHeading,
 } from "@/components/auth/fields";
 import { SsoButtons } from "@/components/auth/SsoButtons";
-import { useAuthOptions, useQueryParam } from "@/components/auth/hooks";
+import { destinationFor, useAuthOptions, useQueryParam } from "@/components/auth/hooks";
 
 type Step = "account" | "organisation";
 type AccountField = keyof AccountForm;
@@ -74,8 +74,9 @@ export default function Register() {
   const countries = useMemo(() => countryOptions(typeof navigator === "undefined" ? "en" : navigator.language || "en"), []);
 
   useEffect(() => setInteractive(true), []);
-  // Already signed in: there is nothing to register.
-  useEffect(() => { if (ready && me) router.replace("/"); }, [ready, me, router]);
+  // Already signed in (in another tab, say): there is nothing to register. The account goes where sign-in would send it,
+  // so a `?next=` deep link that brought it here is kept when it may open it (T5; components/auth/hooks.ts).
+  useEffect(() => { if (ready && me && next !== undefined) router.replace(destinationFor(me, next)); }, [ready, me, next, router]);
 
   const closed = options !== null && !options.self_registration;
   const ssoOffered = !!options?.providers.some((p) => p.enabled);

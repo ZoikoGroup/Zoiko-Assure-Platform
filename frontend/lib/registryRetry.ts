@@ -47,6 +47,11 @@ const detailError = (e: unknown): unknown => {
   return d && typeof d === "object" ? (d as { error?: unknown }).error : undefined;
 };
 
+/** The server's refusal of a key whose earlier attempt it is still carrying out (409 idempotency_in_progress: it waited
+ *  IN_PROGRESS_WAIT_SECONDS for that attempt, which may still land at any moment). This attempt did nothing. */
+export const isRetryInProgress = (e: unknown): boolean =>
+  !!e && typeof e === "object" && (e as { status?: unknown }).status === 409 && detailError(e) === RETRY_IN_PROGRESS;
+
 /** Plain text for the two key refusals, or null (the shared error text applies). */
 export function retryRefusalText(e: unknown): string | null {
   const status = e && typeof e === "object" ? (e as { status?: unknown }).status : undefined;

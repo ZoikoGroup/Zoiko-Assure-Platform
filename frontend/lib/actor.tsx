@@ -244,12 +244,13 @@ export function ActorProvider({ children }: { children: React.ReactNode }) {
   // bounced to registration. It is not an account page, so it is not in PUBLIC_AUTH_PATHS.
   const isOpenPreview = (p: string | null | undefined) => (p ?? "").replace(/\/+$/, "") === "/public-assistant";
   // Signed out on a protected page: every new user registers first, so a device that has never signed in is sent to
-  // registration and one that has to sign-in (lib/authFlow.ts). The public account pages stay where they are. Not while
-  // the session is unconfirmed, which shows nothing about it.
+  // registration and one that has to sign-in (lib/authFlow.ts). The page travels as `?next=` with its query and fragment
+  // (a registry record's tab, the registry's filters), so a deep link opens as it was asked for after sign-in (T5). The
+  // public account pages stay where they are. Not while the session is unconfirmed, which shows nothing about it.
   useEffect(() => {
-    if (!ready || sessionProblem) return;
     if (!me && isOpenPreview(path)) return;   // the anonymous assistant preview stays put
-    if (!me && !isPublicAuthPath(path)) router.replace(signedOutDestination(path, isReturningDevice()));
+    if (!ready || sessionProblem) return;
+    if (!me && !isPublicAuthPath(path)) router.replace(signedOutDestination(`${path}${window.location.search}${window.location.hash}`, isReturningDevice()));
     // Signed in to an organisation awaiting review: its review status is the only page; once approved, that page leads
     // to the dashboard. The backend refuses a pending organisation's people every other route whatever is shown.
     const to = me && !isPublicAuthPath(path) ? reviewRedirect(path, isPendingReview(me)) : null;

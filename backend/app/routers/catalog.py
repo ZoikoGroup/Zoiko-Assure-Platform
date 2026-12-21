@@ -11,7 +11,7 @@ import re
 from datetime import date
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, func, or_, select, tuple_
 
@@ -25,7 +25,7 @@ from ..models import (ApplicabilityEvaluation, AuditEvent, ContentRelease, Contr
                       RequirementVersion, SetVersion)
 from ..platform import (audit, canonical_json, current_watermark, emit, next_record_seq, sha256_hex, to_dict,
                         utc_instants)
-from ..security import CONTENT_READERS, DOSSIER_READ, Ctx, authorize
+from ..security import CONTENT_READERS, DOSSIER_READ, Ctx, Requirement, authorize, get_ctx
 
 router = APIRouter(prefix="/catalog")
 
@@ -35,6 +35,32 @@ LIFECYCLES = Literal["DISCOVERED", "INGESTED", "CLASSIFIED", "AI_EXTRACTED", "RE
 # Strict request models: unknown fields refused (API-REQ-014), surrounding whitespace removed, lengths = column sizes
 # (API-REQ-033).
 STRICT = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+# The published content releases and their verification (GET /releases, GET /releases/{release_id}/verify) are also
+# open to the platform Super Admin (SA1 BE-18, security owner decision D2, task T14), and nothing else in the
+# catalogue is: every other route keeps its own guard and CATALOG_READ is unchanged, so sources and their text,
+# requirements and every other catalogue read stay closed to the Super Admin, as do all catalogue writes.
+RELEASE_READ = (*CATALOG_READ, "manage_organisations")
+_CATALOGUE_READER = authorize(*CATALOG_READ)  # exactly the check these two routes made before
+_SUPER_ADMIN_READER = authorize("manage_organisations", human=True, platform=True)  # as platform.py SUPER_ADMIN_ONLY
+
+
+def _release_reader(request: Request, ctx: Ctx = Depends(get_ctx)) -> Ctx:
+    """Route guard of the two content-release routes the Super Admin may use. A caller holding a catalogue read
+    permission is checked exactly as before (CATALOG_READ), so its access and its refusals are unchanged. A caller whose
+    only qualifying permission is manage_organisations is checked as the Super Admin is on its own routes: a named HUMAN
+    Zoiko platform principal (no organisation) holding it. Anyone else is refused as before; every refusal is recorded
+    (authorization.denied). Like every guard, it runs before the route reads or writes anything."""
+    held = ctx.perms()
+    super_admin_only = "manage_organisations" in held and not held & set(CATALOG_READ)
+    return (_SUPER_ADMIN_READER if super_admin_only else _CATALOGUE_READER)(request, ctx)
+
+
+# What the operation registry declares for these two routes (read matrix, sidebar screen permissions): one of
+# RELEASE_READ. The Super Admin's HUMAN and platform conditions are enforced by the guard itself.
+_release_reader.za_requirement = Requirement(RELEASE_READ)
+_release_reader.za_entity = None
+RELEASE_READER = _release_reader
 
 
 @router.get("/instruments")
@@ -737,9 +763,10 @@ def shadow_summary_for(ctx: Ctx, summary: dict | None) -> dict | None:
 
 
 @router.get("/releases")
-def releases(ctx: Ctx = Depends(authorize(*CATALOG_READ))):
+def releases(ctx: Ctx = Depends(RELEASE_READER)):
     """Customer-visible changelog of signed releases with correction flags (API-001 §17). The cross-organisation
-    ``shadow_summary`` is withheld from organisation readers (shadow_summary_for)."""
+    ``shadow_summary`` is withheld from organisation readers (shadow_summary_for). Also open to the platform Super Admin
+    (RELEASE_READER, T14), which as a platform principal sees what content staff see. Listing verifies nothing."""
     out = []
     rows = ctx.db.execute(select(ContentRelease).order_by(ContentRelease.published_at.desc(),
                                                           ContentRelease.cell_received_seq.desc(),
@@ -801,7 +828,7 @@ def release_impact(release_id: str, as_of_record_seq: int | None = Query(default
 
 
 @router.get("/releases/{release_id}/verify")
-def verify_release(release_id: str, response: Response, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
+def verify_release(release_id: str, response: Response, ctx: Ctx = Depends(RELEASE_READER)):
     """Verify one published release (A9b; app/engines/release_verification.py): signed payload, signature, rule
     versions, requirement versions and source fingerprints. The outcome is VALID, INVALID or UNVERIFIABLE with every
     check and its reason; while no content-release trust anchor exists (RUL-ADR-06, C-07) an intact release is
@@ -810,7 +837,9 @@ def verify_release(release_id: str, response: Response, ctx: Ctx = Depends(autho
     caller: the first verification and every change of result. An identical repeat is a plain read and writes nothing.
     The ``Za-Verification-Recorded`` response header says which; the body stays identical for every caller (global
     content). An INVALID result that is recorded raises security.content_signature_failed (SEC-REQ-048), so every
-    distinct failure is signalled. Nothing about the release is changed or re-signed."""
+    distinct failure is signalled. Nothing about the release is changed or re-signed. The platform Super Admin may
+    verify too (RELEASE_READER, T14); its results are recorded in its own trail like any caller's, as platform records
+    (no organisation)."""
     r = ctx.db.get(ContentRelease, release_id)
     if not r:
         raise HTTPException(404, "content release not found")

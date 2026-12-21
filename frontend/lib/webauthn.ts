@@ -176,8 +176,14 @@ export function actionConfirmation(o: unknown): ActionConfirmation | null {
  *  checks the expiry itself; this only stops the browser waiting past it (the dialog closes, the key prompt is withdrawn). */
 export const CONFIRMATION_WINDOW_MS = 120_000;
 export function confirmationWindowMs(o: { timeout?: unknown } | null | undefined): number {
+  return statedWindowMs(o) ?? CONFIRMATION_WINDOW_MS;
+}
+/** The challenge's lifetime as the server stated it (its options' relative `timeout`, capped at ten minutes like the
+ *  wait), or null when it stated none. Only this is ever put in words for the person (T6): the two-minute fallback above
+ *  still stops the browser waiting, but no duration the server did not state is claimed. */
+export function statedWindowMs(o: { timeout?: unknown } | null | undefined): number | null {
   const t = o?.timeout;
-  return typeof t === "number" && Number.isFinite(t) && t > 0 ? Math.min(t, 600_000) : CONFIRMATION_WINDOW_MS;
+  return typeof t === "number" && Number.isFinite(t) && t > 0 ? Math.min(t, 600_000) : null;
 }
 
 /** SHA-256 (lower-case hex) of `text`'s UTF-8 bytes, as the server digests a request body (app/step_up.py
@@ -218,6 +224,59 @@ export type StepUpStatus = {
 /** POST /auth/step-up: the session that replaces the one the request was sent with. */
 export type StepUpResult = { token: string; expires_at: string; step_up_at: string; fresh_until: string; max_age_seconds: number };
 
+/* ------------------------------------------------------------------------------------------ naming a key (T6) */
+/** What a registered key is called where it has no name of its own. */
+export const UNNAMED_KEY = "Registered security key";
+/** What a registered security key is called where the person is shown it: the name they gave it when registering it
+ *  (GET /auth/step-up `credentials[].label`), on one line, else UNNAMED_KEY. Never its credential ID or record ID, and
+ *  never a guess at what kind of device it is. */
+export function keyLabel(label: unknown): string {
+  const t = typeof label === "string" ? label.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim() : "";
+  return t || UNNAMED_KEY;
+}
+const either = (items: string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`);
+/** Which key the browser is about to ask for, in words, from the account's registered keys (GET /auth/step-up
+ *  `credentials`; null while not known or when they could not be read). Any of them answers: the server allows each
+ *  (app/step_up.py allow_credentials). Only the names the person gave the keys are used. */
+export function keysToUse(credentials: readonly { label?: unknown }[] | null | undefined): string {
+  const n = credentials?.length ?? 0;
+  if (!credentials || n === 0) return UNNAMED_KEY;
+  if (n === 1) return keyLabel(credentials[0].label);
+  const named = credentials.map((c) => keyLabel(c.label)).filter((l) => l !== UNNAMED_KEY);
+  const unnamed = n - named.length;
+  const list = [...named.map((l) => `“${l}”`), ...(unnamed ? [`${unnamed === 1 ? "one" : unnamed} without a name`] : [])];
+  return named.length ? `Any of your ${n} registered security keys (${either(list)})` : `Any of your ${n} registered security keys`;
+}
+
+/* ------------------------------------------------------------------ when a confirmation does not happen (T6) */
+/** The browser's key prompt ended without an answer while confirming a platform write: the person cancelled it, it timed
+ *  out, no registered key answered it, or the key could not verify them. The browser does not say which (all are
+ *  NotAllowedError), so neither does this. */
+export const KEY_PROMPT_ENDED = "Your browser's security-key prompt closed without a confirmation: it was cancelled, it "
+  + "timed out, or no registered key answered it. Nothing was changed. Have your security key ready, then submit the change "
+  + "again.";
+/** The key could not be used for a reason the browser did not name. */
+export const KEY_NOT_USABLE = "Your security key could not be used, so nothing was changed. Submit the change again to "
+  + "retry; if it keeps happening, reload the page first.";
+/** What went wrong in the browser's key prompt while confirming a platform write, in words. Never the exception's own
+ *  text. The prompt withdrawn because the challenge ran out is said by the caller, which knows its expiry. */
+export function actionKeyProblem(e: unknown): string {
+  const name = e && typeof e === "object" ? (e as { name?: unknown }).name : undefined;
+  if (name === "NotAllowedError" || name === "AbortError" || name === "TimeoutError") return KEY_PROMPT_ENDED;
+  return browserKeyProblem(e) ?? KEY_NOT_USABLE;
+}
+
+/** The server refused the confirmation that was sent with a platform write (403 STEP_UP_FAILED, app/step_up.py
+ *  _action_refused): expired or already used by then, or not accepted. It rolls the write back, so nothing changed. */
+export const STEP_UP_FAILED = "STEP_UP_FAILED";
+export function isStepUpFailed(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const { status, detail } = e as { status?: unknown; detail?: unknown };
+  return status === 403 && !!detail && typeof detail === "object" && (detail as { error?: unknown }).error === STEP_UP_FAILED;
+}
+export const KEY_NOT_ACCEPTED = "The server did not accept your security key's confirmation (it may have expired or "
+  + "already been used), so nothing was changed. Check the values, then submit the change again and confirm it with your key.";
+
 /* ------------------------------------------------------------------------------------------- enrolment codes */
 /** A first security key needs the single-use enrolment code a platform operator issued for the account (BE-01 F1,
  *  backend app/enrolment.py): 32 characters of RFC 4648 base32, shown in groups of four. */
@@ -238,7 +297,9 @@ export function browserKeyProblem(e: unknown, registering = false): string | nul
     case "NotAllowedError":
     case "AbortError":
     case "TimeoutError":  // the prompt withdrawn when the challenge ran out (lib/api.ts confirmAction)
-      return "The security key prompt was closed or timed out before a key answered. Nothing was changed; try again when your key is ready.";
+      return registering
+        ? "The security key prompt was closed or timed out before your key was registered. Nothing was registered; have your key ready, then try again."
+        : "The security key prompt was closed or timed out before a registered key answered. Nothing was changed; have your key ready, then try again.";
     case "InvalidStateError":
       return registering
         ? "This security key is already registered to your account. Use it to confirm instead, or register a different key."
