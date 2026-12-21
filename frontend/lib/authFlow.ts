@@ -59,9 +59,10 @@ export function reviewRedirect(path: string, pending: boolean): string | null {
   return here ? "/" : null;
 }
 
-/** Where a signed-out visitor is sent from protected page `path`: a device that has signed in before goes to sign-in,
- *  any other to registration (every new user registers first). The page they asked for travels as `?next=`, except the
- *  dashboard itself, which is where both pages lead anyway. */
+/** Where a signed-out visitor is sent from protected page `path` (its address within the site, with any query and
+ *  fragment): a device that has signed in before goes to sign-in, any other to registration (every new user registers
+ *  first). The page they asked for travels as `?next=`, except the bare dashboard, which is where both pages lead anyway.
+ *  It is checked again after sign-in (lib/redirect.ts signInDestination), never trusted as sent. */
 export function signedOutDestination(path: string, returning: boolean): string {
   const base = returning ? "/login" : "/register";
   return path && path !== "/" ? `${base}?next=${encodeURIComponent(path)}` : base;

@@ -76,6 +76,24 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
     # Zoiko platform staff (tenant_id NULL) who record connector certification in the global registry (FR-CON-001/002,
     # INV-11). Like SUPER_ADMIN, no API grants this role.
     "CONNECTOR_CERTIFICATION_MANAGER": {"certify_connectors"},
+    # Zoiko commercial staff (tenant_id NULL; Commercial Estate C0.3 Scope A, decisions CD-04/CD-05). Each role holds
+    # permissions of the commercial families only (COMMERCIAL_PERMISSION_PREFIXES): no "read" and no assurance,
+    # regulatory, evidence, content or organisation-registry permission, so customer records stay out of reach (INV-14).
+    # Never in app/iam.py ASSIGNABILITY, so no organisation can grant one, and they confer nothing on an organisation
+    # principal (iam._scope_fits). No API grants them yet. Drafting, approving, finance, partners and audit are separate
+    # roles (separation of duties). No route accepts these permissions yet; the commercial routes come in later phases.
+    # commercial_draft: create and edit commercial records in draft (catalogue, price books, accounts, quotes, orders);
+    # never approves, publishes or changes a financial status.
+    "COMMERCIAL_OPERATIONS": {"commercial_draft"},
+    # commercial_approve: approve or reject commercial records drafted by someone else (quotes, price books, discounts).
+    "COMMERCIAL_APPROVER": {"commercial_approve"},
+    # finance_read: read financial records (invoices, payments, revenue). finance_manage: record financial status
+    # changes, which only finance roles may make (COM-19).
+    "FINANCE_CONTROLLER": {"finance_read", "finance_manage"},
+    # partner_manage: manage partner and reseller records and their attribution.
+    "PARTNER_MANAGER": {"partner_manage"},
+    # commercial_audit_read: read commercial records and the commercial audit trail; changes nothing.
+    "COMMERCIAL_AUDITOR": {"commercial_audit_read"},
     "SERVICE": {"read", "submit_evidence", "request_evaluation", "manage_facts", "checkpoint", "request_policy_decision"},
 }
 
@@ -84,6 +102,12 @@ READ = ("read",)                                  # the organisation's own recor
 DOSSIER_READ = ("read", "audit_read")             # also the ZA-IAM-001 §14 external-auditor allowlist
 CONTENT_READERS = ("content_author", "content_peer_review", "content_legal_review", "content_release")
 PLATFORM_READERS = ("manage_organisations", "certify_connectors")
+# The Commercial Estate's permission families (CD-04). Only COMMERCIAL_STAFF_ROLES hold any of them, and those roles
+# hold nothing else (tests/test_commercial_roles.py). billing_* is reserved for customer organisations' own billing
+# roles in a later phase; no role holds it yet.
+COMMERCIAL_PERMISSION_PREFIXES = ("commercial_", "finance_", "partner_", "billing_")
+COMMERCIAL_STAFF_ROLES = frozenset({"COMMERCIAL_OPERATIONS", "COMMERCIAL_APPROVER", "FINANCE_CONTROLLER",
+                                    "PARTNER_MANAGER", "COMMERCIAL_AUDITOR"})
 
 
 @dataclass(frozen=True)
@@ -667,8 +691,11 @@ def system_scope(db: Session, reason: str):
     """Documented cell-wide platform job (bypasses tenant RLS for the enclosed work only).
 
     Allowed uses: rule-release impact re-evaluation, shadow impact (aggregate output only),
-    cell ledger checkpoints, and the Super Admin organisation-registry read (org_tenant / org_legal_entity
-    metadata only, app/routers/platform.py). Never wrap request handlers that return tenant data to a caller.
+    cell ledger checkpoints, and the Super Admin organisation-registry read (app/routers/platform.py
+    list_organisations), which reads only: org_tenant / org_legal_entity metadata, each organisation's Organisation
+    Admin names and emails (iam_role_assignment, org_actor) and its pending Organisation Admin appointment requests
+    (org_admin_appointment, SA-04: platform administrative records). Never wrap request handlers that return tenant
+    data to a caller.
     """
     set_system_scope(db, True)
     try:

@@ -5,10 +5,11 @@ import { useActor } from "./actor";
 
 import { ApiError, isWriteMethod, noAnswerError, temporaryFailure, type ErrorReference } from "./errors";
 import {
-  STEP_UP_HEADER, actionConfirmation, actionToConfirm, assertionJSON, bodyDigestHex, browserKeyProblem, confirmationWindowMs,
-  requestOptions, stepUpProof, webauthnAvailable, type ActionToConfirm, type Challenge, type RequestOptionsJSON,
+  KEY_NOT_ACCEPTED, STEP_UP_HEADER, actionConfirmation, actionKeyProblem, actionToConfirm, assertionJSON, bodyDigestHex,
+  confirmationWindowMs, isStepUpFailed, requestOptions, statedWindowMs, stepUpProof, webauthnAvailable, type ActionToConfirm,
+  type Challenge, type RequestOptionsJSON,
 } from "./webauthn";
-import { askToConfirm } from "./actionConfirmation";
+import { CONFIRMATION_CANCELLED, askToConfirm, confirmTargetName, expiredText, type ConfirmSubject } from "./actionConfirmation";
 
 /* The error class and every classification and wording of failures live in lib/errors.ts (no React, so they can be
    tested in Node). They are re-exported here, so callers keep importing them from "@/lib/api". */
@@ -100,13 +101,14 @@ type Raw = { ok: boolean; status: number; text: string; headers: Headers };
 const inFlight = new Map<string, Promise<Raw>>();
 
 /** `json`: a body to send as JSON. `fresh`: the read must reach the server itself, not share an identical one already
- *  in flight (see inFlight).
+ *  in flight (see inFlight). `confirmSubject`: for a platform write that may need a security-key confirmation, the
+ *  page's own name for its target, which the confirmation shows instead of the target's ID (lib/actionConfirmation.ts).
  *  Failures are always ApiErrors carrying the method (lib/errors.ts): an HTTP error answer with its status; no answer
  *  (status 0, "network"); no answer within READ_TIMEOUT_MS / WRITE_TIMEOUT_MS (status 0, "timeout"); and a success whose
  *  body is not JSON, for example a proxy's or captive portal's HTML page (status 0, "malformed"), which is never handed
  *  to the page as if it were data. Every endpoint read through api() answers JSON or nothing (downloads use download()).
  *  An abort the caller asked for (its own `signal`) is rethrown unchanged. */
-export async function api<T = any>(path: string, opts: RequestInit & { json?: unknown; fresh?: boolean } = {}): Promise<T> {
+export async function api<T = any>(path: string, opts: RequestInit & { json?: unknown; fresh?: boolean; confirmSubject?: ConfirmSubject } = {}): Promise<T> {
   const sent = getToken();  // the session this request is made in (see unauthorized)
   const method = (opts.method ?? "GET").toUpperCase();
   const headers: Record<string, string> = { ...bearer(sent), ...(opts.headers as Record<string, string>) };
@@ -148,10 +150,15 @@ export async function api<T = any>(path: string, opts: RequestInit & { json?: un
     const wanted = isWriteMethod(method) ? actionToConfirm(error) : null;
     if (wanted && !carriesConfirmation(opts.headers) && resendable(opts)) {
       const text = typeof body === "string" ? body : "";
-      const proof = await confirmAction(wanted, error, text);
+      const proof = await confirmAction(wanted, error, text, opts.confirmSubject);
       const again: Record<string, string> = { ...(opts.headers as Record<string, string>), [STEP_UP_HEADER]: proof };
       if (opts.json !== undefined) again["Content-Type"] = "application/json";
-      return api<T>(path, { ...opts, json: undefined, body: text || undefined, headers: again });
+      return api<T>(path, { ...opts, json: undefined, body: text || undefined, headers: again }).catch((e: unknown) => {
+        // The server did not accept the confirmation (403 STEP_UP_FAILED): said in words, never asked again (T6).
+        throw isStepUpFailed(e) && e instanceof ApiError
+          ? new ApiError(e.status, { ...(e.detail as Record<string, unknown>), message: KEY_NOT_ACCEPTED }, e.reference, e.method)
+          : e;
+      });
     }
     throw error;
   }
@@ -165,12 +172,13 @@ const resendable = (opts: RequestInit) => opts.body === undefined || opts.body =
 
 /** Has the person confirm `want`, a platform write the server refused with 403 STEP_UP_REQUIRED (`refused`), whose
  *  body is exactly `text`, and returns the X-Step-Up value to send it again with: a challenge for exactly that action,
- *  target and body (POST /auth/step-up/action-options, bound by the server to this session and lasting two minutes);
- *  what it confirms, shown to the person (lib/actionConfirmation.ts), after checking that the server bound the body
- *  this browser will send; then the browser's key prompt, and its answer. Cancelling, a browser that cannot use
- *  security keys, a prompt closed or timed out, or a challenge that ran out before it was answered, ends with the
- *  refusal itself, worded for the person: nothing was changed, and sending the write again asks again. */
-async function confirmAction(want: ActionToConfirm, refused: ApiError, text: string): Promise<string> {
+ *  target and body (POST /auth/step-up/action-options, bound by the server to this session and lasting as long as its
+ *  options' relative timeout says); what it confirms, shown to the person (lib/actionConfirmation.ts) with the target
+ *  named as the page names it (`subject`), never by its ID, after checking that the server bound the body this browser
+ *  will send; then the browser's key prompt, and its answer. Cancelling, a browser that cannot use security keys, a
+ *  prompt closed or timed out, or a challenge that ran out before it was answered, ends with the refusal itself, worded
+ *  for the person (T6): nothing was changed, and sending the write again asks again. Nothing is retried by itself. */
+async function confirmAction(want: ActionToConfirm, refused: ApiError, text: string, subject?: ConfirmSubject): Promise<string> {
   const refusal = (message: string) =>
     new ApiError(403, { ...(refused.detail as Record<string, unknown>), message }, refused.reference, refused.method);
   if (typeof window === "undefined" || !webauthnAvailable(window)) {
@@ -180,23 +188,27 @@ async function confirmAction(want: ActionToConfirm, refused: ApiError, text: str
   // The challenge's lifetime, counted from now with its relative timeout (lib/webauthn.ts confirmationWindowMs; never
   // expires_at against this browser's clock). When it runs out the dialog closes and the key prompt is withdrawn, so the
   // page never waits on an answer the server would refuse. The server checks the expiry itself.
+  const issued = performance.now();
   const expiry = AbortSignal.timeout(confirmationWindowMs(o?.public_key));
+  // What the dialog may say about that limit (T6): only the lifetime the server stated, and the time left by this page's
+  // monotonic clock; with none stated, no duration at all (the fallback above still ends the wait).
+  const stated = statedWindowMs(o?.public_key);
   const what = actionConfirmation(o);
   if (!what || what.action !== want.action || what.body_sha256 !== await bodyDigestHex(text)) {
     throw refusal("What this change would confirm could not be shown, so your security key was not asked. Nothing was changed; try again.");
   }
-  if (!(await askToConfirm(what, expiry))) {
-    throw refusal(expiry.aborted
-      ? "The confirmation expired before your security key was used (it lasts two minutes). Nothing was changed; try again for a new one."
-      : "You did not confirm the change with your security key. Nothing was changed.");
+  const view = { targetName: confirmTargetName(what.target, subject), windowMs: stated, deadline: stated === null ? null : issued + stated };
+  if (!(await askToConfirm(what, expiry, view))) {
+    throw refusal(expiry.aborted ? expiredText(stated) : CONFIRMATION_CANCELLED);
   }
   let got: Credential | null;
   try {
     got = await navigator.credentials.get({ publicKey: requestOptions(o.public_key), signal: expiry });
   } catch (e) {
-    throw refusal(browserKeyProblem(e) ?? "The security key could not be used. Nothing was changed; try again.");
+    // Withdrawn because the challenge ran out, or ended in the browser (cancelled, timed out, no key, refused).
+    throw refusal(expiry.aborted ? expiredText(stated) : actionKeyProblem(e));
   }
-  if (!got) throw refusal(browserKeyProblem(new DOMException("No credential", "NotAllowedError")) as string);
+  if (!got) throw refusal(actionKeyProblem(new DOMException("No credential", "NotAllowedError")));
   return stepUpProof(o.challenge_id, assertionJSON(got as unknown as Parameters<typeof assertionJSON>[0]));
 }
 

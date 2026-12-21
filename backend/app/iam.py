@@ -43,7 +43,7 @@ ACTIVE, REVOKED = "ACTIVE", "REVOKED"
 ASSIGNED_EVENT, REVOKED_EVENT = "ASSIGNED", "REVOKED"
 # Identifies the role catalogue and assignment rules this code enforces; recorded with every assignment change
 # (IAM-REQ-037 "policy version"). Change it whenever ROLE_PERMISSIONS or ASSIGNABILITY changes.
-AUTHZ_POLICY_VERSION = "za-authz-2026-11-02"
+AUTHZ_POLICY_VERSION = "za-authz-2026-12-08"  # 2026-12-08: Commercial Estate staff roles (C0.3 Scope A)
 # A new assignment may start now or later, never earlier: a back-dated start would claim authority that was not held.
 CLOCK_SKEW = timedelta(minutes=5)
 
@@ -59,7 +59,8 @@ class Assignability:
 
 _BUSINESS = Assignability(frozenset({"HUMAN"}), frozenset({TENANT, LEGAL_ENTITY}), by_permission="manage_role_assignments")
 # The tenant roles this API manages. TENANT_OWNER is appointed by the Zoiko Super Admin (app/routers/platform.py);
-# platform roles (SUPER_ADMIN, content operations, connector certification) are never granted through any API.
+# platform roles (SUPER_ADMIN, content operations, connector certification, commercial staff) are never granted through
+# any API.
 ASSIGNABILITY: dict[str, Assignability] = {
     "CCO": _BUSINESS, "LEGAL_REVIEWER": _BUSINESS, "REGULATORY_ANALYST": _BUSINESS, "CONTROL_OWNER": _BUSINESS,
     "INTERNAL_AUDIT": _BUSINESS, "AI_GOVERNANCE_LEAD": _BUSINESS, "PLATFORM_ADMIN": _BUSINESS, "RISK_APPROVER": _BUSINESS,
@@ -98,6 +99,9 @@ def active_assignments(db: Session, actor: Actor, at: datetime | None = None) ->
 def _scope_fits(a: RoleAssignment, actor: Actor) -> bool:
     if actor.tenant_id is None:
         return a.scope_type == PLATFORM
+    from .security import COMMERCIAL_STAFF_ROLES
+    if a.role_code in COMMERCIAL_STAFF_ROLES:  # Zoiko commercial staff roles (CD-04): never authority in an organisation
+        return False
     if a.scope_type == TENANT:
         return a.scope_id == actor.tenant_id
     return a.scope_type == LEGAL_ENTITY and bool(a.scope_id)
@@ -177,13 +181,46 @@ def _sync_role_cache(db: Session, principal: Actor) -> None:
     principal.roles = wide_roles(active_assignments(db, principal))
 
 
+class ProvisioningRefused(ValueError):
+    """provision_roles refused the whole request before writing anything; the message says why."""
+
+
+def _refuse_commercial_misprovisioning(db: Session, actor: Actor, roles: list[str]) -> None:
+    """Commercial Estate C0.3 Scope B (preliminary hardening, CD-04): the Zoiko commercial staff roles
+    (security.COMMERCIAL_STAFF_ROLES) are refused, before anything is written,
+      * for an organisation principal: they are Zoiko staff roles only (and would confer nothing there, _scope_fits);
+      * for an account that is not ACTIVE (SA5 BE-02 deactivation);
+      * in a mix of staff-role families on one Zoiko staff account: counting the roles it holds now and the roles
+        requested, it holds commercial roles only or no commercial role at all.
+    Requests without a commercial role, for an account holding none, are not affected."""
+    from .models import ACCOUNT_ACTIVE
+    from .security import COMMERCIAL_STAFF_ROLES
+    requested = set(roles)
+    commercial = sorted(requested & COMMERCIAL_STAFF_ROLES)
+    if commercial and actor.tenant_id is not None:
+        raise ProvisioningRefused(f"Commercial staff roles ({', '.join(commercial)}) are for Zoiko staff accounts only; "
+                                  f"principal {actor.actor_id} belongs to an organisation.")
+    if commercial and actor.status != ACCOUNT_ACTIVE:
+        raise ProvisioningRefused(f"Commercial staff roles ({', '.join(commercial)}) cannot be given to account "
+                                  f"{actor.actor_id}: it is {actor.status}, not {ACCOUNT_ACTIVE}.")
+    if actor.tenant_id is None:
+        together = requested | {a.role_code for a in active_assignments(db, actor)}
+        if together & COMMERCIAL_STAFF_ROLES and together - COMMERCIAL_STAFF_ROLES:
+            raise ProvisioningRefused(
+                f"Zoiko staff account {actor.actor_id} would hold commercial roles "
+                f"({', '.join(sorted(together & COMMERCIAL_STAFF_ROLES))}) together with roles of another staff family "
+                f"({', '.join(sorted(together - COMMERCIAL_STAFF_ROLES))}); staff-role families are never mixed.")
+
+
 def provision_roles(db: Session, actor: Actor, roles: list[str], *, source: str, granted_by: Actor | None = None,
                     authority: list[str] | None = None, reason: str) -> list[RoleAssignment]:
     """Organisation- or platform-wide assignments for a principal created by a governed operator path: the one-time
     account bootstrap, a Super Admin appointing an Organisation Admin, or the demo seed. Not reachable from the
-    tenant role API. Each assignment is recorded (event + ``role.assigned`` audit) like any other."""
+    tenant role API. Each assignment is recorded (event + ``role.assigned`` audit) like any other. A request that
+    would misplace a commercial staff role is refused whole, before anything is written (ProvisioningRefused)."""
     out = []
     db.flush()
+    _refuse_commercial_misprovisioning(db, actor, roles)
     grantor = granted_by.actor_id if granted_by is not None else None
     for role in roles:
         seq = next_record_seq(db)

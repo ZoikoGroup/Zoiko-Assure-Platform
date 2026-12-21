@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 
 import SCREEN_ACCESS from "@/lib/screen-access.json";
-import { PLATFORM_RECORD_PATH, platformRouteAccess } from "@/lib/platformAccess";
+import { PLATFORM_RECORD_PATH, PLATFORM_SCREEN_PATHS, platformRouteAccess } from "@/lib/platformAccess";
 
 /** One navigation model for the sidebar, breadcrumbs and "Jump to" search.
  *  `for`: who can use the screen (default: tenant users only). Zoiko content staff and the platform Super Admin have no
@@ -291,10 +291,17 @@ export function navFor(persona: Persona, permissions?: readonly string[]): NavGr
 }
 
 /** Whether a persona (with `permissions`) can use the screen at `path`. After sign-in, a `?next=` page is only followed
- *  when this holds, so each account lands on a screen meant for it (otherwise its own dashboard at "/"). Navigation
- *  only: the backend authorises every request regardless. */
+ *  when this holds, so each account lands on a screen meant for it (otherwise its own dashboard at "/"; lib/redirect.ts
+ *  signInDestination). Navigation only: the backend authorises every request regardless.
+ *  The Super Admin's own screens and every organisation registry record are decided first, by the shared platform rule
+ *  the Shell applies to them (lib/platformAccess.ts platformRouteAccess): most of those screens are not in NAV, so the
+ *  rules below would refuse the Super Admin a deep link to them (T5). */
 export function canOpen(persona: Persona, path: string, permissions?: readonly string[]): boolean {
-  if (PLATFORM_DETAIL.test(path)) return persona === "platform";
+  const platform = platformRouteAccess(persona, path);
+  if (platform) return platform === "allowed";
+  // Below a platform screen without being one of its pages (/organisations/x/y, /action-queue/1): the Shell shows the 404
+  // page there (routeAccess "server"), so there is no screen to open, for anyone.
+  if (PLATFORM_SCREEN_PATHS.some((s) => path.startsWith(`${s}/`))) return false;
   // Organisation users: what their own sidebar offers (a consolidated page's tabs at their former addresses included),
   // not the content-staff tools it leaves out.
   if (persona === "tenant" && !EXTRA.some((e) => e.href === path)) {
@@ -328,10 +335,10 @@ export type RouteAccess = "allowed" | "denied" | "server";
  *    its legal entity without the organisation-wide permission the list needs, which only the server can tell (the page
  *    shows Access denied when its read is refused). And any address that is not a known screen, so it still ends in the
  *    404 page.
- *  `platformScreens`: the Super Admin's own screens, most of which NAV does not list (components/PlatformShell.tsx), so
- *  canOpen alone would refuse the Super Admin there. Those and every organisation registry record are decided by the
- *  shared platform rule (lib/platformAccess.ts platformRouteAccess), which each platform page applies again
- *  (components/PlatformOnly.tsx). */
+ *  `platformScreens`: the Super Admin's own screens, most of which NAV does not list (components/PlatformShell.tsx). Those
+ *  and every organisation registry record are decided by the shared platform rule (lib/platformAccess.ts
+ *  platformRouteAccess), which canOpen applies too (with PLATFORM_SCREEN_PATHS, the same list) and each platform page
+ *  applies again (components/PlatformOnly.tsx). */
 export function routeAccess(persona: Persona, path: string, permissions: readonly string[] | undefined,
   platformScreens: ReadonlySet<string>): RouteAccess {
   if (path === "/" || path === "/login") return "allowed";  // every account's own home, and sign-in

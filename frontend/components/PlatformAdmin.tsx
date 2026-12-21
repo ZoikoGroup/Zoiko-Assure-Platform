@@ -4,21 +4,23 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, ReactNode } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, Landmark, Plus, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Building2, CircleCheck, CirclePause, CircleX, Hourglass, Landmark, Plus, Search } from "lucide-react";
+import { useActor } from "@/lib/actor";
 import { ApiError, api, errText } from "@/lib/api";
 import { appointmentFacts, acknowledgementLabel, isAcknowledged, normaliseEmail, plausibleEmail } from "@/lib/appointmentSafeguard";
 import { fmtDate } from "@/lib/format";
 import {
-  NO_REGISTRY_FILTERS, ORG_STATUSES, filterRegistry, readRegistryFilters, registryQuery, withRegistryFilters, type OrgStatus, type RegistryFilters,
+  NO_REGISTRY_FILTERS, ORG_STATUSES, appointmentsByOrganisation, emailUnavailableText, filterRegistry, isEmailUnavailable, organisationAppointmentsHref,
+  readRegistryFilters, registryAppointments, registryQuery, withRegistryFilters, type OrgStatus, type PendingAppointment, type RegistryFilters,
 } from "@/lib/platformAdmin";
 import { registryFigures } from "@/lib/registryFigures";
-import { isReplay, retryKeys, retryRefusalText } from "@/lib/registryRetry";
+import { isReplay, isRetryInProgress, retryKeys, retryRefusalText } from "@/lib/registryRetry";
 import {
   Alert, Button, Checkbox, DescriptionList, EmptyState, ErrorState, Field, KpiCard, Modal, PLANES, PlaneBadge, SearchInput, Select, Skeleton, TBody,
   THead, Table, Td, TextInput, Th, Tr, buttonClasses,
 } from "./ds";
 import { STATUS_ICON, STATUS_TONE, type StatusKey } from "./ds/Status";
-import { CLASSIFICATION, ClassificationBadge, count, organisationItems, type QueueItem } from "./platformQueue";
+import { CLASSIFICATION, ClassificationBadge, count, organisationItems, useRegistryAppointmentClock, type QueueItem, type Reason } from "./platformQueue";
 import { RegistryReadStamp, useRegistrySnapshot } from "./RegistrySnapshot";
 import { useAction, usePageTitle, useSortedRows } from "./ui";
 
@@ -49,6 +51,9 @@ export type RegistryOrg = {
   entities: RegistryEntity[]; cells: string[]; admins: RegistryAdmin[];
   /** As its registrant gave it (self-registration, migration 0019); every value null for one the Super Admin created. */
   profile?: OrganisationProfile;
+  /** SA-04: its appointment requests still awaiting a decision ([] when none). Absent from a server before SA-04, which
+   *  leaves them not monitored, never none; read only through lib/platformAdmin.ts registryAppointments (T11). */
+  pending_appointments?: PendingAppointment[];
 };
 export type OrganisationProfile = {
   website: string | null; industry: string | null; size_band: string | null; business_phone: string | null; business_address: string | null;
@@ -100,13 +105,42 @@ export function OrganisationStatus({ status }: { status: string }) {
   );
 }
 
-/** The organisations the Action Queue lists as Action required, by organisation id. This is the queue's own rule
- *  (organisationItems in components/platformQueue.tsx: an ACTIVE organisation with no current Organisation Admin),
- *  read here rather than restated, so the registry and the queue cannot disagree. */
-export function actionRequiredByOrganisation(orgs: RegistryOrg[]): Map<string, QueueItem> {
+/** The organisations the Action Queue lists for one rule, by organisation id: the queue's own items
+ *  (organisationItems in components/platformQueue.tsx, by lib/registryFigures.ts organisationCondition), read here rather
+ *  than restated, so the registry and the queue cannot disagree. Each rule is asked for on its own: "no-active-admin" (an
+ *  ACTIVE organisation with no active Organisation Admin) marks the Organisation Admins shown, and is never given to a
+ *  registration awaiting review ("pending-review"), whose admin may well be active. */
+export function queuedByOrganisation(orgs: RegistryOrg[], reason: Reason): Map<string, QueueItem> {
   const out = new Map<string, QueueItem>();
-  for (const item of organisationItems(orgs)) if (item.classification === "ACTION_REQUIRED" && item.organisation) out.set(item.organisation.id, item);
+  for (const item of organisationItems(orgs)) if (item.reason === reason && item.organisation) out.set(item.organisation.id, item);
   return out;
+}
+
+/** How many appointment requests each organisation in `orgs` has awaiting a decision, by organisation ID (T11): those the
+ *  signed-in Super Admin can decide and those they made, read from the registry rows (lib/platformAdmin.ts
+ *  registryAppointments) as the Action Queue reads them, on a clock that moves on as each request's window closes (no
+ *  request is made). `orgs` must keep its identity between reads (the shared snapshot's rows). */
+export function usePendingAppointmentsByOrganisation(orgs: readonly RegistryOrg[]): Map<string, { toDecide: number; yours: number }> {
+  const { actorId } = useActor();
+  const now = useRegistryAppointmentClock(orgs);
+  return useMemo(() => appointmentsByOrganisation(registryAppointments(orgs, actorId, now)), [orgs, actorId, now]);
+}
+
+/** An organisation's appointment requests awaiting a decision (T11), beside its Organisation Admins: how many await your
+ *  decision and how many you made, linking to its record's Appointment requests, where each is decided. Nothing is shown
+ *  for an organisation with none, nor for one whose registry row does not carry them (a server from before SA-04), which
+ *  is never said as none. */
+export function PendingAppointmentsNote({ org, pending }: { org: Pick<RegistryOrg, "tenant_id" | "legal_name">; pending?: { toDecide: number; yours: number } }) {
+  if (!pending || pending.toDecide + pending.yours === 0) return null;
+  const text = [pending.toDecide > 0 && `${count(pending.toDecide, "appointment request")} awaiting your decision`,
+    pending.yours > 0 && `${count(pending.yours, "appointment request")} you made, awaiting another Super Admin`].filter(Boolean).join(" · ");
+  return (
+    <Link href={organisationAppointmentsHref(org.tenant_id)}
+      className="mt-1.5 inline-flex items-start gap-1 rounded-chip type-caption font-semibold text-accent-fg hover:underline">
+      <Hourglass size={12} aria-hidden className="mt-0.5 shrink-0" />
+      <span>{text}<span className="sr-only"> at {org.legal_name}</span></span>
+    </Link>
+  );
 }
 
 /** What this role can and cannot reach, as the Action Queue shows it (stacked on phones so the text keeps its width). */
@@ -196,7 +230,13 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
   const list = useMemo(() => rows ?? [], [rows]);
   const shown = useMemo(() => (query ? filterRegistry(list, { q, status }) : list), [query, list, q, status]);
   const figures = useMemo(() => registryFigures(list), [list]);
-  const flagged = useMemo(() => actionRequiredByOrganisation(shown), [shown]);
+  // Marked beside its Organisation Admins: an active organisation without an active one. A registration awaiting review
+  // is said by its status (Pending review), never as a missing Organisation Admin.
+  const flagged = useMemo(() => queuedByOrganisation(shown, "no-active-admin"), [shown]);
+  const awaitingReview = useMemo(() => shown.filter((o) => o.status === "PENDING_REVIEW").length, [shown]);
+  // Appointment requests awaiting a decision (T11), linked beside each organisation's Organisation Admins.
+  const pendingAppointments = usePendingAppointmentsByOrganisation(list);
+  const appointmentsShown = useMemo(() => shown.some((o) => pendingAppointments.has(o.tenant_id)), [shown, pendingAppointments]);
   const { sorted, sort, toggle } = useSortedRows(shown, SORTS);
   const dir = (key: SortKey) => (sort?.key === key ? sort.dir : null);
   const clear = () => { setText(""); setFilters(NO_REGISTRY_FILTERS); };
@@ -221,12 +261,19 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
         accessible from this role, and every change you make is recorded in that organisation&apos;s audit trail.
       </RegistryScope>
 
-      <ul aria-label="Registry summary" className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <li><KpiCard label="Organisations" icon={Building2} loading={firstLoad} value={rows ? figures.organisations : "—"} /></li>
+      {/* Each organisation is counted under its own status only (lib/registryFigures.ts byStatus): the same counts as the
+          Command Center. A status the API does not define is in none of them. */}
+      <ul aria-label="Registry summary" className="grid grid-cols-2 gap-4 lg:grid-cols-3 2xl:grid-cols-6">
+        <li><KpiCard label="Organisations" icon={Building2} loading={firstLoad} value={rows ? figures.organisations : "—"}
+          hint={rows && figures.byStatus.other ? `${figures.byStatus.other} with another status` : undefined} /></li>
         <li><KpiCard label="Active" icon={CircleCheck} tone="verified" loading={firstLoad} value={rows ? figures.byStatus.active : "—"} /></li>
+        <li><KpiCard label="Pending review" icon={Hourglass} tone={rows && figures.byStatus.pendingReview ? "warning" : "neutral"} loading={firstLoad}
+          value={rows ? figures.byStatus.pendingReview : "—"} hint={rows && figures.byStatus.pendingReview ? "Listed in the Action Queue as Action required" : undefined} /></li>
         {/* Organisations whose status is SUSPENDED (not every organisation that is not active): the same count as the Command Center. */}
         <li><KpiCard label="Suspended" icon={CirclePause} tone={rows && figures.byStatus.suspended ? "critical" : "neutral"} loading={firstLoad}
           value={rows ? figures.byStatus.suspended : "—"} /></li>
+        <li><KpiCard label="Rejected" icon={CircleX} loading={firstLoad} value={rows ? figures.byStatus.rejected : "—"}
+          hint={rows && figures.byStatus.rejected ? "Final: cannot be reactivated" : undefined} /></li>
         <li><KpiCard label="Legal entities" icon={Landmark} loading={firstLoad} value={rows ? figures.legalEntities : "—"} /></li>
       </ul>
 
@@ -234,7 +281,11 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
         description={<>
           Open an organisation to edit its name, suspend or reactivate it, or appoint an Organisation Admin.
           {flagged.size > 0 && <> <span className="font-semibold text-fg">{CLASSIFICATION.ACTION_REQUIRED.label}</span> marks an active organisation
-            without an Organisation Admin, which the Action Queue lists: only the Super Admin can appoint one.</>}
+            without an active Organisation Admin, which the Action Queue lists: only the Super Admin can appoint one.</>}
+          {awaitingReview > 0 && <> <span className="font-semibold text-fg">Pending review</span> is a self-registration awaiting your Approve or
+            Reject on its record, which the Action Queue also lists as {CLASSIFICATION.ACTION_REQUIRED.label}.</>}
+          {appointmentsShown && <> An Organisation Admin appointment request awaiting a decision is linked beside the organisation&apos;s Organisation
+            Admins: each is approved or rejected on its record, by a Super Admin other than the one who asked.</>}
         </>}
         aside={!loading && !failure && list.length > 0 && (
           <p className="type-caption text-fg-muted" aria-live="polite">
@@ -273,7 +324,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
                 {SORTS.map((s) => <SortChip key={s.key} label={s.label} dir={dir(s.key)} onSort={() => toggle(s.key)} />)}
               </div>
               <ul aria-label="Customer organisations" className="space-y-3 xl:hidden">
-                {sorted.map((o) => <li key={o.tenant_id}><OrganisationCard org={o} flag={flagged.get(o.tenant_id)} /></li>)}
+                {sorted.map((o) => <li key={o.tenant_id}><OrganisationCard org={o} flag={flagged.get(o.tenant_id)} pending={pendingAppointments.get(o.tenant_id)} /></li>)}
               </ul>
               <div className="hidden xl:block">
                 <Table caption="Customer organisations. The Organisation, Status, Organisation Admins and Created column headings sort the list." minWidth="36rem">
@@ -294,7 +345,7 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
                         <Td className="align-top"><OrganisationStatus status={o.status} /></Td>
                         <Td className="align-top"><Entities org={o} /></Td>
                         <Td className="align-top"><Placement org={o} /></Td>
-                        <Td className="align-top"><AdminSummary org={o} flag={flagged.get(o.tenant_id)} /></Td>
+                        <Td className="align-top"><AdminSummary org={o} flag={flagged.get(o.tenant_id)} pending={pendingAppointments.get(o.tenant_id)} /></Td>
                         <Td className="align-top whitespace-nowrap">{fmtDate(o.created_at)}</Td>
                       </Tr>
                     ))}
@@ -306,7 +357,8 @@ export function SuperAdminDashboard({ title = "Super Admin Dashboard" }: { title
         </div>
       </RegistrySection>
 
-      {open && <CreateOrganisation onClose={() => setOpen(false)} onCreated={snapshot.apply} onUncertain={() => void snapshot.refresh()} />}
+      {open && <CreateOrganisation onClose={() => setOpen(false)} onCreated={snapshot.apply} onUncertain={() => void snapshot.refresh()}
+        onStale={snapshot.invalidate} />}
     </div>
   );
 }
@@ -336,26 +388,33 @@ function Entities({ org }: { org: RegistryOrg }) {
 }
 
 /** The Organisation Admins in the directory: how many and their names. Their email addresses are shown on the
- *  organisation's own record only. An organisation the Action Queue lists for this carries its classification. */
-function AdminSummary({ org, flag }: { org: RegistryOrg; flag?: QueueItem }) {
+ *  organisation's own record only. An organisation the Action Queue lists for this carries its classification, also when
+ *  it lists admins of which none is active (every one deactivated). Appointment requests awaiting a decision (T11) are
+ *  linked below them. */
+function AdminSummary({ org, flag, pending }: { org: RegistryOrg; flag?: QueueItem; pending?: { toDecide: number; yours: number } }) {
   if (org.admins.length === 0) {
     return (
-      <div className="flex flex-wrap items-center gap-1.5">
-        {flag && <ClassificationBadge classification={flag.classification} />}
-        <span className={flag ? "type-caption font-medium text-fg-secondary" : "text-fg-muted"}>None appointed</span>
+      <div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {flag && <ClassificationBadge classification={flag.classification} />}
+          <span className={flag ? "type-caption font-medium text-fg-secondary" : "text-fg-muted"}>None appointed</span>
+        </div>
+        <PendingAppointmentsNote org={org} pending={pending} />
       </div>
     );
   }
   return (
     <div>
-      <p className="type-caption font-semibold tabular-nums text-fg-secondary">{count(org.admins.length, "appointed", "appointed")}</p>
+      {flag && <div className="mb-1"><ClassificationBadge classification={flag.classification} /></div>}
+      <p className="type-caption font-semibold tabular-nums text-fg-secondary">{count(org.admins.length, "appointed", "appointed")}{flag && ", none active"}</p>
       <ul className="mt-0.5 space-y-0.5">{org.admins.map((a) => <li key={a.actor_id} className="break-words">{a.display_name}</li>)}</ul>
+      <PendingAppointmentsNote org={org} pending={pending} />
     </div>
   );
 }
 
 /** One organisation below 1280px: the table's columns as a stacked card. */
-function OrganisationCard({ org, flag }: { org: RegistryOrg; flag?: QueueItem }) {
+function OrganisationCard({ org, flag, pending }: { org: RegistryOrg; flag?: QueueItem; pending?: { toDecide: number; yours: number } }) {
   return (
     <article aria-label={org.legal_name} className="rounded-card border border-line bg-surface-card p-4 shadow-card">
       <div className="flex items-start justify-between gap-3">
@@ -363,7 +422,7 @@ function OrganisationCard({ org, flag }: { org: RegistryOrg; flag?: QueueItem })
         <span className="shrink-0"><OrganisationStatus status={org.status} /></span>
       </div>
       <DescriptionList columns={2} className="mt-3" items={[
-        ["Organisation Admins", <AdminSummary key="a" org={org} flag={flag} />],
+        ["Organisation Admins", <AdminSummary key="a" org={org} flag={flag} pending={pending} />],
         ["Legal entities", <Entities key="e" org={org} />],
         ["Cell · tier", <Placement key="c" org={org} />],
         ["Created", fmtDate(org.created_at)],
@@ -398,13 +457,21 @@ function DirectoryLoading() {
   );
 }
 
-/* ------------------------------------------------------------------------------- one-time credentials: safeguards */
+/* ------------------------------------------------------------------------------- outcomes in doubt: safeguards */
 /** Whether a failed request that creates an account may still have been carried out: no answer arrived (the
  *  connection failed) or the server failed (HTTP 5xx), possibly after it had saved. A refusal (4xx) means nothing was
- *  created. Such a request is never repeated automatically; the person checks first. */
+ *  created, and so does the server's EMAIL_UNAVAILABLE (a 503 given before anything is written, lib/platformAdmin.ts).
+ *  Such a request is never repeated automatically; the person checks first. */
 export function outcomeUnknown(e: unknown): boolean {
+  if (isEmailUnavailable(e)) return false;
   if (e instanceof ApiError) return e.status === 0 || e.status >= 500;
   return e instanceof TypeError;  // fetch rejected: the request may or may not have reached the server
+}
+
+/** The text for a registry change the server refused, nothing having been written: one of its Idempotency-Key refusals
+ *  (lib/registryRetry.ts), its EMAIL_UNAVAILABLE message, or its own explanation of any other refusal (errText). */
+export function refusalText(e: unknown): string {
+  return retryRefusalText(e) ?? emailUnavailableText(e) ?? errText(e);
 }
 
 /** For a create whose outcome is unknown (outcomeUnknown): what happened, and the server's reference if it sent one. */
@@ -417,9 +484,12 @@ export function unconfirmedReason(e: unknown): string {
 
 /* ------------------------------------------------------------------------------------------- create organisation */
 /** `onCreated`: the server's own record of the new organisation (the shared registry takes it, without the password, so
- *  nothing is read again). `onUncertain`: an attempt whose outcome is unknown, so the registry is read again. */
-function CreateOrganisation({ onClose, onCreated, onUncertain }:
-  { onClose: () => void; onCreated: (record: RegistryOrg) => void; onUncertain: () => void }) {
+ *  nothing is read again). `onUncertain`: an attempt whose outcome is unknown, so the registry is read again.
+ *  `onStale`: the server refused this attempt's Idempotency-Key, so an earlier attempt under it did what it did unseen;
+ *  the registry is marked out of date (no request) and the next screen that needs it reads it again. `inProgress`: that
+ *  attempt is still being carried out, so for a while no read is taken as current (the one closing makes included). */
+function CreateOrganisation({ onClose, onCreated, onUncertain, onStale }:
+  { onClose: () => void; onCreated: (record: RegistryOrg) => void; onUncertain: () => void; onStale: (opts: { inProgress: boolean }) => void }) {
   const [f, setF] = useState({ legal_name: "", entity_name: "", country: "", registration_ref: "", admin_name: "", admin_email: "" });
   const set = (k: keyof typeof f) => (e: ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
   // The Organisation Admin acknowledgement (SA3 · FE-03), given for the admin email entered; creating also appoints them.
@@ -436,7 +506,9 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
   // submit (Enter in a field) can arrive before `a.busy` re-renders.
   const busy = useRef(false);
   // An attempt in this dialog had an unknown outcome: the list is read again at once, and again on closing, in case the
-  // server finished it after the first read.
+  // server finished it after the first read. A refused Idempotency-Key (an earlier attempt under it still running, or
+  // the key gone with another request) also has the list read on closing; until then it is only marked out of date,
+  // so a screen opened instead of closing this dialog reads it again too.
   const unconfirmed = useRef(false);
   const close = () => {
     if (busy.current) return;
@@ -461,6 +533,7 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
         return r;
       } catch (err) {
         if (outcomeUnknown(err)) { unconfirmed.current = true; onUncertain(); }  // it may exist now: the list shows whether it does
+        else if (retryRefusalText(err) !== null) { unconfirmed.current = true; onStale({ inProgress: isRetryInProgress(err) }); }  // the earlier attempt's doing is unseen
         throw err;
       } finally {
         busy.current = false;
@@ -499,7 +572,7 @@ function CreateOrganisation({ onClose, onCreated, onUncertain }:
               server recognises this attempt and never creates the organisation twice. If it was created, its admin was
               emailed their enrolment link.
             </Alert>
-          ) : <Alert tone="critical" live="assertive">{retryRefusalText(a.error) ?? errText(a.error)}</Alert>)}
+          ) : <Alert tone="critical" live="assertive">{refusalText(a.error)}</Alert>)}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Organisation legal name" required className="sm:col-span-2"><TextInput value={f.legal_name} maxLength={200} onChange={set("legal_name")} /></Field>
             <Field label="First legal entity" required><TextInput value={f.entity_name} maxLength={200} onChange={set("entity_name")} /></Field>

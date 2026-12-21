@@ -22,9 +22,13 @@ import {
 import { ClassificationBadge, count } from "./platformQueue";
 import { RegistryReadStamp, useRegistrySnapshot } from "./RegistrySnapshot";
 import {
-  OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, SortChip, actionRequiredByOrganisation, type RegistryOrg,
+  OrganisationStatus, PendingAppointmentsNote, RegistryHeading, RegistryScope, RegistrySection, SortChip, queuedByOrganisation,
+  usePendingAppointmentsByOrganisation, type RegistryOrg,
 } from "./PlatformAdmin";
 import { Drawer, usePageTitle, useSortedRows } from "./ui";
+import { KeyRecoveryRequests } from "./KeyRecovery";
+import { useRecoveryRequests } from "./keyRecoveryData";
+import { SecurityKeys, useSecurityKeys } from "./SecurityKeys";
 import { YourAccess } from "./your-access/YourAccess";
 import { YourSessions, type Session } from "./your-access/Sessions";
 
@@ -35,10 +39,19 @@ import { YourSessions, type Session } from "./your-access/Sessions";
      the signed-in account (from the session check the shell already made; Your Access's Refresh repeats it), GET /sessions,
      GET /actors (this role is served only Zoiko staff accounts, tenant_id null), and GET /platform/organisations through
      the shared registry snapshot (components/RegistrySnapshot.tsx, SA4 · FE-04: read once for every Super Admin screen).
+   Your Access also reads the account's own security keys (T9: GET /auth/step-up; components/SecurityKeys.tsx) and the
+   security-key recovery requests (T8: GET /auth/webauthn/recovery-requests, and, only when another person's request
+   awaits a decision, GET /actors?actor_type=HUMAN to name who asked; components/KeyRecovery.tsx).
    Each tab reads its data the first time it is opened and keeps it while the page is open, so switching tabs never
    repeats a request; every registry read is an audit record. The writes are ending one of your own sessions
-   (POST /sessions/{id}/revoke) and deactivating or reactivating another Zoiko staff account (SA5 BE-02:
-   POST /platform/principals/{id}/deactivate or /reactivate, with a security-key confirmation; components/AccountStatus.tsx).
+   (POST /sessions/{id}/revoke), deactivating or reactivating another Zoiko staff account (SA5 BE-02:
+   POST /platform/principals/{id}/deactivate or /reactivate, with a security-key confirmation; components/AccountStatus.tsx),
+   deciding another Super Admin's recovery request (POST /auth/webauthn/recovery-requests/{id}/approval/options and
+   /approve with your own security key, or /reject with a reason), adding a security key to your own account
+   (POST /auth/webauthn/registration/options and /registration, confirmed with a key you already have) and revoking one
+   (POST /auth/webauthn/credentials/{id}/revocation/options and /revoke, confirmed with another of your keys; it ends your
+   other sessions, so the session list is read again). Your Access has the anchors #security-keys and #key-recovery; the
+   Action Queue links to the latter.
    The role registry, role assignments, other people's effective access and sessions
    are organisation-administrator reads: this role is refused them (and every refusal is audited), so none is made.
    The open tab is part of the address (?tab=staff|admins|roles; none for Your Access, lib/platformAdmin.ts), so a tab
@@ -90,8 +103,11 @@ const ROLE_GRANT: Record<string, { plane: "platform" | "organisation"; grant: Gr
   ENCODING_ENGINEER: { plane: "platform", grant: "provisioned", assignedBy: PROVISIONED },
   CONTENT_LEGAL_REVIEWER: { plane: "platform", grant: "provisioned", assignedBy: PROVISIONED },
   CONTENT_RELEASE_MANAGER: { plane: "platform", grant: "provisioned", assignedBy: PROVISIONED },
+  /* Granted by platform.py (create, appoint) and registration.py complete_registration; removed only by platform.py
+     revoke_org_admin (reason, security-key confirmation, sessions ended, LAST_ADMIN), never through the organisation's
+     own role API (iam.py revoke_role: ROLE_NOT_REVOCABLE). lib/securityInformation.test.mjs checks this text. */
   TENANT_OWNER: { plane: "organisation", grant: "super-admin",
-    assignedBy: "The Zoiko Super Admin, when creating an organisation or from its record in Tenants & Entities. No API revokes it yet." },
+    assignedBy: "The Zoiko Super Admin, when creating an organisation or from its record in Tenants & Entities; self-registration also gives it to the person who registers a new organisation. Only the Super Admin can remove it, from that record, with a reason and a security-key confirmation. Removal ends the person's sessions and is refused if it would leave an active organisation without an active Organisation Admin." },
   TENANT_SECURITY_ADMIN: { plane: "organisation", grant: "organisation", assignedBy: "The organisation's Organisation Admin, for the whole organisation." },
   CCO: { plane: "organisation", grant: "organisation", assignedBy: BUSINESS },
   LEGAL_REVIEWER: { plane: "organisation", grant: "organisation", assignedBy: BUSINESS },
@@ -129,8 +145,11 @@ export function PlatformUsers() {
     router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
   };
 
-  // Each tab's reads, made the first time it is opened and kept while the page is open.
-  const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
+  // Each tab's reads, made the first time it is opened and kept while the page is open. Your Access's three (your
+  // sessions, security keys and recovery requests) wait for that tab, so opening another tab reads none of them.
+  const sessions = useApi<Session[]>(wanted("access") ? "/sessions" : null, [], { keepOnFailure: false });
+  const recovery = useRecoveryRequests({ names: true, enabled: wanted("access") });
+  const securityKeys = useSecurityKeys({ enabled: wanted("access") });
   const [staffQ, setStaffQ] = useState("");
   const [staffType, setStaffType] = useState("");
   const [staffRole, setStaffRole] = useState("");
@@ -169,8 +188,10 @@ export function PlatformUsers() {
         <TabPanel id="pu" value={tab} className="pt-6 focus-visible:outline-offset-4">
           {tab === "access" && (
             <div className="space-y-6">
-              <YourAccess onRefreshed={sessions.reload} />
+              <YourAccess onRefreshed={() => Promise.all([sessions.reload(), securityKeys.reload(), recovery.reload()])} />
+              <SecurityKeys keys={securityKeys} onSessionsChanged={() => { void sessions.reload(); }} />
               <YourSessions sessions={sessions} />
+              <KeyRecoveryRequests recovery={recovery} />
             </div>
           )}
           {tab === "staff" && (
@@ -348,7 +369,7 @@ function StaffAccount({ row, onStatus, onDone, onClose }: {
   return (
     <ChangeAccountStatus<StaffAccountChange>
       name={name} target={target} recordedIn={recorded}
-      send={(reason) => api<StaffAccountChange>(accountChangePath(row.actor_id, target), { method: "POST", json: { reason } })}
+      send={(reason) => api<StaffAccountChange>(accountChangePath(row.actor_id, target), { method: "POST", json: { reason }, confirmSubject: { id: row.actor_id, name } })}
       onSaved={(r) => onStatus(r.principal_id, accountStatus(r.status) ?? target)}
       recheck={async () => {
         const now = staffAccountStatus(await api<unknown>("/actors", { fresh: true }), row.actor_id);
@@ -445,12 +466,16 @@ const ADMIN_SORTS: { key: AdminSort; label: string; sortValue: (o: RegistryOrg) 
 ];
 
 /** Every organisation's Organisation Admins, from the one registry read this tab makes. Organisations the Action Queue
- *  lists as Action required (ACTIVE, no Organisation Admin) carry its classification; appointing is done on the
- *  organisation's own record, which each row links to. The search narrows the rows already read (organisation name or
- *  ID, admin name or email) and makes no request; the summary figures always count the whole registry. */
+ *  lists as Action required for that reason (ACTIVE, no active Organisation Admin) carry its classification; one listed
+ *  because its registration awaits review does not, as its admins are not the gap (its status says Pending review).
+ *  Appointing is done on the organisation's own record, which each row links to. The search narrows the rows already
+ *  read (organisation name or ID, admin name or email) and makes no request; the summary figures always count the whole
+ *  registry. */
 function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[]>; stamp: ReactNode }) {
   const orgs = useMemo(() => registry.data ?? [], [registry.data]);
-  const flagged = useMemo(() => actionRequiredByOrganisation(orgs), [orgs]);
+  const flagged = useMemo(() => queuedByOrganisation(orgs, "no-active-admin"), [orgs]);
+  // Appointment requests awaiting a decision (T11), linked below each organisation's Organisation Admins.
+  const pendingAppointments = usePendingAppointmentsByOrganisation(orgs);
   const figures = useMemo(() => registryFigures(orgs), [orgs]);  // the same counts as every Super Admin screen (FE-06)
   const [search, setSearch] = useState("");
   const matching = useMemo(() => orgs.filter((o) => matchesAdminSearch(o, search)), [orgs, search]);
@@ -464,7 +489,7 @@ function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[
       <ul aria-label="Organisation Admins summary" className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <li><KpiCard label="Organisations" icon={Building2} loading={loading} value={registry.data ? figures.organisations : "—"} /></li>
         <li><KpiCard label="Organisation Admins" icon={KeyRound} loading={loading} value={registry.data ? figures.admins : "—"} /></li>
-        <li><KpiCard label="Active, with no Organisation Admin" icon={Info} tone={figures.activeWithoutAdmin ? "warning" : "neutral"} loading={loading}
+        <li><KpiCard label="Active, with no active Organisation Admin" icon={Info} tone={figures.activeWithoutAdmin ? "warning" : "neutral"} loading={loading}
           value={registry.data ? figures.activeWithoutAdmin : "—"} hint={registry.data ? "Listed in the Action Queue as Action required" : undefined} /></li>
       </ul>
       <RegistrySection title="Organisation Admins by organisation"
@@ -500,7 +525,7 @@ function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[
                         <OrgName org={o} />
                         <span className="shrink-0"><OrganisationStatus status={o.status} /></span>
                       </div>
-                      <div className="mt-3"><AdminList org={o} flag={flagged.has(o.tenant_id)} /></div>
+                      <div className="mt-3"><AdminList org={o} flag={flagged.has(o.tenant_id)} pending={pendingAppointments.get(o.tenant_id)} /></div>
                       <div className="mt-3"><OpenOrganisation org={o} /></div>
                     </article>
                   </li>
@@ -521,7 +546,7 @@ function OrganisationAdmins({ registry, stamp }: { registry: Loaded<RegistryOrg[
                       <Tr key={o.tenant_id}>
                         <Td className="align-top"><OrgName org={o} /></Td>
                         <Td className="align-top"><OrganisationStatus status={o.status} /></Td>
-                        <Td className="align-top"><AdminList org={o} flag={flagged.has(o.tenant_id)} /></Td>
+                        <Td className="align-top"><AdminList org={o} flag={flagged.has(o.tenant_id)} pending={pendingAppointments.get(o.tenant_id)} /></Td>
                         <Td className="align-top text-right"><OpenOrganisation org={o} /></Td>
                       </Tr>
                     ))}
@@ -545,18 +570,23 @@ function OrgName({ org }: { org: RegistryOrg }) {
   );
 }
 
-function AdminList({ org, flag }: { org: RegistryOrg; flag: boolean }) {
+function AdminList({ org, flag, pending }: { org: RegistryOrg; flag: boolean; pending?: { toDecide: number; yours: number } }) {
   if (org.admins.length === 0) {
     return (
-      <div className="flex flex-wrap items-center gap-1.5">
-        {flag && <ClassificationBadge classification="ACTION_REQUIRED" />}
-        <span className={flag ? "type-caption font-medium text-fg-secondary" : "text-fg-muted"}>None appointed</span>
+      <div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {flag && <ClassificationBadge classification="ACTION_REQUIRED" />}
+          <span className={flag ? "type-caption font-medium text-fg-secondary" : "text-fg-muted"}>None appointed</span>
+        </div>
+        <PendingAppointmentsNote org={org} pending={pending} />
       </div>
     );
   }
   return (
     <div>
-      <p className="type-caption font-semibold tabular-nums text-fg-secondary">{count(org.admins.length, "appointed", "appointed")}</p>
+      {/* Admins listed, none of them active (every one deactivated): flagged as the Action Queue flags it. */}
+      {flag && <div className="mb-1"><ClassificationBadge classification="ACTION_REQUIRED" /></div>}
+      <p className="type-caption font-semibold tabular-nums text-fg-secondary">{count(org.admins.length, "appointed", "appointed")}{flag && ", none active"}</p>
       <ul className="mt-1 space-y-1.5">
         {org.admins.map((a) => (
           <li key={a.actor_id} className="min-w-0">
@@ -568,6 +598,7 @@ function AdminList({ org, flag }: { org: RegistryOrg; flag: boolean }) {
           </li>
         ))}
       </ul>
+      <PendingAppointmentsNote org={org} pending={pending} />
     </div>
   );
 }

@@ -1094,11 +1094,14 @@
    "step_up.step_up_status"
   ],
   "SUPER_ADMIN": [
+   "catalog.releases",
+   "catalog.verify_release",
    "core.actors",
    "core.me",
    "iam.my_sessions",
    "platform.get_organisation",
    "platform.list_organisations",
+   "platform_audit.audit_events",
    "router.copilot_status",
    "step_up.recovery_requests",
    "step_up.step_up_status"

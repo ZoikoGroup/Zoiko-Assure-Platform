@@ -21,6 +21,11 @@ test("the header and the two refusal codes are the ones the backend uses", () =>
 test("all four registry writes take the key, and nothing else in the router does", () => {
   const writes = [...PLATFORM.matchAll(/^def (\w+)\([^)]*idempotency_key: IdempotencyKey/gm)].map((m) => m[1]).sort();
   assert.deepEqual(writes, ["appoint_admin", "create_organisation", "edit_organisation", "set_status"]);
+  // lib/errors.ts, which words every unknown write outcome, says so: no longer that no write endpoint takes a key.
+  const errors = read("./errors.ts");
+  assert.doesNotMatch(errors, /no write\s+endpoint takes an idempotency key/);
+  assert.match(errors, /most write\s+endpoints take no idempotency key/);
+  assert.match(errors, /four\s+organisation registry writes \(create, rename, status change, appointment: SA5 BE-04, lib\/registryRetry\.ts\)/);
 });
 
 test("a replay repeats nothing the first answer handed over, so their absence marks it", () => {

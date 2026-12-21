@@ -332,15 +332,24 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
                                ("migrator_all", "ALL")}, t  # no runtime INSERT (R039-03)
     for t in tenant_tables - set(PLATFORM_LOGS) - set(ROLE_REGISTRY) - {"org_actor"}:
         assert by_table[t] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL")}, t
-    for t in ROLE_REGISTRY:  # Zoiko platform principals' assignments: readable by a verified platform principal only
-        assert by_table[t] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
-                               ("platform_rows_select", "SELECT")}, t
+    # Zoiko platform principals' assignments: readable by a verified platform principal only (0009), plus migration 0023:
+    # the commercial staff grant path under the signed commercial_access capability, its restrictive guards and the
+    # lock-only own-rows policy (tests/test_commercial_access_rls.py)
+    registry = {("tenant_isolation", "ALL"), ("migrator_all", "ALL"), ("platform_rows_select", "SELECT")}
+    assert by_table["iam_role_assignment"] == registry | {
+        ("commercial_grant_insert", "INSERT"), ("commercial_rows_insert_guard", "INSERT"),
+        ("commercial_grant_close", "UPDATE"), ("platform_rows_self_lock", "UPDATE"),
+        ("commercial_rows_update_guard", "UPDATE")}
+    assert by_table["iam_role_assignment_event"] == registry | {
+        ("commercial_event_insert", "INSERT"), ("commercial_event_insert_guard", "INSERT")}
+    assert set(ROLE_REGISTRY) == {"iam_role_assignment", "iam_role_assignment_event"}
     for t in PLATFORM_LOGS:
         assert {("tenant_isolation", "ALL"), ("migrator_all", "ALL"), ("platform_rows_select", "SELECT"),
                 ("platform_rows_insert", "INSERT")} <= by_table[t], t
     assert by_table["org_actor"] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
                                      ("platform_actors", "SELECT"), ("identity_lookup", "SELECT"),
-                                     ("platform_account_status", "UPDATE")}  # + 0021 (SA5 BE-02 staff accounts)
+                                     ("platform_account_status", "UPDATE"),  # + 0021 (SA5 BE-02 staff accounts)
+                                     ("commercial_recipient_lock", "UPDATE")}  # + 0023: lock-only, WITH CHECK false
     assert by_table["auth_session"] == {("auth_access", "ALL"), ("migrator_all", "ALL"), ("session_self", "SELECT"),
                                         ("session_self_lock", "UPDATE")}
     for t in ("auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge", "auth_enrolment_code",

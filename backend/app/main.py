@@ -16,6 +16,7 @@ from .db import check_database
 from .limits import BodyLimit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
 from .routers import iam as iam_routes
+from .routers import platform_audit
 from .security import assign_operation_ids, dev_header_violation, unguarded_operations
 from .codes import ClientSafeValueError
 
@@ -87,7 +88,8 @@ app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("ZA_CORS", "http
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
-           integration.router, ai.router, dashboard.router, platform.router, iam_routes.router, copilot_router.router)
+           integration.router, ai.router, dashboard.router, platform.router, platform_audit.router, iam_routes.router,
+           copilot_router.router)
 assign_operation_ids(ROUTERS)  # API-REQ-031: one stable operationId per operation, before the routes are mounted
 for r in ROUTERS:
     app.include_router(r, prefix="/api")

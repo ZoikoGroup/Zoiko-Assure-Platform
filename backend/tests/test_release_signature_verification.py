@@ -333,21 +333,21 @@ def test_outcome_rules(statuses, outcome):
 def test_verification_authorization_and_tenant_isolation(client, release):
     cr_id = release["cr"]["content_release_id"]
     assert client.get(f"/api/catalog/releases/{cr_id}/verify").status_code == 401
-    for actor in (SUPER, "actor-agent"):
-        n = denials(actor)
-        assert client.get(f"/api/catalog/releases/{cr_id}/verify", headers=H(actor)).status_code == 403, actor
-        assert denials(actor) - n == 1
+    n = denials("actor-agent")
+    assert client.get(f"/api/catalog/releases/{cr_id}/verify", headers=H("actor-agent")).status_code == 403
+    assert denials("actor-agent") - n == 1
     assert client.get("/api/catalog/releases/no-such-release/verify", headers=H(AUTHOR)).status_code == 404
-    reports = {a: _verify(client, cr_id, a) for a in ("actor-cco", B_CCO, "actor-ext-auditor", AUTHOR)}
+    # The platform Super Admin verifies too (T14, security owner decision D2; tests/test_super_admin_release_access.py).
+    reports = {a: _verify(client, cr_id, a) for a in ("actor-cco", B_CCO, "actor-ext-auditor", AUTHOR, SUPER)}
     assert len({json.dumps(r, sort_keys=True) for r in reports.values()}) == 1  # global content: one answer for all
     assert "tenant" not in json.dumps(reports[AUTHOR])
     # Each verification is recorded in the verifier's own trail; organisations never see each other's or Zoiko's.
     tenants = {a.actor_id: a.tenant_id for a in _audits(cr_id)}
-    assert (tenants["actor-cco"], tenants[B_CCO], tenants[AUTHOR]) == (TENANT, TB, None)
+    assert (tenants["actor-cco"], tenants[B_CCO], tenants[AUTHOR], tenants[SUPER]) == (TENANT, TB, None, None)
     for actor, own, foreign in (("actor-cco", "actor-cco", B_CCO), (B_CCO, B_CCO, "actor-cco")):
         seen = {e["actor_id"] for e in client.get("/api/audit-events", params={"object_id": cr_id, "limit": 200},
                                                    headers=H(actor)).json()["items"]}
-        assert own in seen and foreign not in seen and AUTHOR not in seen
+        assert own in seen and foreign not in seen and AUTHOR not in seen and SUPER not in seen
     # An INVALID result found by an organisation user raises the signal in that organisation's own outbox.
     with _tampered("catalog_content_release", "content_release_id", cr_id, signature=lambda row: _flip(row["signature"])):
         assert _verify(client, cr_id, B_CCO)["outcome"] == "INVALID"

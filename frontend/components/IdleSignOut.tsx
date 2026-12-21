@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { SESSION_ENDED_KEY, useAuth } from "@/lib/actor";
 import {
   ACTIVITY_CHANNEL, ACTIVITY_EVENTS, ACTIVITY_MESSAGE, IDLE_SIGN_OUT_MS, IDLE_WARNING_MS, SHARE_EVERY_MS, activityTime, countdown,
@@ -24,7 +25,18 @@ import { Modal } from "./ui";
    tab while the warning is open does not answer it (only the buttons do), but activity reported by another tab does,
    because the same sign-in is in use there. Tabs share only the time of their latest activity, over a BroadcastChannel,
    never through storage. A hidden tab's timers are slowed by the browser, so it may sign out up to about a minute late;
-   it checks again as soon as it is shown. */
+   it checks again as soon as it is shown.
+
+   The warning must be seen whatever is open, so it is drawn as the security-key confirmation is
+   (components/ActionConfirmation.tsx): portaled to <body>, in a layer of its own (LAYER). Drawn in place at z-index 60
+   it was covered by any design-system dialog (also 60, portaled to the end of <body> when it opens) and by that
+   confirmation (65), while still taking Escape and Tab as the topmost dialog. It is drawn above the confirmation too:
+   the countdown runs whatever is open, and the sign-out answers an open confirmation no. */
+
+/** The layer the warning is drawn in: above every page dialog (z-index 60) and the security-key confirmation (65), below
+ *  the toasts (70). */
+const LAYER = "relative z-[68]";
+
 export function IdleSignOut() {
   const { logout, sessionExpiresAt } = useAuth();
   const last = useRef(0);        // latest activity, in this tab or reported by another
@@ -120,29 +132,34 @@ export function IdleSignOut() {
   useEffect(() => { if (open) stayButton.current?.focus(); }, [open]);
 
   const ends = sessionEndText(sessionExpiresAt, Date.now());
-  return (
-    <Modal open={open} onClose={stay} title={signingOut ? "Signing you out" : "You'll be signed out soon"} size="sm" busy={signingOut}>
-      {signingOut ? (
-        <p role="status" className="text-[13px] leading-5 text-slate-700">Signing you out of Zoiko Assure…</p>
-      ) : (
-        <>
-          <p id={textId} className="text-[13px] leading-5 text-slate-700">
-            You haven&apos;t been active in Zoiko Assure for at least {durationText(IDLE_SIGN_OUT_MS - IDLE_WARNING_MS)}. To protect the platform,
-            the Super Admin is signed out on this device after {durationText(IDLE_SIGN_OUT_MS)} without activity.
-          </p>
-          <p role="timer" className="mt-3 text-[13px] text-slate-700">
-            Signing out in <span className="text-[20px] font-semibold tabular-nums text-slate-900">{countdown(remaining ?? 0)}</span>
-          </p>
-          <p id={noteId} className="mt-3 text-[12px] leading-4 text-slate-500">
-            This is a safeguard in your browser, not a server setting. Staying signed in doesn&apos;t extend your sign-in
-            {ends ? <>, which the server ends at {ends} whatever you do</> : <>, which the server ends at its fixed time whatever you do</>}.
-          </p>
-          <div className="mt-4 flex flex-wrap justify-end gap-2">
-            <button type="button" className="btn-ghost" onClick={() => signOut(false)}>Sign out now</button>
-            <button ref={stayButton} type="button" className="btn-primary" aria-describedby={`${textId} ${noteId}`} onClick={stay}>Stay signed in</button>
-          </div>
-        </>
-      )}
-    </Modal>
+  // Nothing is drawn (and <body> is not touched) until a warning is due.
+  if (!open) return null;
+  return createPortal(
+    <div className={LAYER}>
+      <Modal open={open} onClose={stay} title={signingOut ? "Signing you out" : "You'll be signed out soon"} size="sm" busy={signingOut}>
+        {signingOut ? (
+          <p role="status" className="text-[13px] leading-5 text-slate-700">Signing you out of Zoiko Assure…</p>
+        ) : (
+          <>
+            <p id={textId} className="text-[13px] leading-5 text-slate-700">
+              You haven&apos;t been active in Zoiko Assure for at least {durationText(IDLE_SIGN_OUT_MS - IDLE_WARNING_MS)}. To protect the platform,
+              the Super Admin is signed out on this device after {durationText(IDLE_SIGN_OUT_MS)} without activity.
+            </p>
+            <p role="timer" className="mt-3 text-[13px] text-slate-700">
+              Signing out in <span className="text-[20px] font-semibold tabular-nums text-slate-900">{countdown(remaining ?? 0)}</span>
+            </p>
+            <p id={noteId} className="mt-3 text-[12px] leading-4 text-slate-500">
+              This is a safeguard in your browser, not a server setting. Staying signed in doesn&apos;t extend your sign-in
+              {ends ? <>, which the server ends at {ends} whatever you do</> : <>, which the server ends at its fixed time whatever you do</>}.
+            </p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => signOut(false)}>Sign out now</button>
+              <button ref={stayButton} type="button" className="btn-primary" aria-describedby={`${textId} ${noteId}`} onClick={stay}>Stay signed in</button>
+            </div>
+          </>
+        )}
+      </Modal>
+    </div>,
+    document.body,
   );
 }

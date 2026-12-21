@@ -3,9 +3,10 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
-import { api } from "@/lib/api";
+import { WRITE_TIMEOUT_MS, api } from "@/lib/api";
 import { fmtUtcSeconds } from "@/lib/format";
 import { registryRow, upsertRegistry } from "@/lib/platformAdmin";
+import { registryCurrency } from "@/lib/registryCurrency";
 import { Button } from "./ds";
 import type { RegistryOrg } from "./PlatformAdmin";
 
@@ -19,7 +20,11 @@ import type { RegistryOrg } from "./PlatformAdmin";
 
    Kept current without extra reads: a change made here (create, rename, suspend, reactivate, appoint) puts the server's
    own returned record of that organisation into the snapshot (apply). A change whose outcome is unknown marks the
-   snapshot out of date (invalidate), so the next screen that needs it reads it again. A failed read keeps the last
+   snapshot out of date (invalidate), so the next screen that needs it reads it again. A change the server reports still
+   being carried out (409 idempotency_in_progress) may land at any moment: invalidate({ inProgress: true }) also keeps
+   every read for a while after it from being taken as current (lib/registryCurrency.ts), so closing its dialog, or a
+   read made meanwhile, never passes the snapshot off as current before the change can have landed: each screen opened
+   meanwhile reads it again. A failed read keeps the last
    good snapshot, with its error, and each screen shows that exactly as it did before (most show the failure). A read
    that failed is tried again by the next screen that opens, as each screen used to read on opening. Nothing is kept in
    browser storage: a full page reload starts a new snapshot. */
@@ -42,9 +47,15 @@ export type RegistrySnapshot = {
   refresh: () => Promise<RegistryOrg[] | null>;
   /** Puts an organisation's record, as a change returned it, into the snapshot (no request). */
   apply: (record: RegistryOrg) => void;
-  /** The snapshot may be out of date (a change's outcome is unknown): the next ensure() reads it again. */
-  invalidate: () => void;
+  /** The snapshot may be out of date (a change's outcome is unknown): the next ensure() reads it again. `inProgress`:
+   *  the server said the change is still being carried out, so for WRITE_TIMEOUT_MS no read is taken as current either. */
+  invalidate: (opts?: { inProgress?: boolean }) => void;
 };
+
+/** How long after the server last said a change is still being carried out no registry read is taken as current: as long
+ *  as this app waits for any write to answer (lib/api.ts). Nothing tells the browser when such a change lands; a change
+ *  still not landed after that is no longer waited for, and Refresh reads the registry again at any time. */
+const SETTLE_MS = WRITE_TIMEOUT_MS;
 
 const Ctx = createContext<RegistrySnapshot | null>(null);
 
@@ -55,19 +66,20 @@ export function RegistrySnapshotProvider({ children }: { children: ReactNode }) 
   const [readAt, setReadAt] = useState<string | null>(null);
   const [changedAt, setChangedAt] = useState<string | null>(null);
   const seq = useRef(0);
-  const current = useRef(false);  // a read succeeded and nothing has marked it out of date since
+  // Whether a read succeeded and nothing has marked it out of date since (lib/registryCurrency.ts): a change of unknown
+  // outcome made during a read leaves the new snapshot out of date, and so does one still being carried out, for a while.
+  const [currency] = useState(() => registryCurrency(SETTLE_MS));
   const inFlight = useRef<Promise<RegistryOrg[] | null> | null>(null);
   const rowsRef = useRef<RegistryOrg[] | null>(null);  // `data`, for ensure() between renders
   // Changes made while a read is in flight: the server may have answered that read before the change, so the change is
-  // put into its rows again, and a change of unknown outcome leaves the new snapshot out of date.
+  // put into its rows again.
   const appliedDuringRead = useRef<RegistryOrg[]>([]);
-  const invalidatedDuringRead = useRef(false);
 
   const refresh = useCallback(() => {
     const id = ++seq.current;
     // Everything applied before this read started is already in what it returns.
     appliedDuringRead.current = [];
-    invalidatedDuringRead.current = false;
+    const started = currency.readStarted(Date.now());
     setLoading(true);
     const read = (async () => {
       try {
@@ -77,9 +89,8 @@ export function RegistrySnapshotProvider({ children }: { children: ReactNode }) 
         if (id !== seq.current) return null;  // a newer read answers instead
         const later = appliedDuringRead.current;
         const rows = later.reduce((acc, row) => upsertRegistry(acc, row), body as RegistryOrg[]);
-        current.current = !invalidatedDuringRead.current;
+        currency.readSucceeded(started);
         appliedDuringRead.current = [];
-        invalidatedDuringRead.current = false;
         rowsRef.current = rows;
         setData(rows);
         const now = new Date().toISOString();
@@ -88,7 +99,7 @@ export function RegistrySnapshotProvider({ children }: { children: ReactNode }) 
         setError(null);
         return rows;
       } catch (e) {
-        if (id === seq.current) { current.current = false; setError(e); }
+        if (id === seq.current) { currency.readFailed(started); setError(e); }
         return null;
       } finally {
         if (id === seq.current) { setLoading(false); inFlight.current = null; }
@@ -96,13 +107,13 @@ export function RegistrySnapshotProvider({ children }: { children: ReactNode }) 
     })();
     inFlight.current = read;
     return read;
-  }, []);
+  }, [currency]);
 
   const ensure = useCallback(() => {
     if (inFlight.current) return inFlight.current;
-    if (current.current) return Promise.resolve(rowsRef.current);
+    if (currency.isCurrent()) return Promise.resolve(rowsRef.current);
     return refresh();
-  }, [refresh]);
+  }, [currency, refresh]);
 
   const apply = useCallback((record: RegistryOrg) => {
     const row = registryRow(record) as RegistryOrg;
@@ -115,10 +126,10 @@ export function RegistrySnapshotProvider({ children }: { children: ReactNode }) 
     setChangedAt(new Date().toISOString());
   }, []);
 
-  const invalidate = useCallback(() => {
-    current.current = false;
-    if (inFlight.current) invalidatedDuringRead.current = true;
-  }, []);
+  const invalidate = useCallback((opts?: { inProgress?: boolean }) => {
+    if (opts?.inProgress) currency.unsettle(Date.now());
+    else currency.invalidate();
+  }, [currency]);
 
   const value = useMemo<RegistrySnapshot>(() => ({ data, error, loading, readAt, changedAt, ensure, refresh, apply, invalidate }),
     [data, error, loading, readAt, changedAt, ensure, refresh, apply, invalidate]);

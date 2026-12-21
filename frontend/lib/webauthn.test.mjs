@@ -178,15 +178,19 @@ test("the step-up routes the dialog calls are the backend's, under /api/auth", (
   const routes = [...STEP_UP.matchAll(/^@router\.(get|post)\("([^"]+)"/gm)].map((m) => `${m[1].toUpperCase()} /auth${m[2]}`);
   const dialog = ["GET /auth/step-up", "POST /auth/webauthn/registration/options", "POST /auth/webauthn/registration",
     "POST /auth/step-up/options", "POST /auth/step-up"];
-  // BE-01 F1 (migration 0017): key revocation and lost-key recovery are API-only so far; the dialog does not call them.
-  const apiOnly = ["POST /auth/webauthn/credentials/{key_id}/revocation/options", "POST /auth/webauthn/credentials/{key_id}/revoke",
-    "POST /auth/webauthn/recovery-requests", "GET /auth/webauthn/recovery-requests",
+  // T9: key revocation (BE-01 F1, migration 0017), called by components/SecurityKeys.tsx through lib/securityKeys.ts
+  // (lib/securityKeys.test.mjs pins each call). A further key is registered there through the two registration calls above.
+  const revocation = ["POST /auth/webauthn/credentials/{key_id}/revocation/options", "POST /auth/webauthn/credentials/{key_id}/revoke"];
+  // T8: lost-key recovery, called by components/KeyRecovery.tsx through lib/keyRecovery.ts (lib/keyRecovery.test.mjs pins
+  // each call); the replacement key is registered by the dialog's own registration calls above, with the recovery code.
+  const recovery = ["POST /auth/webauthn/recovery-requests", "GET /auth/webauthn/recovery-requests",
     "POST /auth/webauthn/recovery-requests/{request_id}/approval/options", "POST /auth/webauthn/recovery-requests/{request_id}/approve",
     "POST /auth/webauthn/recovery-requests/{request_id}/reject"];
   // Security review D2: the confirmation of one platform write is asked for by lib/api.ts, not by the dialog.
   const perAction = ["POST /auth/step-up/action-options"];
-  assert.deepEqual(routes, [...dialog, ...perAction, ...apiOnly]);
+  assert.deepEqual(routes, [...dialog, ...perAction, ...revocation, ...recovery]);
   for (const r of dialog) assert.ok(COMPONENT.includes(`"${r.split(" ")[1]}"`), `components/StepUp.tsx calls ${r}`);
+  assert.doesNotMatch(COMPONENT, /\/credentials\/[^"]*revo/, "the sign-in panel revokes no key (Your Access does, T9)");
   assert.match(API_TS, /api<Challenge<RequestOptionsJSON>>\("\/auth\/step-up\/action-options", \{ method: "POST", json: \{ \.\.\.want, body: text \} \}\)/);
 });
 
@@ -315,9 +319,9 @@ test("lib/api.ts asks the key once, only for a write, and sends the same request
   assert.match(API_TS, /const wanted = isWriteMethod\(method\) \? actionToConfirm\(error\) : null;/);
   assert.match(API_TS, /if \(wanted && !carriesConfirmation\(opts\.headers\) && resendable\(opts\)\) \{/, "never twice: a refused confirmation is shown as it is");
   // The very bytes first sent are confirmed and sent again (security review D2: the confirmation is bound to them).
-  assert.match(API_TS, /const text = typeof body === "string" \? body : "";\n\s+const proof = await confirmAction\(wanted, error, text\);/);
+  assert.match(API_TS, /const text = typeof body === "string" \? body : "";\n\s+const proof = await confirmAction\(wanted, error, text, opts\.confirmSubject\);/);
   assert.match(API_TS, /const again: Record<string, string> = \{ \.\.\.\(opts\.headers as Record<string, string>\), \[STEP_UP_HEADER\]: proof \};/);
-  assert.match(API_TS, /return api<T>\(path, \{ \.\.\.opts, json: undefined, body: text \|\| undefined, headers: again \}\);/);
+  assert.match(API_TS, /return api<T>\(path, \{ \.\.\.opts, json: undefined, body: text \|\| undefined, headers: again \}\)\.catch\(/);
   assert.match(API_TS, /navigator\.credentials\.get\(\{ publicKey: requestOptions\(o\.public_key\), signal: expiry \}\)/);
   assert.match(API_TS, /return stepUpProof\(o\.challenge_id, assertionJSON\(/);
   // In this order: the challenge for that body; a check that the server bound exactly that body; the person is shown
@@ -325,7 +329,7 @@ test("lib/api.ts asks the key once, only for a write, and sends the same request
   const fn = API_TS.slice(API_TS.indexOf("async function confirmAction("), API_TS.indexOf("export function uploadForm"));
   const at = (re) => { const i = fn.search(re); assert.ok(i >= 0, String(re)); return i; };
   const steps = [/"\/auth\/step-up\/action-options"/, /const what = actionConfirmation\(o\);/,
-    /what\.body_sha256 !== await bodyDigestHex\(text\)/, /if \(!\(await askToConfirm\(what, expiry\)\)\) \{\n\s+throw refusal\(/,
+    /what\.body_sha256 !== await bodyDigestHex\(text\)/, /if \(!\(await askToConfirm\(what, expiry, view\)\)\) \{\n\s+throw refusal\(/,
     /navigator\.credentials\.get\(/].map(at);
   assert.deepEqual([...steps].sort((a, b) => a - b), steps);
 });
@@ -413,6 +417,11 @@ test("the confirmation dialog is drawn above the page dialog it is asked from, s
   for (const [file, oz] of overlays) assert.ok(oz < z, `${file}: a full-screen overlay at z-index ${oz} would cover the confirmation (${z})`);
   const toasts = [/export function ToastProvider[\s\S]*?"fixed bottom-4 right-4 (z-\S+) /.exec(UI_TSX), / fixed bottom-4 right-4 (z-\S+) /.exec(FEEDBACK_TSX)];
   for (const t of toasts) assert.ok(t && z < zIndex(t[1]), "below the toasts");
+  // The one layer drawn above it, by design, is the Super Admin's idle sign-out warning (components/IdleSignOut.tsx,
+  // lib/idleSession.test.mjs): it must be seen whatever is open, and the sign-out answers an open confirmation no.
+  const idle = /^const LAYER = "relative (z-\S+)";$/m.exec(
+    readFileSync(new URL("../components/IdleSignOut.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n"));
+  assert.ok(idle && zIndex(idle[1]) > z, "the idle sign-out warning is drawn above the confirmation");
   // It is portaled into <body> in that layer (no ancestor's stacking context can hold it under the page), as the shared
   // Modal, whose overlay is the one checked above.
   assert.match(CONFIRM_TSX, /return createPortal\(\n\s+<div className=\{LAYER\}>\n\s+<Modal open onClose=\{\(\) => answer\(false\)\}/);
@@ -455,13 +464,13 @@ test("an unanswered confirmation ends when its challenge does: the page is never
   remove();
   // The dialog closes itself, answering no, when the expiry fires; lib/api.ts starts the expiry when the challenge
   // arrives, says which of the two ended it, and withdraws the key prompt at the same moment.
-  assert.match(CONFIRM_TSX, /setActionConfirmer\(\(what, expiry\) => new Promise<boolean>/);
+  assert.match(CONFIRM_TSX, /setActionConfirmer\(\(what, expiry, view\) => new Promise<boolean>/);
   assert.match(CONFIRM_TSX, /expiry\?\.addEventListener\("abort", \(\) => p\.answer\(false\), \{ once: true \}\);/);
   const fn = API_TS.slice(API_TS.indexOf("async function confirmAction("), API_TS.indexOf("export function uploadForm"));
   const at = (re) => { const i = fn.search(re); assert.ok(i >= 0, String(re)); return i; };
   const steps = [/const o = await api<Challenge<RequestOptionsJSON>>\("\/auth\/step-up\/action-options"/,
     /const expiry = AbortSignal\.timeout\(confirmationWindowMs\(o\?\.public_key\)\);/,
-    /if \(!\(await askToConfirm\(what, expiry\)\)\) \{\n\s+throw refusal\(expiry\.aborted\n\s+\? "The confirmation expired before your security key was used[^"]*Nothing was changed[^"]*"\n\s+: "You did not confirm the change with your security key\. Nothing was changed\."\);/,
+    /if \(!\(await askToConfirm\(what, expiry, view\)\)\) \{\n\s+throw refusal\(expiry\.aborted \? expiredText\(stated\) : CONFIRMATION_CANCELLED\);/,
     /navigator\.credentials\.get\(\{ publicKey: requestOptions\(o\.public_key\), signal: expiry \}\)/].map(at);
   assert.deepEqual([...steps].sort((a, b) => a - b), steps);
 });

@@ -7,7 +7,8 @@ returns customer evidence, facts, assurance or audit content (INV-14, IAM-REQ-03
 tenant-data permission at all.
 
 PostgreSQL RLS: writes stamp only the target organisation's tenant scope; the cross-organisation list is the single
-documented `system_scope` read of registry metadata. Every change is audited under the affected organisation, so that
+documented `system_scope` read of registry metadata, with each organisation's pending Organisation Admin appointment
+requests (SA-04). Every change is audited under the affected organisation, so that
 organisation's own audit trail shows what the platform did. There is no endpoint that grants SUPER_ADMIN
 (WF-IAM-01: no "make super admin" button).
 
@@ -33,7 +34,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
-from sqlalchemy import func, select, update
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..accounts import ORG_ADMIN_ROLE
@@ -47,7 +48,7 @@ from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, AP
                       APPOINTMENT_PENDING, APPOINTMENT_REJECTED, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor,
                       AdminAppointment, AuditEvent, AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant,
                       new_id)
-from ..platform import audit, emit, ensure_utc, lock_record_seq, sha256_hex
+from ..platform import audit, emit, ensure_utc, lock_record_seq, sha256_hex, utc_instants
 from ..security import Ctx, Requirement, authorize, system_scope
 
 router = APIRouter(prefix="/platform")
@@ -113,7 +114,8 @@ def _admins(db, tenant_ids: list[str]) -> dict[str, list[dict]]:
 PROFILE_FIELDS = ("website", "industry", "size_band", "business_phone", "business_address")
 
 
-def _view(t: Tenant, entities: list[LegalEntity], admins: list[dict], cells: dict[str, Cell]) -> dict:
+def _view(t: Tenant, entities: list[LegalEntity], admins: list[dict], cells: dict[str, Cell],
+          pending: list[dict]) -> dict:
     return {
         "tenant_id": t.tenant_id, "legal_name": t.legal_name, "status": t.status,
         "contracting_region": t.contracting_region, "isolation_tier": t.isolation_tier, "created_at": t.created_at,
@@ -124,6 +126,9 @@ def _view(t: Tenant, entities: list[LegalEntity], admins: list[dict], cells: dic
                       "region": cells[e.home_cell_id].region if e.home_cell_id in cells else None} for e in entities],
         "cells": sorted({e.home_cell_id for e in entities}),
         "admins": admins,
+        # SA-04 (option A): the appointment requests still awaiting a second Super Admin's decision
+        # (_pending_appointments), in the registry list and in every organisation record alike.
+        "pending_appointments": pending,
     }
 
 
@@ -143,9 +148,13 @@ SHARED_ADMIN_ACTIONS = ("account.deactivated", "account.reactivated", "role.revo
 
 def _detail(ctx: Ctx, t: Tenant) -> dict:
     db = ctx.db
+    now = datetime.now(timezone.utc)  # one instant for both appointment lists below, so they never disagree
     entities = db.execute(select(LegalEntity).where(LegalEntity.tenant_id == t.tenant_id)).scalars().all()
     cells = {c.cell_id: c for c in db.execute(select(Cell)).scalars()}
-    view = _view(t, entities, _admins(db, [t.tenant_id])[t.tenant_id], cells)
+    # Pending requests are read in this organisation's own scope, stamped by every caller (_load,
+    # provision_organisation), never in system_scope: row-level security shows only this organisation's rows.
+    view = _view(t, entities, _admins(db, [t.tenant_id])[t.tenant_id], cells,
+                 _pending_appointments(db, [t.tenant_id], now)[t.tenant_id])
     # Only the platform's own administrative record of this organisation, never the customer's audit trail: the actions
     # only the platform takes (organisation.*, the start-up bootstrap) and, of the SA5 actions it shares with the
     # organisation's own security administration (routers/iam.py), those a platform principal took. A platform
@@ -163,7 +172,6 @@ def _detail(ctx: Ctx, t: Tenant) -> dict:
     view["admin_events"] = [{"action": e.action, "actor_id": e.actor_id, "prior_state": e.prior_state,
                              "new_state": e.new_state, "reason": e.reason, "recorded_at": e.recorded_at,
                              "record_seq": e.record_seq} for e in events]
-    now = datetime.now(timezone.utc)
     view["admin_appointments"] = [_appointment_view(a, now) for a in db.execute(
         select(AdminAppointment).where(AdminAppointment.tenant_id == t.tenant_id)
         .order_by(AdminAppointment.requested_at.desc()).limit(20)).scalars()]
@@ -172,10 +180,47 @@ def _detail(ctx: Ctx, t: Tenant) -> dict:
 
 def _appointment_view(a: AdminAppointment, now: datetime) -> dict:
     expired = a.status == APPOINTMENT_PENDING and ensure_utc(a.expires_at) <= now
-    return {"appointment_id": a.appointment_id, "email": a.email, "display_name": a.display_name,
-            "status": "EXPIRED" if expired else a.status, "requested_by": a.requested_by,
-            "requested_at": a.requested_at, "expires_at": a.expires_at, "decided_by": a.decided_by,
-            "decided_at": a.decided_at, "decision_reason": a.decision_reason, "actor_id": a.actor_id}
+    # Instants leave as UTC with "Z" (ZA-API-001 §03; app.platform.utc_instants), so a request reads the same whether
+    # it was built in this request or read back under any PostgreSQL session TimeZone, in `admin_appointments`,
+    # `appointment` and `pending_appointments` alike (SA-04 review). Only the notation changes, never the instant.
+    return utc_instants({"appointment_id": a.appointment_id, "email": a.email, "display_name": a.display_name,
+                         "status": "EXPIRED" if expired else a.status, "requested_by": a.requested_by,
+                         "requested_at": a.requested_at, "expires_at": a.expires_at, "decided_by": a.decided_by,
+                         "decided_at": a.decided_at, "decision_reason": a.decision_reason, "actor_id": a.actor_id})
+
+
+# SA-04 (approved change request, option A): what a pending request shows, with the names and value formats of the
+# record's `admin_appointments` entries (_appointment_view). Nothing about a decision (none is made yet) and neither
+# session ID. `email` is part of the approved shape (as `admins` already shows each admin's address); without it the
+# list is this tuple less "email".
+PENDING_APPOINTMENT_FIELDS = ("appointment_id", "display_name", "email", "status", "requested_by", "requested_at",
+                              "expires_at")
+
+
+def _pending_appointments(db, tenant_ids: list[str], now: datetime) -> dict[str, list[dict]]:
+    """Each organisation's appointment requests still awaiting a second Super Admin's decision (SA-04): status PENDING
+    and expiring after `now`, the instant at and after which _decidable_appointment refuses one as expired. An
+    expired request stays PENDING in the table, so it is filtered out here; a new request for the same person is then
+    listed on its own. Every such request (no cap), soonest expiry first, then appointment_id; [] for an organisation
+    with none. The one implementation for the registry list and every organisation record, so the two never differ.
+    What the caller's scope shows decides which organisations' rows are read (row-level security, migration 0020).
+
+    A REJECTED organisation's requests are never listed (pre-push audit M4): its rejection is final, so approving
+    one is refused (approve_admin_appointment, REJECTED_FINAL) and nobody can be appointed by it. Its requests are not
+    decided for anyone: each stays PENDING in the table, and in the record's `admin_appointments`, until its window
+    closes, as an unanswered request does. Read-side only: no decision, status or authorisation changes here."""
+    out: dict[str, list[dict]] = {t: [] for t in tenant_ids}
+    if not tenant_ids:
+        return out
+    rejected_org = exists().where(Tenant.tenant_id == AdminAppointment.tenant_id, Tenant.status == ORG_REJECTED)
+    rows = [a for a in db.execute(select(AdminAppointment).where(AdminAppointment.tenant_id.in_(tenant_ids),
+                                                                 ~rejected_org,
+                                                                 AdminAppointment.status == APPOINTMENT_PENDING))
+            .scalars() if ensure_utc(a.expires_at) > now]
+    for a in sorted(rows, key=lambda a: (ensure_utc(a.expires_at), a.appointment_id)):
+        shown = _appointment_view(a, now)
+        out[a.tenant_id].append({f: shown[f] for f in PENDING_APPOINTMENT_FIELDS})
+    return out
 
 
 EMAIL_TAKEN = "An account with this email already exists"
@@ -278,23 +323,30 @@ def list_organisations(status: StatusFilter | None = None,
                        q: str | None = Query(None, min_length=1, max_length=100),
                        ctx: Ctx = Depends(SUPER_ADMIN_ONLY)):
     """The organisation registry. Allowlisted, typed filters (API-REQ-023): `status` and `q`, a case-insensitive
-    substring of the organisation's legal name. Without filters the response is unchanged."""
+    substring of the organisation's legal name. Without filters the response is unchanged. Each organisation carries
+    its `pending_appointments` (SA-04): the listed organisations' requests, read in the same documented system_scope
+    block, one query for all of them."""
     db = ctx.db
     query = select(Tenant)
     if status:
         query = query.where(Tenant.status == status)
     if q and q.strip():
         query = query.where(func.lower(Tenant.legal_name).contains(q.strip().lower(), autoescape=True))
-    with system_scope(db, "Super Admin organisation registry: org_tenant / org_legal_entity metadata only"):
+    now = datetime.now(timezone.utc)
+    with system_scope(db, "Super Admin organisation registry: org_tenant / org_legal_entity metadata, Organisation "
+                          "Admin names and emails (iam_role_assignment, org_actor) and pending Organisation Admin "
+                          "appointment requests (org_admin_appointment)"):
         tenants = db.execute(query.order_by(Tenant.created_at)).scalars().all()
         ids = [t.tenant_id for t in tenants]
         entities = db.execute(select(LegalEntity).where(LegalEntity.tenant_id.in_(ids))).scalars().all() if ids else []
         admins = _admins(db, ids)  # Organisation Admin names and emails only
+        pending = _pending_appointments(db, ids, now)  # the seven PENDING_APPOINTMENT_FIELDS only
     cells = {c.cell_id: c for c in db.execute(select(Cell)).scalars()}
     by_tenant: dict[str, list[LegalEntity]] = {}
     for e in entities:
         by_tenant.setdefault(e.tenant_id, []).append(e)
-    out = [_view(t, by_tenant.get(t.tenant_id, []), admins[t.tenant_id], cells) for t in tenants]
+    out = [_view(t, by_tenant.get(t.tenant_id, []), admins[t.tenant_id], cells, pending[t.tenant_id])
+           for t in tenants]
     # The one cross-organisation read (system_scope) is a platform record of its own (IAM-REQ-037, SEC-REQ-045). The
     # search text itself is not recorded (ZA-API-001 §11: search text is not embedded in logs by default).
     applied = ", ".join(x for x in (status and f"status={status}", q and "name search") if x)
