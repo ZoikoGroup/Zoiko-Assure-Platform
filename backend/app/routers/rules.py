@@ -198,7 +198,7 @@ def create_draft(body: DraftIn, ctx: Ctx = Depends(authorize("content_author", p
          payload={"obligation_definition_id": d.obligation_definition_id, "author": ctx.actor.actor_id})
     ctx.db.commit()
     _answer_etag(response, d)
-    return to_dict(d)
+    return to_dict(d, include_restricted=("shadow_report",))  # platform route: content staff only (L2)
 
 
 @router.put("/drafts/{draft_id}")
@@ -226,7 +226,7 @@ def update_draft(draft_id: str, body: DraftIn, ctx: Ctx = Depends(authorize("con
     d.updated_at = utcnow()
     ctx.db.commit()
     _answer_etag(response, d)
-    return to_dict(d)
+    return to_dict(d, include_restricted=("shadow_report",))  # platform route: content staff only (L2)
 
 
 @router.post("/drafts/{draft_id}/validate")
@@ -347,7 +347,7 @@ def submit_review(draft_id: str, ctx: Ctx = Depends(authorize("content_author", 
     emit(ctx.db, event_type="rule.review_requested", aggregate_type="RuleDraft", aggregate_id=draft_id,
          payload={"revision": d.revision, "ast_hash": rep["canonical_ast_hash"]})
     ctx.db.commit()
-    return to_dict(d)
+    return to_dict(d, include_restricted=("shadow_report",))  # platform route: content staff only (L2)
 
 
 def _locked_draft(ctx: Ctx, draft_id: str) -> RuleDraft:
@@ -393,7 +393,7 @@ def peer_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_peer_revie
     _require_valid_for_approval(ctx, d, "peer approval")
     d.peer_reviewer_id = ctx.actor.actor_id
     ctx.db.commit()
-    return to_dict(d)
+    return to_dict(d, include_restricted=("shadow_report",))  # platform route: content staff only (L2)
 
 
 @router.post("/drafts/{draft_id}/legal-approve")
@@ -410,7 +410,7 @@ def legal_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_legal_rev
     audit(ctx.db, action="rule.legal_approve", object_type="RuleDraft", object_id=draft_id, actor=ctx.actor,
           prior="IN_REVIEW", new="VERIFIED")
     ctx.db.commit()
-    return to_dict(d)
+    return to_dict(d, include_restricted=("shadow_report",))  # platform route: content staff only (L2)
 
 
 def _superseded_version(db, odef_id: str) -> RuleVersion | None:
@@ -680,7 +680,9 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     audit(ctx.db, action="content.impact", object_type="ContentRelease", object_id=cr.content_release_id, actor=ctx.actor,
           new=impact["status"], record_seq=seq, reason=_impact_summary(impact))
     ctx.db.commit()
-    return {"content_release": to_dict(cr), "rule_version": to_dict(rv), "impact_reevaluations": impact["evaluated"],
+    # A platform route (content staff only): the release keeps its shadow summary, a restricted column (L2).
+    return {"content_release": to_dict(cr, include_restricted=("shadow_summary",)), "rule_version": to_dict(rv),
+            "impact_reevaluations": impact["evaluated"],
             "impact": impact, "requirement_versions": requirements}
 
 

@@ -746,7 +746,7 @@ def seed(db: Session) -> None:
     for lin in (dora_obl.lineage_id, tr_obl.lineage_id):
         asr.compute_snapshot(db, tenant_id=t.tenant_id, obligation_lineage_id=lin, period_from=dt("2026-07-01"),
                              period_to=dt("2026-10-01"), record_cutoff_seq=None, perspective="RECONSTRUCTED_NOW", actor_id="actor-audit")
-    evd.create_checkpoint(db)
+    evd.create_checkpoint(db, tenant_id=None)  # the cell checkpoint (seeding is a system job; no API route takes it)
     # The fixture's people hold their roles through the role registry (Stage 4b), recorded last so that every record
     # sequence number above is the same as before the registry existed.
     from .iam import provision_roles

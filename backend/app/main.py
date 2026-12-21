@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -16,6 +17,7 @@ from .limits import BodyLimit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
 from .routers import iam as iam_routes
 from .security import assign_operation_ids, dev_header_violation, unguarded_operations
+from .codes import ClientSafeValueError
 
 # Roadmap 4d (I-08): the development identity header never runs outside an explicit development or test environment.
 if _dev_header := dev_header_violation():
@@ -96,6 +98,24 @@ if _unguarded := unguarded_operations(ROUTERS):
     raise RuntimeError("Refusing to start: routes without an authorization requirement: " + "; ".join(_unguarded))
 
 
+log = logging.getLogger(__name__)
+# What the caller is told about a ValueError whose message was not written for it (security review I2).
+GENERIC_VALUE_ERROR = "The request could not be processed."
+
+
 @app.exception_handler(ValueError)
-async def value_error(_: Request, exc: ValueError):
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+async def value_error(request: Request, exc: ValueError):
+    """422 for a ValueError raised while a request is handled (security review I2; app/codes.py ClientSafeValueError).
+
+    A ClientSafeValueError's message was written for the caller and is returned as before. Any other ValueError
+    (pydantic's ValidationError, json.JSONDecodeError, UnicodeDecodeError, an internal guard) may describe server-side
+    state: the caller gets a fixed message and a reference (``request_id``, which the frontend already reads), and the
+    exception is logged here under that reference. Request-body validation is FastAPI's RequestValidationError, which is
+    not a ValueError and keeps its own handler and response."""
+    if isinstance(exc, ClientSafeValueError):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    reference = uuid.uuid4().hex
+    log.error("%s answered 422 without its message (request %s): %s %s", type(exc).__name__, reference,
+              request.method, request.url.path, exc_info=(type(exc), exc, exc.__traceback__))
+    return JSONResponse(status_code=422, content={"detail": f"{GENERIC_VALUE_ERROR} Reference: {reference}.",
+                                                  "request_id": reference})

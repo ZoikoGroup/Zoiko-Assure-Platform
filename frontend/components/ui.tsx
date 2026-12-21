@@ -440,14 +440,21 @@ export function TabPanel({ id, value, children }: { id: string; value: string; c
 }
 
 /* ================================================================ tables */
+/** A column header: its text, or its text and classes (a column shown only from some width, `hidden sm:table-cell`, whose
+ *  cells carry the same classes). */
+export type TableHead = string | { label: string; className?: string };
+
 /** `loading` shows placeholder rows until the first response arrives, so a list that is still loading is never shown
  *  as an empty one ("Nothing here yet") or as a bare header. */
 export function Table({ head, children, empty, loading, emptyTitle = "Nothing here yet", emptyDescription, emptyAction }:
-  { head: string[]; children: ReactNode; empty?: boolean; loading?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
+  { head: TableHead[]; children: ReactNode; empty?: boolean; loading?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
   return (
     <div data-za-table className="scroll-thin overflow-x-auto">
       <table className="min-w-full border-separate border-spacing-0">
-        <thead><tr>{head.map((h, i) => <th key={`${h}-${i}`} className="th border-b border-slate-200">{h}</th>)}</tr></thead>
+        <thead><tr>{head.map((x, i) => {
+          const h = typeof x === "string" ? { label: x, className: "" } : x;
+          return <th key={`${h.label}-${i}`} className={`th border-b border-slate-200 ${h.className ?? ""}`.trimEnd()}>{h.label}</th>;
+        })}</tr></thead>
         <tbody className="[&>tr]:transition-colors [&>tr]:duration-150 [&>tr:hover]:bg-slate-50/70 [&>tr>td]:border-b [&>tr>td]:border-slate-100">{children}</tbody>
       </table>
       {loading ? <LoadingSkeleton rows={4} /> : empty && <EmptyState title={emptyTitle} description={emptyDescription} action={emptyAction} compact />}

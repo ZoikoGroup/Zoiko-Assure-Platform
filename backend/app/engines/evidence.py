@@ -309,12 +309,47 @@ def merkle_root_and_proofs(leaves: list[str]) -> tuple[str, list[list[dict]]]:
     return level[0][0], proofs
 
 
-def create_checkpoint(db: Session, *, tenant_id: str | None = None) -> LedgerCheckpoint | None:
-    """`tenant_id`: the scope the checkpoint is taken in. None = the whole cell (system scope); a package build passes its
-    own tenant, whose head is all it can see under RLS, and the event is recorded under that tenant (migration 0005: a
-    tenant scope cannot write no-tenant outbox rows)."""
-    heads = db.execute(select(TenantLedgerHead)).scalars().all()
-    changed = [h for h in heads if h.current_seq > (h.last_checkpointed_seq or 0)]
+def tenant_leaf(cp: LedgerCheckpoint, tenant_id: str) -> dict | None:
+    """The organisation's leaf, when ``cp`` is that organisation's own checkpoint: exactly one leaf, its own. A cell
+    checkpoint (several organisations' heads, as POST /ledger/checkpoint took before security review L1) is no single
+    organisation's: None, so no organisation-facing response or package is built from one."""
+    leaves = cp.leaves if isinstance(cp.leaves, list) else []
+    if len(leaves) == 1 and isinstance(leaves[0], dict) and leaves[0].get("tenant_id") == tenant_id:
+        return leaves[0]
+    return None
+
+
+def tenant_checkpoints(db: Session, tenant_id: str) -> list[tuple[LedgerCheckpoint, dict]]:
+    """The organisation's own checkpoints (tenant_leaf), newest first, each with its leaf. evidence_ledger_checkpoint has
+    no tenant column and no RLS: every organisation's checkpoints are in it, so this filter is what keeps another
+    organisation's checkpoints, and the cell checkpoints, out of an organisation's view (security review L1)."""
+    rows = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().all()
+    return [(cp, leaf) for cp in rows if (leaf := tenant_leaf(cp, tenant_id)) is not None]
+
+
+def create_checkpoint(db: Session, *, tenant_id: str | None) -> LedgerCheckpoint | None:
+    """A signed Merkle checkpoint of ledger heads, or None when there is nothing new to anchor. Every caller states the
+    scope (``tenant_id`` has no default):
+
+    * an organisation (POST /ledger/checkpoint and package builds, in the caller's own tenant context): that
+      organisation's head only, selected and updated by its tenant ID here, not by RLS alone (SQLite has none), so no
+      other organisation's head is read or changed (security review L1). It is taken when no checkpoint of the
+      organisation's own (tenant_leaf) covers its current head, and its window starts where that organisation's own
+      previous checkpoint ended (none: now). The event is recorded under that organisation (migration 0005: a tenant
+      scope cannot write no-tenant outbox rows) and carries no leaf count.
+    * None: the cell checkpoint over every head changed since it was last checkpointed, windowed from the latest
+      checkpoint of any scope, for system scope only. No API route takes it (the demo seed does, app/seed.py).
+
+    Both sign the same v1 manifest (checkpoint_manifest), so stored packages and the offline verifier are unchanged."""
+    if tenant_id is None:
+        heads = db.execute(select(TenantLedgerHead)).scalars().all()
+        changed = [h for h in heads if h.current_seq > (h.last_checkpointed_seq or 0)]
+        prev = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().first()
+    else:
+        head = db.execute(select(TenantLedgerHead).where(TenantLedgerHead.tenant_id == tenant_id)).scalars().first()
+        own = tenant_checkpoints(db, tenant_id)
+        prev, covered = (own[0][0], own[0][1]["head_seq"]) if own else (None, 0)
+        changed = [head] if head is not None and head.current_seq > covered else []
     if not changed:
         return None
     changed.sort(key=lambda h: h.tenant_id.encode())  # deterministic leaf ordering
@@ -322,7 +357,6 @@ def create_checkpoint(db: Session, *, tenant_id: str | None = None) -> LedgerChe
                "leaf": leaf_hash(h.tenant_id, h.current_seq, h.current_event_hash)} for h in changed]
     root, _ = merkle_root_and_proofs([l["leaf"] for l in leaves])
     now = utcnow()
-    prev = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().first()
     cp_id = new_id()
     manifest = {"checkpoint_id": cp_id, "cell_id": CELL_ID, "window_start": prev.window_end if prev else now,
                 "window_end": now, "merkle_algorithm": MERKLE_ALGORITHM, "merkle_root": root,
@@ -347,8 +381,11 @@ def create_checkpoint(db: Session, *, tenant_id: str | None = None) -> LedgerChe
     for h in changed:
         h.last_checkpointed_seq = h.current_seq
         h.last_checkpointed_hash = h.current_event_hash
+    payload = {"merkle_root": root, "tsa_status": tsa_status}
+    if tenant_id is None:  # a cell event (no tenant): never in an organisation's outbox (GET /outbox, migration 0005)
+        payload = {"leaf_count": len(leaves), **payload}
     emit(db, event_type="evidence.chain_checkpointed", aggregate_type="LedgerCheckpoint", aggregate_id=cp_id,
-         tenant_id=tenant_id, payload={"leaf_count": len(leaves), "merkle_root": root, "tsa_status": tsa_status})
+         tenant_id=tenant_id, payload=payload)
     db.flush()
     return cp
 
@@ -363,17 +400,16 @@ def checkpoint_manifest(cp: LedgerCheckpoint) -> dict:
 def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: datetime, period_to: datetime,
                   evidence: list[EvidenceArtifact], snapshots: list[dict], evaluations: list[dict], ipe: list[dict],
                   include_payloads: bool, actor_id: str, record_cutoff_seq: int) -> EvidencePackage:
-    """Signed, offline-verifiable assurance package (ZA-EVD-001 §17)."""
-    cp = create_checkpoint(db, tenant_id=tenant_id) or db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().first()
-    if cp is None:
-        raise HTTPException(409, "No ledger checkpoint available")
-    leaf = next((l for l in cp.leaves if l["tenant_id"] == tenant_id), None)
-    if leaf is None:  # tenant head unchanged since an older checkpoint: find the latest containing it
-        for older in db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars():
-            leaf = next((l for l in older.leaves if l["tenant_id"] == tenant_id), None)
-            if leaf:
-                cp = older
-                break
+    """Signed, offline-verifiable assurance package (ZA-EVD-001 §17).
+
+    Anchored by one of the organisation's own checkpoints (tenant_leaf), never by a cell checkpoint: the package's
+    timestamp/checkpoint.json carries the signed checkpoint manifest, so it holds this organisation's leaf alone and a
+    leaf count of 1, and no other organisation's leaf hash or activity count (security review L1)."""
+    cp = create_checkpoint(db, tenant_id=tenant_id)
+    if cp is None:  # nothing new since the organisation's latest own checkpoint, which then anchors the package
+        own = tenant_checkpoints(db, tenant_id)
+        cp = own[0][0] if own else None
+    leaf = tenant_leaf(cp, tenant_id) if cp is not None else None
     if leaf is None:
         raise HTTPException(409, "Tenant ledger has no checkpoint yet")
     idx = [l["leaf"] for l in cp.leaves].index(leaf["leaf"])

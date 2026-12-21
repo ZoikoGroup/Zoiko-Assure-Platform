@@ -14,7 +14,11 @@ tells people:
 * the same role at the same scope for an overlapping period is refused as a duplicate; an assignment past its end is
   closed and can be granted again;
 * a security administrator deactivates and reactivates a member's account (never their own, never an Organisation
-  Admin's): the member's sessions end and sign-in is refused, the roles stay;
+  Admin's): the member's sessions end and sign-in is refused, the roles stay; reactivation is refused to exactly whom
+  deactivation is, with the messages the screen words plainly;
+* the contracts the screen reads: each directory row carries its account status (GET /actors has no status filter),
+  an assignment's rows and events carry who, when and why, a second revocation answers 409 and writes nothing, the
+  drawer's reads are refused to anyone without a role administration permission, and there is no replace route;
 * concurrently (PostgreSQL): two administrators granting the same role create one assignment, two revoking the same
   assignment close it once, and two changes of the same assignment both apply with the earlier role revoked once
   (the second change's revocation answers 409, which the screen reports as already closed).
@@ -271,6 +275,124 @@ def test_a_security_administrator_deactivates_and_reactivates_a_members_account(
         assert r.status_code == 403, (by, target, r.text)
         assert db_fingerprint() == before
     assert client.post(f"/api/principals/{SEC2}/deactivate", headers=H(SEC), json={"reason": "Not allowed"}).status_code == 403
+
+
+def test_reactivation_follows_the_same_authority_as_deactivation(client, org):
+    """Reactivating is refused to exactly whom deactivating is: anyone without manage_role_assignments, the account's own
+    holder, an administrator who could not revoke a role the account holds in force, and another organisation (404).
+    Each refusal writes nothing and the account stays deactivated; the refusals carry the server's messages the screen
+    words plainly (lib/teamAccess.ts accountRefusal). The answer is the account's identity and status only."""
+    m = _member(["CCO"])
+    assert client.post(f"/api/principals/{m['id']}/deactivate", headers=H(SEC), json={"reason": "Left the company"}).status_code == 200
+    for by, target, status, says in ((OWNER, m["id"], 403, "lacks permission"), (CCO, m["id"], 403, "lacks permission"),
+                                     (SEC, SEC, 403, "cannot deactivate or reactivate its own account"),
+                                     (SEC, OWNER, 403, "holds TENANT_OWNER, which this actor cannot revoke, so it cannot change "
+                                                       "that account's status"),
+                                     (B_SEC, m["id"], 404, None)):
+        before = db_fingerprint()
+        r = client.post(f"/api/principals/{target}/reactivate", headers=H(by), json={"reason": "Not allowed"})
+        assert r.status_code == status, (by, target, r.text)
+        if says:
+            assert says in r.json()["detail"], r.text
+        assert db_fingerprint() == before
+    row = next(a for a in client.get("/api/actors", headers=H(SEC)).json() if a["actor_id"] == m["id"])
+    assert row["status"] == "DEACTIVATED"
+    r = client.post(f"/api/principals/{m['id']}/reactivate", headers=H(SEC), json={"reason": "Rehired"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"principal_id": m["id"], "display_name": m["id"], "actor_type": "HUMAN", "tenant_id": TA,
+                        "status": "ACTIVE", "sessions_revoked": 0}
+    again = client.post(f"/api/principals/{m['id']}/reactivate", headers=H(SEC), json={"reason": "Rehired"})
+    assert again.status_code == 409 and again.json()["detail"] == "Account is already ACTIVE"
+    # a reason the request model refuses is refused before anything is decided (3 to 500 characters once trimmed)
+    for reason in ("  ", "ab", "x" * 501):
+        assert client.post(f"/api/principals/{m['id']}/deactivate", headers=H(SEC), json={"reason": reason}).status_code == 422
+
+
+def test_the_directory_rows_carry_the_account_status_the_screen_filters_on(client, org):
+    """GET /actors takes no status filter: the screen filters on each row's own status (lib/teamAccess.ts
+    filterByStatus), so every row of the organisation carries one and a deactivated account stays listed. Nothing of
+    another organisation is listed."""
+    m = _member()
+    assert client.post(f"/api/principals/{m['id']}/deactivate", headers=H(SEC), json={"reason": "On leave"}).status_code == 200
+    rows = client.get("/api/actors", headers=H(SEC)).json()
+    assert {r["actor_id"]: r["status"] for r in rows}[m["id"]] == "DEACTIVATED"
+    assert all(r["status"] in ("ACTIVE", "DEACTIVATED") for r in rows)
+    assert {r["tenant_id"] for r in rows} == {TA} and not {B_SEC, B_MEMBER} & {r["actor_id"] for r in rows}
+    found = client.get(f"/api/actors?q={m['id']}", headers=H(SEC)).json()
+    assert [(r["actor_id"], r["status"]) for r in found] == [(m["id"], "DEACTIVATED")]
+    assert all(r["tenant_id"] == TB for r in client.get("/api/actors", headers=H(B_SEC)).json())
+
+
+def test_an_assignments_rows_and_history_carry_what_the_screen_shows(client, org):
+    """The fields the drawer reads (lib/teamAccess.ts Assignment, AssignmentEvent): who granted and revoked an assignment,
+    when and why, and each event as recorded, oldest first, with UTC timestamps. An unknown assignment's history is
+    404, as another organisation's is."""
+    m = _member()
+    until = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    a = _assign(client, SEC, m["id"], "CCO", valid_to=until, reason="Covers the audit").json()["assignment_id"]
+    assert _revoke(client, SEC2, a, reason="Audit finished").status_code == 200
+    [row] = _assignments(client, m["id"])
+    assert {k: row[k] for k in ("assignment_id", "principal_id", "role_code", "scope_type", "status", "in_force", "granted_by",
+                                "reason", "revoked_by", "revoke_reason")} == {
+        "assignment_id": a, "principal_id": m["id"], "role_code": "CCO", "scope_type": "TENANT", "status": "REVOKED",
+        "in_force": False, "granted_by": SEC, "reason": "Covers the audit", "revoked_by": SEC2, "revoke_reason": "Audit finished"}
+    # revoking closes the validity at the revocation (never later than the planned end); the history keeps the plan
+    assert row["valid_from"].endswith("Z") and row["revoked_at"].endswith("Z") and row["valid_to"] == row["revoked_at"] < until
+    events = _events(client, a)
+    assert [(e["event_type"], e["actor_id"], e["reason"], e["valid_to"]) for e in events] == [
+        ("ASSIGNED", SEC, "Covers the audit", until), ("REVOKED", SEC2, "Audit finished", row["revoked_at"])]
+    for e in events:
+        assert (e["assignment_id"], e["principal_id"], e["role_code"], e["scope_type"]) == (a, m["id"], "CCO", "TENANT")
+        assert e["recorded_at"].endswith("Z") and e["valid_from"].endswith("Z") and e["policy_version"] and e["source"]
+        assert e["event_id"] and e["tenant_id"] == TA
+    assert events[0]["record_seq"] < events[1]["record_seq"]
+    assert client.get("/api/role-assignments/no-such-assignment/events", headers=H(SEC)).status_code == 404
+
+
+def test_revoking_an_assignment_already_closed_answers_409_and_changes_nothing(client, org):
+    """The screen reports a revocation answered 409 as already closed (lib/teamAccess.ts changeRole, retryRevocation):
+    the server answers 409 only for an assignment no longer ACTIVE, and writes nothing then."""
+    m = _member()
+    a = _assign(client, SEC, m["id"], "CCO").json()["assignment_id"]
+    assert _revoke(client, SEC, a).status_code == 200
+    before = db_fingerprint()
+    again = _revoke(client, SEC2, a, reason="Replaced by RISK_APPROVER: Moved to risk approvals")
+    assert again.status_code == 409 and again.json()["detail"] == "Role assignment is already REVOKED."
+    assert db_fingerprint() == before
+    assert [e["event_type"] for e in _events(client, a)] == ["ASSIGNED", "REVOKED"]
+    assert _revoke(client, SEC, "no-such-assignment").status_code == 404
+
+
+def test_role_administration_reads_are_refused_without_a_role_administration_permission(client, org):
+    """The drawer's reads are served to role administrators only (ROLE_ADMIN; sessions to security administrators):
+    a business role holder is refused each, and the refusal is recorded, never served empty."""
+    m = _member()
+    a = _assign(client, SEC, m["id"], "CCO").json()["assignment_id"]
+    denied = denials()
+    paths = ("/api/roles", f"/api/role-assignments?principal_id={m['id']}&include_closed=true", f"/api/role-assignments/{a}/events",
+             f"/api/principals/{m['id']}/effective-access", f"/api/principals/{m['id']}/sessions")
+    for path in paths:
+        assert client.get(path, headers=H(CCO)).status_code == 403, path
+    assert denials() == denied + len(paths)
+    # an Organisation Admin (delegate_admin) reads the registry, but a member's sessions are a security administrator's
+    assert client.get(f"/api/role-assignments/{a}/events", headers=H(OWNER)).status_code == 200
+    assert client.get(f"/api/principals/{m['id']}/sessions", headers=H(OWNER)).status_code == 403
+
+
+def test_there_is_no_atomic_replacement_a_change_is_the_two_registry_operations(client, org):
+    """The screen composes a change from POST /role-assignments and its revoke (lib/teamAccess.ts changeRole): the
+    registry has no replace route and its assignment request takes no field naming an assignment to replace."""
+    spec = client.app.openapi()
+    routes = sorted((path, sorted(ops)) for path, ops in spec["paths"].items() if path.startswith("/api/role-assignments"))
+    assert routes == [("/api/role-assignments", ["get", "post"]), ("/api/role-assignments/{assignment_id}/events", ["get"]),
+                      ("/api/role-assignments/{assignment_id}/revoke", ["post"])]
+    assert spec["components"]["schemas"]["AssignIn"].get("additionalProperties") is False
+    m = _member()
+    a = _assign(client, SEC, m["id"], "CCO").json()["assignment_id"]
+    before = db_fingerprint()
+    r = _assign(client, SEC, m["id"], "RISK_APPROVER", replaces=a)
+    assert r.status_code == 422, r.text
+    assert db_fingerprint() == before
 
 
 # ===================================================================================== concurrency (PostgreSQL only)
