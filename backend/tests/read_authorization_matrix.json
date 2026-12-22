@@ -1071,6 +1071,8 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "invitations.invitation_options",
+   "invitations.list_invitations",
    "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
@@ -1089,6 +1091,8 @@
    "iam.principal_sessions",
    "iam.role_assignment_events",
    "iam.role_catalogue",
+   "invitations.invitation_options",
+   "invitations.list_invitations",
    "router.copilot_status",
    "step_up.recovery_requests",
    "step_up.step_up_status"

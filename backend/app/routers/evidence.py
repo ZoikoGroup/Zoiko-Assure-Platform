@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 
@@ -390,7 +390,15 @@ def create_package(body: PackageIn, ctx: Ctx = Depends(authorize("package"))):
                             period_to=body.period_to, evidence=arts, snapshots=snaps, evaluations=evs, ipe=ipe,
                             include_payloads=body.include_payloads, actor_id=ctx.actor.actor_id,
                             record_cutoff_seq=current_watermark(ctx.db)["record_seq"])
-    ctx.db.commit()
+    from ..platform import audit
+    try:
+        # EVD-REQ-035: export access to evidence is logged (EIP-05).
+        audit(ctx.db, action="evidence_package.create", object_type="EvidencePackage", object_id=pkg.package_id,
+              actor=ctx.actor, tenant_id=ctx.tenant, reason=f"manifest {pkg.manifest_hash}")
+        ctx.db.commit()
+    except BaseException:
+        evd.discard_package_file(pkg)  # the row was not recorded: no unrecorded package file is left (EIP-05)
+        raise
     return to_dict(pkg)
 
 
@@ -402,8 +410,24 @@ def packages(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
 
 @router.get("/packages/{package_id}/download")
 def download_package(package_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, entity=PACKAGE))):
+    """The stored package, only if it is still the package that was signed and recorded (EVD-REQ-026), and every
+    download, served or refused, is logged (EVD-REQ-035; EIP-05)."""
+    from ..platform import audit
     p = ctx.scoped(ctx.db.get(EvidencePackage, package_id), "package")
-    return FileResponse(evd.PACKAGE_DIR / p.file_ref, media_type="application/zip", filename=f"zoiko-assure-package-{package_id}.zip")
+    try:
+        data = (evd.PACKAGE_DIR / p.file_ref).read_bytes()
+    except OSError:
+        data = b""
+    problems = evd.stored_package_problems(p, data)
+    audit(ctx.db, action="evidence_package.download", object_type="EvidencePackage", object_id=package_id,
+          actor=ctx.actor, tenant_id=ctx.tenant, new="REFUSED" if problems else "SERVED",
+          reason="; ".join(problems) or f"manifest {p.manifest_hash}")
+    ctx.db.commit()
+    if problems:
+        raise HTTPException(409, "The stored package does not match the package that was signed and recorded; "
+                                 "it is not served (integrity incident)")
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="zoiko-assure-package-{package_id}.zip"'})
 
 
 @router.post("/packages/{package_id}/verify")

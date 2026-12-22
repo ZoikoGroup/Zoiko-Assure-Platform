@@ -119,7 +119,7 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
     LockClass("account-email", ADVISORY, "Everything that involves one email address (SHA-256 of it): registration, "
               "federated callback, account creation.",
               ("routers/platform.py:_email_taken", "registration.py:_locked_registration", "registration.py:register",
-               "federation.py:_resolve")),
+               "federation.py:_resolve", "invitations.py:accept_invitation")),
     LockClass("webauthn-enrolment", ADVISORY, "Security-key enrolment, revocation, recovery and code issue for one "
               "principal.",
               ("enrolment.py:issue_code", "step_up.py:registration_options", "step_up.py:register",
@@ -146,11 +146,11 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
     _row("platform_record_sequence", "RecordSequence", "The cell's record sequence (TIM-REQ-004/005).",
          "platform.py:lock_record_seq"),
     _row("org_tenant", "Tenant", "An organisation, read FOR SHARE by sign-in; written by a status change.",
-         "auth.py:tenant_status"),
+         "auth.py:tenant_status", "invitations.py:accept_invitation"),
     _row("org_actor", "Actor", "A person (account).",
          "iam.py:_target", "routers/platform.py:_org_admin_account", "routers/platform.py:revoke_org_admin",
          "routers/platform.py:_set_staff_status", "registration.py:confirm_password_reset",
-         "registration.py:confirm_admin_enrolment", "federation.py:sso_exchange"),
+         "registration.py:confirm_admin_enrolment", "federation.py:sso_exchange", "invitations.py:accept_invitation"),
     _row("auth_credential", "AuthCredential", "A person's password credential.",
          "auth.py:_login", "auth.py:_change_password", "iam.py:set_account_status", "step_up.py:step_up",
          "registration.py:confirm_password_reset", "registration.py:confirm_admin_enrolment"),
@@ -163,7 +163,8 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
     _row("auth_session", "AuthSession", "A session.",
          "routers/iam.py:revoke_session", "step_up.py:step_up", "security.py:_revalidate_session"),
     _row("iam_role_assignment", "RoleAssignment", "A role assignment.",
-         "iam.py:revoke_role", "routers/platform.py:_admin_assignments", "security.py:_revalidate_authority"),
+         "iam.py:revoke_role", "routers/platform.py:_admin_assignments", "security.py:_revalidate_authority",
+         "invitations.py:_inviter_authority"),
     _row("evidence_tenant_ledger_head", "TenantLedgerHead", "An organisation's evidence ledger head.",
          "engines/evidence.py:append_ledger_event"),
     _row("auth_registration", "AuthRegistration", "A self-registration.",
@@ -175,6 +176,8 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
     _row("auth_recovery_request", "AuthRecoveryRequest", "A security-key recovery request.", "step_up.py:_decidable"),
     _row("org_admin_appointment", "AdminAppointment", "An Organisation Admin appointment awaiting a decision.",
          "routers/platform.py:_decidable_appointment"),
+    _row("org_invitation", "Invitation", "An organisation's invitation of a person (migration 0024).",
+         "invitations.py:_locked_invitation", "invitations.py:accept_invitation"),
     _row("assurance_issue", "Issue", "An issue.", "engines/governance.py:_lock_issue"),
     _row("catalog_source_record", "RegulatorySource", "A source snapshot.",
          "engines/catalog.py:lock_source", "routers/catalog.py:classify_source"),
@@ -243,6 +246,9 @@ _ISSUES = ("app/engines/governance.py lock_issue_raising: 'Always taken first, b
 _ENROL_CODE = "app/enrolment.py issue_code: 'the one key enrolment takes before it reads a code'"
 _STAFF = ("routers/platform.py _set_staff_status: the account is read again under the lock, then set_account_status "
           "locks its credential and takes the record sequence")
+_INVITE = ("app/invitations.py accept_invitation (22 December 2026): the address's account-email lock, the invitation, "
+           "the issuer's account, the organisation row, the record sequence, then the issuer's role assignments; "
+           "resend and revoke lock the invitation before the record sequence")
 _LEDGER = ("app/engines/evidence.py append_ledger_event (P0, 16 December 2026): the record sequence, then the ledger "
            "head")
 
@@ -259,6 +265,10 @@ ORDER: tuple[tuple[str, str, str], ...] = (
     ("auth_session", "iam_role_assignment", _P0),
     ("platform_record_sequence", "evidence_tenant_ledger_head", _LEDGER),
     ("account-email", "auth_registration", _EMAIL),
+    ("account-email", "org_invitation", _INVITE),
+    ("org_invitation", "org_actor", _INVITE),
+    ("org_invitation", "org_tenant", _INVITE),
+    ("org_invitation", "platform_record_sequence", _INVITE),
     ("auth_registration", "auth_token", _EMAIL),
     ("auth_token", "platform_record_sequence", _EMAIL),
     ("platform-accounts", "org_actor", _STAFF),

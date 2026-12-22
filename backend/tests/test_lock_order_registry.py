@@ -222,7 +222,8 @@ STABLE = {
         "catalog_regulatory_instrument", "catalog_requirement_version", "catalog_provision",
         "catalog_obligation_definition", "catalog_rule_draft", "integration_connector_definition",
         "integration_extraction_contract_version", "integration_mapping_contract_version",
-        "assurance_exception_revision", "evidence_conflict", "assurance_obligation_occurrence", "ai_authority_grant")),
+        "assurance_exception_revision", "evidence_conflict", "assurance_obligation_occurrence", "ai_authority_grant",
+        "org_invitation")),
 }
 
 
@@ -505,7 +506,11 @@ def test_an_inversion_through_other_rules_fails():
 def test_equal_ranks_and_unordered_classes_pass_in_either_order():
     from app.engines.locks import LockOrderTracker, ordered_before, ranks
     r = ranks()
-    assert r["org_actor"] == r["auth_credential"] == r["org_tenant"]
+    # Migration 0024: the invitation row is locked before the account and organisation rows (app/invitations.py
+    # accept_invitation), which lifts both a rank above the credential; no rule orders the three against each other.
+    assert r["org_actor"] == r["org_tenant"]
+    tier = ("org_actor", "auth_credential", "org_tenant")
+    assert all(ordered_before(a, b) is None for a in tier for b in tier if a != b)
     unrelated = ("org_tenant", "catalog_provision")  # different ranks, no rule between them
     assert r[unrelated[0]] < r[unrelated[1]] and ordered_before(*unrelated) is None
     assert ordered_before(*reversed(unrelated)) is None

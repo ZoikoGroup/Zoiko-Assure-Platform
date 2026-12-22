@@ -511,6 +511,8 @@ jobs:
           --require test_engines=27
           --require test_risk_acceptance_statement=27
           --require test_rule_peer_approval_human=16
+          --require test_non_human_governance_refusal=22
+          --require test_core_invariant_regressions=22
           --require test_rule_draft_optimistic_revision=25
           --require test_rule_diff_deterministic_order=8
           --require test_ast_node_id_identity=33
@@ -542,6 +544,7 @@ jobs:
           --require test_golden_vector_id_validation=47
           --require test_creation_idempotency=48
           --require test_team_access_role_administration=18
+          --require test_org_invitations=41
           --require test_control_obligation_lookup=10
           --require test_assurance_list_pagination=59
           --require test_closed_period_assurance_gap=5
@@ -553,6 +556,10 @@ jobs:
           --require test_enrolment_cli=8
           --require test_federated_sign_in=17
           --require test_package_verifier=26
+          --require test_ipe_required_checks=12
+          --require test_evidence_package_integrity=18
+          --require test_rls_coverage=10
+          --require test_connection_reset=9
           --require test_platform=6
           --require test_platform_admin_security=26
           --require test_self_registration=54

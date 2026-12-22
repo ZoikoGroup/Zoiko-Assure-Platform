@@ -205,14 +205,16 @@ test("the page uses the registry's own routes, with the guards the backend decla
   assert.match(ROUTES, /class AccountStatusIn\(BaseModel\):[\s\S]*?reason: str = Field\(min_length=3, max_length=500\)/);
 });
 
-test("the page offers each action only where the server would allow it, and nothing to add people", () => {
+test("the page offers each action only where the server would allow it, and adds people only by invitation", () => {
   assert.match(PAGE, /const revocable = a\.status === "ACTIVE" && !self && canRevoke\(roles, me\?\.permissions, a\.role_code\)/);
   assert.match(PAGE, /const changeable = revocable && assignable\.length > 0/);
   assert.match(PAGE, /const assignable = assignableRoles\(roles, me\?\.permissions, actor\.actor_type\)/);
   assert.match(PAGE, /Manage access/);
-  // Organisation Admins stay the Zoiko Super Admin's: nothing on this page appoints, removes or invites anyone
-  assert.doesNotMatch(PAGE, /\/platform\/|admin-appointments|\/organisations\/|invit[a-z]*\(/i);
-  assert.match(PAGE, /Adding new people \(invitations, enterprise sign-in and SCIM provisioning, ZA-IAM-001 §03–§04\) is not available yet\./);
+  // Organisation Admins stay the Zoiko Super Admin's: nothing on this page appoints or removes one. People are added by
+  // invitation only (migration 0024, lib/invitations.test.mjs), never through the Super Admin's appointment workflow.
+  assert.doesNotMatch(PAGE, /\/platform\/|admin-appointments|\/organisations\//i);
+  assert.match(PAGE, /People are added by invitation/);
+  assert.match(PAGE, /Enterprise sign-in and SCIM provisioning \(ZA-IAM-001 §03–§04\) are not available yet\./);
 });
 
 /* ------------------------------------------------------------------ retrying the revocation after a partial change */

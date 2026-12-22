@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth, federation, mfa_pause, registration, step_up, webauthn_config
+from . import auth, federation, invitations, mfa_pause, registration, step_up, webauthn_config
 from .copilot import router as copilot_router
 from .db import check_database
 from .limits import BodyLimit
@@ -89,6 +89,7 @@ app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("ZA_CORS", "http
 
 ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
            integration.router, ai.router, dashboard.router, platform.router, platform_audit.router, iam_routes.router,
+           invitations.router, invitations.public_router,
            copilot_router.router)
 assign_operation_ids(ROUTERS)  # API-REQ-031: one stable operationId per operation, before the routes are mounted
 for r in ROUTERS:

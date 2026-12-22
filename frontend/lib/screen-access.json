@@ -334,6 +334,16 @@
    "perms": [
     "read"
    ]
+  },
+  "invitations": {
+   "reads": [
+    "/invitations/options",
+    "/invitations"
+   ],
+   "perms": [
+    "delegate_admin",
+    "manage_role_assignments"
+   ]
   }
  },
  "roles": {

@@ -251,6 +251,54 @@ class AdminAppointment(Base):
     actor_id: Mapped[str | None] = mapped_column(String(36))
 
 
+INVITATION_PENDING, INVITATION_ACCEPTED, INVITATION_REVOKED = "PENDING", "ACCEPTED", "REVOKED"
+
+
+class Invitation(Base):
+    """An organisation's invitation of a new person (migration 0024; ZA-IAM-001 WF-IAM-01 "Invite/link identity",
+    TenantMembership source "invite"; app/invitations.py). An Organisation Admin or a security administrator invites
+    someone by email, optionally with the role assignments they would grant (``roles``: role, scope, validity), each of
+    which the inviter must be able to grant under app/iam.py ASSIGNABILITY. Nothing here confers access: the account is
+    created, and the roles granted, only when the invitee accepts with the emailed single-use link, and only those roles
+    the inviter can still grant then. A separate workflow from the Super Admin's Organisation Admin appointment
+    (org_admin_appointment), which it never uses.
+
+    Only the SHA-256 of the current link is held (``token_hash``); a resend replaces it, so every earlier link stops
+    working. Expiry is ``expires_at`` (EXPIRED is derived, never stored). One PENDING invitation per address per
+    organisation (partial unique index). Organisation-scoped (tenant_isolation); the public link lookup reads it under the
+    signed ``auth`` capability (policy invitation_lookup, SELECT only)."""
+    __tablename__ = "org_invitation"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'ACCEPTED', 'REVOKED')", name="ck_org_invitation_status"),
+        CheckConstraint("principal_type IN ('HUMAN')", name="ck_org_invitation_principal_type"),
+        CheckConstraint("(status = 'ACCEPTED') = (accepted_at IS NOT NULL AND accepted_actor_id IS NOT NULL)",
+                        name="ck_org_invitation_accepted"),
+        CheckConstraint("(status = 'REVOKED') = (revoked_at IS NOT NULL AND revoked_by IS NOT NULL)",
+                        name="ck_org_invitation_revoked"),
+        CheckConstraint("expires_at > created_at", name="ck_org_invitation_expiry"),
+    )
+    invitation_id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("org_tenant.tenant_id"), index=True)
+    email: Mapped[str] = mapped_column(String(200))  # trimmed and lower-cased by the API
+    display_name: Mapped[str] = mapped_column(String(120))
+    principal_type: Mapped[str] = mapped_column(String(32), default="HUMAN")
+    roles: Mapped[list] = mapped_column(JSON, default=list)  # [{role_code, scope_type, scope_id, valid_from, valid_to}]
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default=INVITATION_PENDING)
+    invited_by: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    send_count: Mapped[int] = mapped_column(Integer, default=1)
+    last_sent_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_sent_by: Mapped[str] = mapped_column(String(36))
+    accepted_at: Mapped[datetime | None] = mapped_column(TS)
+    accepted_actor_id: Mapped[str | None] = mapped_column(String(36))
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+    revoked_by: Mapped[str | None] = mapped_column(String(36))
+    revoke_reason: Mapped[str | None] = mapped_column(Text)
+
+
 class AuthCredential(Base):
     """Interactive sign-in credential (scrypt). Only HUMAN / EXTERNAL_AUDITOR actors hold one;
     agents and services authenticate with workload identity, never passwords."""
@@ -1613,3 +1661,7 @@ Index("ix_fact_current", FactAssertion.tenant_id, FactAssertion.subject_id,
 # the platform. The SA1 audit's DDL as approved on 3 December 2026: a unique index on lower(org_actor.email).
 ACTOR_EMAIL_INDEX = "uq_org_actor_email_lower"
 Index(ACTOR_EMAIL_INDEX, func.lower(Actor.email), unique=True)
+# Migration 0024: at most one PENDING invitation per address per organisation (app/invitations.py answers 409).
+INVITATION_PENDING_INDEX = "uq_org_invitation_pending_email"
+Index(INVITATION_PENDING_INDEX, Invitation.tenant_id, Invitation.email, unique=True,
+      postgresql_where=Invitation.status == "PENDING", sqlite_where=Invitation.status == "PENDING")

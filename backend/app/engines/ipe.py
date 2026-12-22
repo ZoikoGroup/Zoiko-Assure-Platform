@@ -82,6 +82,47 @@ def apply_mapping(mapping: MappingContractVersion, record: dict) -> tuple[dict |
     return out, None
 
 
+# The checks this engine implements (ZA-IPE-001 §15), by dimension. A policy that requires any other check id cannot
+# have it run, so that check is unresolved (unresolved_required_checks).
+COMPLETENESS_CHECKS = frozenset({"SCOPE_AUTH", "CONSISTENCY", "ENUMERATION", "SOURCE_TOTAL_RECONCILIATION", "DUPLICATES",
+                                 "REJECTED_RECORDS", "ZERO_ROWS"})
+ACCURACY_CHECKS = frozenset({"SCHEMA_DRIFT", "FIELD_MAPPING", "TRANSFORM_REPERFORMANCE", "SOURCE_CHECKSUM"})
+
+
+def unresolved_required_checks(policy: IPEPolicyVersion, checks: list[dict], population_empty: bool) -> list[dict]:
+    """An INCONCLUSIVE result for every check the policy requires that produced none (IPE-REQ-021: "IPE_VERIFIED MUST
+    require every material required check under the active IPEPolicy to pass; unresolved material limitations MUST
+    yield IPE_INCONCLUSIVE or IPE_FAILED"), so a required check is never skipped into a VERIFIED subresult (EIP-04).
+
+    - SOURCE_CHECKSUM with no source-provided checksum: the source gives nothing to verify the captured response
+      against, IPE_SOURCE_LIMITATION (as SOURCE_TOTAL_RECONCILIATION reports a source without an authoritative total).
+    - A check id this engine does not implement: it cannot be run, so it cannot pass. No controlled reason code names
+      this case (codes.IPE_REASON_CODES), so none is invented: the result is INCONCLUSIVE and the detail says why.
+    - ZERO_ROWS only applies to an empty population ("empty extraction requires positive empty-population proof"):
+      with records it has nothing to prove and is not unresolved.
+    """
+    have = {(c["dimension"], c["check_id"]) for c in checks}
+    out = []
+    for dim, required, known in (("COMPLETENESS", policy.required_completeness_checks, COMPLETENESS_CHECKS),
+                                 ("ACCURACY", policy.required_accuracy_checks, ACCURACY_CHECKS)):
+        for cid in sorted(set(required or [])):
+            if (dim, cid) in have or (cid == "ZERO_ROWS" and not population_empty):
+                continue
+            if cid == "SOURCE_CHECKSUM":
+                out.append({"check_id": cid, "family": "Source integrity", "dimension": dim, "result": I,
+                            "reason_code": "IPE_SOURCE_LIMITATION",
+                            "detail": "required, but the source supplied no checksum to verify the captured response"})
+            elif cid not in known:
+                out.append({"check_id": cid, "family": "Not implemented", "dimension": dim, "result": I,
+                            "reason_code": None,
+                            "detail": "required by the IPE policy, but this engine does not implement the check; "
+                                      "it cannot be run, so it cannot pass"})
+            else:
+                out.append({"check_id": cid, "family": "Unresolved", "dimension": dim, "result": I, "reason_code": None,
+                            "detail": "required by the IPE policy, but no result was recorded for it"})
+    return out
+
+
 def derive_subresult(checks: list[dict], required: bool) -> str:
     if not required:
         return NR
@@ -244,6 +285,7 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
         computed = sha256_hex(canonical_json(raw))
         chk("SOURCE_CHECKSUM", "Source integrity", "ACCURACY", computed == payload["source_checksum"],
             "IPE_SOURCE_CHECKSUM_MISMATCH", "source-provided checksum compared to captured response")
+    checks += unresolved_required_checks(ipe_policy, checks, population_empty=not uniq)  # IPE-REQ-021 (EIP-04)
     comp = derive_subresult([c for c in checks if c["dimension"] == "COMPLETENESS"], ipe_policy.completeness_required)
     acc = derive_subresult([c for c in checks if c["dimension"] == "ACCURACY"], ipe_policy.accuracy_required)
     overall = derive_overall(ipe_policy, comp, acc)
@@ -257,8 +299,10 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     for c in checks:
         if c["result"] != V:
             keys = dups if c["check_id"] == "DUPLICATES" else [r["key"] for r in rejected] if c["check_id"] in ("REJECTED_RECORDS", "FIELD_MAPPING") else []
+            # check_id and anomaly_class are varchar(64); an unresolved policy check id can be any string (EIP-04).
             db.add(IPEAnomaly(tenant_id=tenant_id, source_run_id=run.source_run_id, ipe_evaluation_id=ev.ipe_evaluation_id,
-                              check_id=c["check_id"], anomaly_class=c["reason_code"] or c["check_id"], dimension=c["dimension"],
+                              check_id=c["check_id"][:64], anomaly_class=(c["reason_code"] or c["check_id"])[:64],
+                              dimension=c["dimension"],
                               affected_count=len(keys), affected_keys=keys[:200], severity="HIGH" if c["result"] == F else "MEDIUM"))
     # ---- evidence capture (canonical export; exact canonicalization version recorded)
     export = {"canonicalization": "za-canonical-export-v1", "source_run_id": run.source_run_id,
@@ -369,6 +413,11 @@ def reevaluate(ctx, run: SourceRun, ipe_policy_version_id: str | None = None) ->
                                   "message": "This source run has no evaluation under its own IPE policy to re-derive."})
     checks = [c for c in base.checks if (c["dimension"] == "COMPLETENESS" and c["check_id"] in policy.required_completeness_checks)
               or (c["dimension"] == "ACCURACY" and c["check_id"] in policy.required_accuracy_checks)]
+    # A bound evaluation recorded before every required check had to produce a result (EIP-04) can lack one: the
+    # re-derivation treats it as unresolved, never as passed (IPE-REQ-021).
+    pm = db.execute(select(PopulationManifest).where(PopulationManifest.source_run_id == run.source_run_id)
+                    .order_by(PopulationManifest.population_manifest_id)).scalars().first()
+    checks += unresolved_required_checks(policy, checks, population_empty=pm is not None and pm.unique_identity_count == 0)
     comp = derive_subresult([c for c in checks if c["dimension"] == "COMPLETENESS"], policy.completeness_required)
     acc = derive_subresult([c for c in checks if c["dimension"] == "ACCURACY"], policy.accuracy_required)
     ev = IPEEvaluation(tenant_id=run.tenant_id, source_run_id=run.source_run_id, ipe_policy_version_id=policy.ipe_policy_version_id,

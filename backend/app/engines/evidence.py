@@ -421,6 +421,13 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
     members: dict[str, bytes] = {}
     verification = {"generated_at": utcnow(), "evidence": [], "redactions": [], "ledger": None,
                     "checkpoint": {"checkpoint_id": cp.checkpoint_id, "tsa_status": cp.tsa_status, "tsa_note": cp.tsa_note}}
+    # The record sequence, then the ledger head (engines/locks.py ORDER; EIP-01). verify_chain notes the verified head,
+    # an UPDATE that the next flush writes: append_ledger_event's lock_record_seq flushed it before taking the record
+    # sequence, so the build held the head while it waited for an upload that held the record sequence and waited for
+    # the head (40P01). Taken here rather than at the start, so the checkpoint and chain reads above do not hold the
+    # cell-wide row; create_checkpoint takes it itself (emit) before it writes a head. verify_chain reads the head
+    # after this lock: a ledger write that held the record sequence first has committed by then.
+    lock_record_seq(db)
     ledger_check = verify_chain(db, tenant_id)
     verification["ledger"] = ledger_check["result"]
     if ledger_check["result"] != "VERIFIED":
@@ -474,7 +481,6 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
         z.writestr("SIGNATURE", sig)
         for p, b in sorted(members.items()):
             z.writestr(p, b)
-    path.write_bytes(buf.getvalue())
     pkg = EvidencePackage(package_id=package_id, tenant_id=tenant_id, entity_id=entity_id, period_from=period_from,
                           period_to=period_to, record_cutoff_seq=record_cutoff_seq,
                           scope={"evidence_ids": manifest["evidence_ids"], "snapshot_ids": manifest["snapshot_ids"]},
@@ -486,7 +492,48 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
          tenant_id=tenant_id, payload={"manifest_hash": pkg.manifest_hash, "signer_key_id": pkg.signer_key_id,
                                        "record_cutoff_seq": record_cutoff_seq})
     db.flush()
+    # The file is written only once its row and event have flushed, so a build that fails before here leaves no file.
+    # The caller removes it if its commit then fails (discard_package_file; EIP-05).
+    path.write_bytes(buf.getvalue())
     return pkg
+
+
+def discard_package_file(pkg: EvidencePackage) -> None:
+    """Remove a package file whose row was not committed, so no unrecorded package is left on disk (EIP-05)."""
+    (PACKAGE_DIR / pkg.file_ref).unlink(missing_ok=True)
+
+
+def stored_package_problems(pkg: EvidencePackage, data: bytes) -> list[str]:
+    """Why the stored package file is not the package that was signed and recorded, or [] when it is (EVD-REQ-026: a
+    package is immutable after signing).
+
+    The recorded manifest_hash anchors the check: the file's manifest must be that manifest, every member must match
+    its signed digest, no unsigned member may be present, and the signature must verify. A package signed with an
+    earlier key is checked against its manifest and digests only, since its key is no longer held here."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        names = z.namelist()
+        mbytes = z.read("package-manifest.json")
+        if hashlib.sha256(mbytes).hexdigest() != pkg.manifest_hash:
+            return ["the package manifest is not the one recorded when the package was signed"]
+        manifest = json.loads(mbytes)
+        problems = []
+        if len(names) != len(set(names)):
+            problems.append("duplicate member names")
+        signed = manifest.get("members") or {}
+        unexpected = sorted(set(names) - set(signed) - {"package-manifest.json", "SIGNATURE"})
+        if unexpected:
+            problems.append(f"{len(unexpected)} member(s) not in the signed manifest")
+        changed = sorted(p for p, h in signed.items() if p not in names or hashlib.sha256(z.read(p)).hexdigest() != h)
+        if changed:
+            problems.append(f"{len(changed)} member(s) missing or not matching their signed digest")
+        if "SIGNATURE" not in names:
+            problems.append("the package signature is missing")
+        elif pkg.signer_key_id == keys.signer_key_id() and not keys.verify(mbytes, z.read("SIGNATURE").decode().strip()):
+            problems.append("the package signature does not verify")
+        return problems
+    except (zipfile.BadZipFile, KeyError, ValueError, UnicodeDecodeError, OSError):
+        return ["the stored package file is not a readable package"]
 
 
 def _art_meta(a: EvidenceArtifact) -> dict:

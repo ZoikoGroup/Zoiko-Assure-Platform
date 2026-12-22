@@ -4,6 +4,7 @@
     python tools/openapi_contract.py write        # regenerate openapi/openapi.json from the app
     python tools/openapi_contract.py dump         # print the app's document (the snapshot's exact bytes)
     python tools/openapi_contract.py check --baseline OLD.json --current NEW.json    # compare two documents
+    python tools/openapi_contract.py coverage     # list 2xx responses that declare no schema (DSA-11); always exit 0
 
 What fails. ZA-API-001 v1.0 §02 "Compatibility classes" (Proposed for lock) lists "Rename/remove field | No" and "Make
 optional field required | No | Breaking; new major or new explicit action/operation". §29 says "CI compares current
@@ -23,7 +24,8 @@ changes of meaning, which §02 also forbids but which no schema shows.
 
 Response fields are checked only where the contract declares them. Today no 2xx response declares a schema, because the
 routes return plain dicts without a response_model. So the only response fields protected are those of the declared
-error schemas, such as the 422 validation error.
+error schemas, such as the 422 validation error. `coverage` lists those success responses (DSA-11). It only reports:
+which schema each should declare, and whether declaring one should filter the response, are API-owner decisions.
 
 Changing the contract on purpose. A breaking change needs approval (§29 "fails unapproved breaking changes"). Once it is
 approved, run `write` in the same change, so the review shows the contract diff. Additive changes pass without it;
@@ -176,6 +178,26 @@ def compare(baseline: dict, current: dict) -> tuple[list[str], list[str]]:
     return breaking, added
 
 
+def undeclared_success_responses(doc: dict) -> list[str]:
+    """Every success (2xx) response body that declares no schema, as "METHOD /path STATUS media-type", sorted: a media
+    type whose schema is absent or empty ({}), which is what FastAPI publishes for a route without a response model.
+    DSA-11's acceptance is that none remains. A success response that declares no body at all (a 204, say) is not
+    listed: it promises no fields. Reported only: which schema a route should declare is the API owner's decision."""
+    out = []
+    for path, item in (doc.get("paths") or {}).items():
+        item = _deref(doc, item)
+        for method, op in item.items():
+            if method not in METHODS:
+                continue
+            for status, response in (op.get("responses") or {}).items():
+                if not str(status).startswith("2"):
+                    continue
+                for media, content in ((_deref(doc, response) or {}).get("content") or {}).items():
+                    if not (content or {}).get("schema"):
+                        out.append(f"{method.upper()} {path} {status} {media}")
+    return sorted(out)
+
+
 # ------------------------------------------------------------------------------------------------ command line
 def _load(path: Path) -> dict:
     return json.loads(path.read_bytes().decode("utf-8"))
@@ -207,6 +229,19 @@ def _check(baseline_path: Path, current_path: Path | None) -> int:
     return 0
 
 
+def _coverage(document_path: Path | None) -> int:
+    """Report the success responses that declare no schema. Always exits 0: a report, not a gate."""
+    doc = _load(document_path) if document_path else live_document()
+    missing = undeclared_success_responses(doc)
+    operations = {" ".join(line.split(" ")[:2]) for line in missing}
+    source = str(document_path) if document_path else "the live app"
+    print(f"OpenAPI 2xx response schemas (DSA-11): {source}: {len(contract(doc))} operations; {len(operations)} with a "
+          f"success response that declares no schema ({len(missing)} response bodies).")
+    for line in missing:
+        print(f"  no schema  {line}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_emit"] and len(argv) == 2:
@@ -220,9 +255,13 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--current", type=Path, default=None, help="a document to check instead of the live app")
     sub.add_parser("write", help="regenerate openapi/openapi.json from the app")
     sub.add_parser("dump", help="print the app's document")
+    coverage = sub.add_parser("coverage", help="list success responses that declare no schema (report only)")
+    coverage.add_argument("--document", type=Path, default=None, help="a document to report on instead of the live app")
     args = ap.parse_args(argv)
     if args.command == "check":
         return _check(args.baseline, args.current)
+    if args.command == "coverage":
+        return _coverage(args.document)
     data = render(live_document())
     if args.command == "write":
         SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)

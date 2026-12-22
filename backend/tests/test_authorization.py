@@ -153,6 +153,10 @@ RECOVERY_APPROVAL = {("POST", "/api/auth/webauthn/recovery-requests/{request_id}
 # Stage 4b: the Organisation Admin may delegate admin (appoint a TENANT_SECURITY_ADMIN); which roles it may then
 # actually assign is decided per role in app/iam.py and tested in tests/test_role_registry.py.
 ROLE_REGISTRY_MUTATIONS = {("POST", "/api/role-assignments"), ("POST", "/api/role-assignments/{assignment_id}/revoke")}
+# Migration 0024 (app/invitations.py): the role administrators invite people, proposing only roles they may assign; which
+# roles is decided per role as for the registry and tested in tests/test_org_invitations.py.
+INVITATION_MUTATIONS = {("POST", "/api/invitations"), ("POST", "/api/invitations/{invitation_id}/resend"),
+                        ("POST", "/api/invitations/{invitation_id}/revoke")}
 # The only state-changing routes each principal may reach; every other one must answer 403 and write nothing.
 # Assure Copilot: a read-only question answered under the caller's own 'read' permission; writes only its own turn record.
 COPILOT_TURN = {("POST", "/api/copilot/turns")}
@@ -162,7 +166,8 @@ ALLOWED = {
     "actor-audit": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/obligations/{lineage}/snapshots"),
                                        ("POST", "/api/controls/{ci_id}/evaluate"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/packages"), ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},
-    "authz-owner": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS,  # Organisation Admin
+    "authz-owner": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS
+                   | INVITATION_MUTATIONS,  # Organisation Admin
     "actor-admin": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},  # tenant PLATFORM_ADMIN
     "actor-content-analyst": CONTENT_AUTHOR_ROUTES | STEP_UP_SELF_SERVICE,
@@ -195,7 +200,9 @@ def test_every_state_changing_route_is_guarded_or_explicitly_public():
                                      "/api/auth/sso/{provider_id}/start", "/api/auth/sso/{provider_id}/callback",
                                      "/api/auth/sso/exchange",
                                      # an appointed Organisation Admin's emailed enrolment link (security review D1)
-                                     "/api/auth/admin-enrolment/confirm"}
+                                     "/api/auth/admin-enrolment/confirm",
+                                     # an invitee's emailed invitation link (migration 0024, app/invitations.py)
+                                     "/api/auth/invitations/lookup", "/api/auth/invitations/accept"}
     assert len(mutating_routes()) >= 60
 
 
