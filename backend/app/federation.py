@@ -52,7 +52,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
@@ -476,7 +476,9 @@ def _callback(provider_id: str, code: str | None, state: str | None, error: str 
             audit(db, action="auth.sso_failed", object_type="FederationFlow", object_id=flow.flow_id,
                   reason=f"{provider_id}: {r.code}")
         db.commit()
-    return back(handoff=handoff)
+    answer = back(handoff=handoff)
+    answer.headers["Cache-Control"] = "no-store"  # it carries the one-time handoff code: never cached
+    return answer
 
 
 @router.get("/sso/{provider_id}/callback")
@@ -494,7 +496,9 @@ def sso_callback_form(provider_id: str, code: str | None = Form(None, max_length
 
 
 @router.post("/sso/exchange")
-def sso_exchange(body: ExchangeIn, request: Request, db: Session = Depends(get_db)):
+def sso_exchange(body: ExchangeIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    # Every answer that succeeds hands over a secret (a session's bearer token, an onboarding token or a link
+    # ticket), so it is never cached (Cache-Control: no-store), as the password sign-in answer (app/auth.py login).
     ratelimit.check(request, "sso")
     now = datetime.now(timezone.utc)
     with capability(db, "auth"):
@@ -535,6 +539,7 @@ def sso_exchange(body: ExchangeIn, request: Request, db: Session = Depends(get_d
             if ident is not None:
                 ident.last_used_at = now
             out = start_session(db, actor, request, reason=f"federated sign-in ({flow.provider})")
+            response.headers["Cache-Control"] = "no-store"
             return {**out, "next": flow.next_path}
         if flow.outcome == "ONBOARDING":
             reg = db.get(AuthRegistration, flow.registration_id, with_for_update=True)
@@ -545,11 +550,13 @@ def sso_exchange(body: ExchangeIn, request: Request, db: Session = Depends(get_d
             audit(db, action="auth.onboarding_started", object_type="Registration", object_id=reg.registration_id,
                   reason=f"federated: {flow.provider}")
             db.commit()
+            response.headers["Cache-Control"] = "no-store"
             return out
         if flow.outcome == "LINK_REQUIRED":
             ticket = secrets.token_urlsafe(32)
             flow.link_ticket_hash = token_hash(ticket)
             db.commit()
+            response.headers["Cache-Control"] = "no-store"
             return {"link_required": True, "email": flow.identity_email, "provider": flow.provider,
                     "provider_label": label, "link_ticket": ticket}
         db.commit()

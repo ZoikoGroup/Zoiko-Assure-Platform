@@ -113,15 +113,16 @@ def outbox(limit: int = Query(100, ge=1), ctx: Ctx = Depends(authorize(*READ))):
     return [to_dict(e) for e in ctx.db.execute(q.order_by(OutboxEvent.record_seq.desc()).limit(limit)).scalars()]
 
 
+AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
+
+
 @router.get("/audit")
-def audit_log(limit: int = Query(100, ge=1), ctx: Ctx = Depends(authorize(*READ))):
-    """The organisation's latest audit records as a plain list, unchanged for existing consumers (no upper bound is
-    imposed here; a non-positive limit is refused). Paginated, filterable reading is GET /audit-events."""
+def audit_log(limit: int = Query(100, ge=1, le=AUDIT_PAGE_MAX), ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's latest audit records as a plain list, unchanged for existing consumers: 100 by default, at
+    most 200 (the maximum of every paginated list; a larger limit, zero or a negative one is refused with 422).
+    Paginated, filterable reading is GET /audit-events."""
     q = select(AuditEvent).where(AuditEvent.tenant_id == ctx.tenant).order_by(AuditEvent.record_seq.desc()).limit(limit)
     return [to_dict(e) for e in ctx.db.execute(q).scalars()]
-
-
-AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
 
 
 @router.get("/audit-events")

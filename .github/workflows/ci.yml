@@ -179,6 +179,12 @@ jobs:
           --allow-skip-reason PostgreSQL-only
           --summary-json "$RUNNER_TEMP/reports/backend-unit-summary.json"
 
+      # ZA-API-001 §29 breaking-change detection (T5-01): the app must still serve every route and field of the
+      # committed backend/openapi/openapi.json. Builds the document without a database; see tools/openapi_contract.py.
+      - name: API contract (no removed routes or fields)
+        if: ${{ !cancelled() }}
+        run: python tools/openapi_contract.py check
+
       - name: Upload test reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -522,7 +528,7 @@ jobs:
           --require test_enrolment_security=27
           --require test_removed_admin_access=1
           --require test_platform_registry_retry=22
-          --require test_admin_removal_suspension_concurrency=14
+          --require test_admin_removal_suspension_concurrency=16
           --require test_lock_order_concurrency=169
           --require test_account_email_lock_order=66
           --require test_organisation_status_sign_in_lock_order=24
@@ -537,6 +543,40 @@ jobs:
           --require test_creation_idempotency=48
           --require test_team_access_role_administration=18
           --require test_control_obligation_lookup=10
+          --require test_assurance_list_pagination=59
+          --require test_closed_period_assurance_gap=5
+          --require test_api=15
+          --require test_authorization=23
+          --require test_database_config=4
+          --require test_demo_mode=13
+          --require test_deploy_healthcheck=11
+          --require test_enrolment_cli=8
+          --require test_federated_sign_in=17
+          --require test_package_verifier=26
+          --require test_platform=6
+          --require test_platform_admin_security=26
+          --require test_self_registration=54
+          --require test_step_up_body_binding=9
+          --require test_super_admin_mfa_pause=8
+          --require test_openapi_contract=25
+          --require test_lock_order_registry=35
+          --require test_federated_token_no_store=14
+          --require test_audit_list_limit_cap=29
+          --require test_copilot=88
+          --require test_admin_api=5
+          --require test_groq_adapter=8
+          --require test_policy_gaps=37
+          --require test_wave1_boundary_and_ops=16
+          --require test_wave1_public_api=16
+          --require test_wave2_cli=1
+          --require test_wave2_source_governance=34
+          --require test_wave3_answers=69
+          --require test_wave4_handoff=30
+          --require test_wave5_drills=10
+          --require test_wave5_evidence=7
+          --require test_wave5_privacy=6
+          --require test_wave5_redteam=38
+          --require test_wave5_release_gate=7
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"

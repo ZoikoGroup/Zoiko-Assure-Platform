@@ -1,10 +1,17 @@
 """Assure Copilot V1 (signed-in, read-only, explain-and-navigate). Synthetic Customer Zero data only.
 Properties under test: off by default; same authority as the REST API; never writes or decides; refuses legal/write/exfil/injection
 (including obfuscated); verified claims only; fails closed; audits ids and hashes, never the question."""
+import functools
 import json
 import logging
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
 import pytest
+from fastapi import Depends, Query
 
 from conftest import H
 
@@ -285,6 +292,255 @@ def test_each_tool_applies_its_own_endpoints_requirement(client):
         assert e.value.status == 403
     finally:
         db.close()
+
+
+# ---- T2-13 gave the obligation, control and issue lists an opt-in page (limit/cursor); the tools keep reading the whole register ----
+PAGED_LISTS = {"obligations": ("/api/obligations", "revision_id"), "controls": ("/api/controls", "control_implementation_id"),
+               "issues": ("/api/issues", "issue_id")}
+
+
+@pytest.fixture()
+def fresh_registry(monkeypatch):
+    """An empty tool registry, so tools.load() resolves and validates every tool again in this test. The registry lives for
+    the process: without this, whichever earlier test loaded it first would decide the outcome of these tests."""
+    from app.copilot import tools
+    monkeypatch.setattr(tools, "TOOLS", {})
+    return tools
+
+
+def test_paginated_list_tools_pin_limit_and_cursor_to_the_unpaged_register(fresh_registry):
+    import inspect
+    loaded = fresh_registry.load()               # an unpinned parameter fails this load ("unpinned parameters")
+    assert set(loaded) == set(fresh_registry.WRAPPED.values())
+    for name, t in loaded.items():
+        assert set(t.kwargs) == set(inspect.signature(t.endpoint).parameters) - {"ctx"}, name   # every parameter, nothing else
+        assert t.kwargs == ({"limit": None, "cursor": None} if name in PAGED_LISTS else {}), name
+
+
+def test_paginated_list_tools_read_the_same_records_as_the_unpaged_rest_endpoint(client, fresh_registry):
+    db, ctx = _ctx_for("actor-cco")
+    try:
+        for name, (rest, key) in PAGED_LISTS.items():
+            got = fresh_registry.invoke(ctx, name)
+            served = client.get(rest, headers=H("actor-cco")).json()
+            assert isinstance(got, list) and isinstance(served, list), name   # a page would be an object with items and next_cursor
+            assert got and [r[key] for r in got] == [r[key] for r in served], name   # same records, same order
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("question,tool", [("Show control status", "controls"), ("What open issues do we have?", "issues"),
+                                           ("Which obligations are not proven?", "dashboard")])
+def test_the_first_turn_after_a_fresh_load_is_answered(client, fresh_registry, question, tool):
+    """The registry is loaded by the first tool call in a process. While a list parameter was unpinned that load failed,
+    and the first question of every process was answered 'unavailable', whichever tool it needed."""
+    b = ask(client, "actor-cco", question).json()
+    assert b["answer_kind"] == "answer" and tool in b["tools_used"] and "tool_error" not in b["policy_flags"], b
+
+
+# ---- tools.load() publishes the registry only once every tool has passed ------------------------------------------------------
+# A failed load used to leave the whole registry behind, and the next call returned it unchecked: tools that had failed, or
+# had never been checked, then ran. Each test starts from an empty registry and changes routes or pins in memory only.
+def _route(path):
+    from app.main import ROUTERS
+    return next(r for rt in ROUTERS for r in rt.routes if getattr(r, "path", None) == path and "GET" in r.methods)
+
+
+def _guard_with(req):
+    """A route guard carrying `req`, shaped like authorize()'s guard (all that the registry and invoke() read from it)."""
+    def guard():
+        return None
+    guard.za_requirement, guard.za_entity = req, None
+    return guard
+
+
+def _unsuitable_endpoint(case, ran):
+    """A read endpoint whose guard no Copilot tool may have; it records any call."""
+    from app.security import Ctx, Requirement
+    reqs = {"self_service": Requirement(permissions=(), self_service=True),
+            "step_up": Requirement(permissions=("read",), step_up=True, step_up_action="COPILOT_PROBE"),
+            "platform": Requirement(permissions=("read",), platform=True),
+            "no_permissions": Requirement(permissions=())}
+    if case == "no_guard":
+        def endpoint(ctx=None):
+            ran.append(case)
+            return []
+    else:
+        def endpoint(ctx: Ctx = Depends(_guard_with(reqs[case]))):
+            ran.append(case)
+            return []
+    return endpoint
+
+
+def _spy(fn, name, ran):
+    @functools.wraps(fn)                     # same signature and guard, so the registry checks it like the real endpoint
+    def spy(*a, **k):
+        ran.append(name)
+        return fn(*a, **k)
+    return spy
+
+
+def test_a_successful_load_publishes_all_eight_tools_once(fresh_registry, monkeypatch):
+    real, checked = fresh_registry._validate, []
+    monkeypatch.setattr(fresh_registry, "_validate", lambda t: (checked.append(t.name), real(t)))
+    first = fresh_registry.load()
+    assert len(first) == 8 and set(first) == set(fresh_registry.WRAPPED.values()) and sorted(checked) == sorted(first)
+    checked.clear()
+    assert fresh_registry.load() is first and checked == []          # built and checked once, then reused as it is
+
+
+def test_a_failed_load_publishes_nothing_and_fails_on_every_call(fresh_registry, monkeypatch):
+    monkeypatch.setattr(fresh_registry, "PINNED", {})                 # as before the T2-13 pins: limit and cursor unpinned
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match=r"unpinned parameters \['limit', 'cursor'\]"):
+            fresh_registry.load()
+        assert fresh_registry.TOOLS == {}
+
+
+def test_no_tool_runs_after_a_failed_load(client, fresh_registry, monkeypatch):
+    ran, pins = [], fresh_registry.PINNED
+    for path, name in fresh_registry.WRAPPED.items():
+        route = _route(path)
+        monkeypatch.setattr(route, "endpoint", _spy(route.endpoint, name, ran))
+    monkeypatch.setattr(fresh_registry, "PINNED", {})
+    db, ctx = _ctx_for("actor-cco")
+    try:
+        for name in fresh_registry.WRAPPED.values():                 # valid tools included: nothing is published
+            with pytest.raises(RuntimeError, match="unpinned"):
+                fresh_registry.invoke(ctx, name)
+        assert ran == []
+        monkeypatch.setattr(fresh_registry, "PINNED", pins)          # corrected: the next call loads and the tool runs
+        assert isinstance(fresh_registry.invoke(ctx, "controls"), list) and ran == ["controls"]
+    finally:
+        db.close()
+
+
+def test_an_unpinned_parameter_is_refused_on_every_call_and_never_reaches_the_endpoint(client, fresh_registry, monkeypatch):
+    from app.security import DOSSIER_READ, Ctx, authorize
+    seen = []
+
+    def evidence(limit: int = Query(100), ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+        seen.append(limit)                   # called directly, `limit` would be the Query(100) marker object, not 100
+        return []
+
+    monkeypatch.setattr(_route("/evidence"), "endpoint", evidence)
+    db, ctx = _ctx_for("actor-cco")
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=r"tool evidence: unpinned parameters \['limit'\]"):
+                fresh_registry.invoke(ctx, "evidence")
+    finally:
+        db.close()
+    assert seen == [] and fresh_registry.TOOLS == {}
+
+
+@pytest.mark.parametrize("case,refusal", [("self_service", "not suitable"), ("step_up", "not suitable"),
+                                          ("platform", "not suitable"), ("no_permissions", "not suitable"),
+                                          ("no_guard", r"no authorize\(\) guard")])
+def test_an_unsuitable_route_is_refused_on_every_call_and_never_runs(client, fresh_registry, monkeypatch, case, refusal):
+    ran = []
+    monkeypatch.setattr(_route("/evidence-conflicts"), "endpoint", _unsuitable_endpoint(case, ran))
+    db, ctx = _ctx_for("actor-cco")
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=refusal):
+                fresh_registry.invoke(ctx, "evidence_conflicts")
+    finally:
+        db.close()
+    assert ran == [] and fresh_registry.TOOLS == {}
+
+
+@pytest.mark.parametrize("case", ["step_up", "platform", "no_permissions", "no_guard"])
+def test_invoke_still_applies_the_routes_own_guard_on_every_call(client, monkeypatch, case):
+    """Independent of the registry checks: even a registry that held such a tool could not run it."""
+    from app.copilot import tools
+    ran = []
+    monkeypatch.setattr(tools, "TOOLS", {"probe": tools.Tool("probe", "GET", "/api/probe", _unsuitable_endpoint(case, ran))})
+    db, ctx = _ctx_for("actor-cco")
+    try:
+        if case == "no_guard":
+            with pytest.raises(RuntimeError, match=r"no authorize\(\) guard"):
+                tools.invoke(ctx, "probe")
+        else:
+            with pytest.raises(tools.ToolDenied) as e:
+                tools.invoke(ctx, "probe")
+            assert e.value.status == 403
+    finally:
+        db.rollback()
+        db.close()
+    assert ran == []
+
+
+def _two_callers(registry, monkeypatch, slow_attr, block_at):
+    """Caller A is held inside load() at its `block_at`-th call of `slow_attr`, while caller B calls load(). Returns whether
+    B was still waiting half a second later, and what each caller got. B can only finish early if it was handed a registry
+    that A had not finished building or checking."""
+    started, release, calls, got = threading.Event(), threading.Event(), [0], {}
+    real = getattr(registry, slow_attr)
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        calls[0] += 1
+        if calls[0] == block_at:
+            started.set()
+            release.wait(10)
+        return out
+
+    monkeypatch.setattr(registry, slow_attr, slow)
+
+    def call(who):
+        try:
+            got[who] = sorted(registry.load())
+        except RuntimeError as e:
+            got[who] = f"RuntimeError: {e}"
+
+    a = threading.Thread(target=call, args=("a",))
+    a.start()
+    assert started.wait(10)
+    b = threading.Thread(target=call, args=("b",))
+    b.start()
+    b.join(0.5)
+    b_waited = b.is_alive()
+    release.set()
+    a.join(10)
+    b.join(10)
+    return b_waited, got
+
+
+def test_a_concurrent_caller_waits_for_the_checked_registry(fresh_registry, monkeypatch):
+    b_waited, got = _two_callers(fresh_registry, monkeypatch, "_validate", block_at=1)
+    assert b_waited and got["a"] == got["b"] == sorted(fresh_registry.WRAPPED.values())
+
+
+def test_a_concurrent_caller_never_sees_a_partly_built_registry(fresh_registry, monkeypatch):
+    b_waited, got = _two_callers(fresh_registry, monkeypatch, "Tool", block_at=2)   # A holds after building one tool
+    assert b_waited and got["b"] == sorted(fresh_registry.WRAPPED.values())
+
+
+def test_a_concurrent_caller_gets_the_failure_not_an_unchecked_registry(fresh_registry, monkeypatch):
+    monkeypatch.setattr(fresh_registry, "PINNED", {})
+    b_waited, got = _two_callers(fresh_registry, monkeypatch, "_validate", block_at=1)
+    assert b_waited and all(str(got[w]).startswith("RuntimeError") for w in "ab") and fresh_registry.TOOLS == {}
+
+
+def test_a_new_process_refuses_an_invalid_registry_on_every_call_and_loads_once_corrected(tmp_path):
+    """The real per-process state, with no test before it: the first calls in a new process, then the corrected one."""
+    code = ("from app.copilot import tools\n"
+            "pins, tools.PINNED, out = tools.PINNED, {}, []\n"
+            "for _ in range(2):\n"
+            "    try:\n"
+            "        tools.load()\n"
+            "        out.append('loaded')\n"
+            "    except RuntimeError:\n"
+            "        out.append('refused')\n"
+            "    out.append(len(tools.TOOLS))\n"
+            "tools.PINNED = pins\n"
+            "out.append(len(tools.load()))\n"
+            "print(out)\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
+                       env={**os.environ, "ZA_DATA_DIR": str(tmp_path)}, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.stdout.strip().splitlines()[-1] == "['refused', 0, 'refused', 0, 8]"
 
 
 def test_unsupported_claims_never_reach_the_answer(client, monkeypatch):

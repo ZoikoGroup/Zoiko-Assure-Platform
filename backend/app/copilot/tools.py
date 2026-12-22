@@ -1,10 +1,12 @@
 """Fixed read-tool registry. A tool is nothing but an existing platform READ endpoint function, invoked in-process with the
 caller's own Ctx after the SAME authorization decision the route would make (`ctx.check(requirement, entity, params)`),
 so RBAC, entity scope, tenant RLS and refusal auditing are identical to the REST API. The model/planner cannot name
-anything outside this table, and import-time + test checks keep each tool pinned to a GET endpoint with a declared guard."""
+anything outside this table, and the checks in load() (on first use) + tests keep each tool pinned to a GET endpoint with a
+declared guard."""
 from __future__ import annotations
 
 import inspect
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -47,24 +49,39 @@ def _validate(t: Tool) -> None:
 # name -> the platform READ route it wraps. Resolved from the real route table, so a rename or a removed guard fails loudly.
 WRAPPED = {"/dashboard": "dashboard", "/dashboard/attention": "attention", "/obligations": "obligations", "/controls": "controls",
            "/issues": "issues", "/evidence": "evidence", "/fact-requests": "fact_requests", "/evidence-conflicts": "evidence_conflicts"}
+# The pinned value of every non-ctx parameter, per tool (checked by _validate). T2-13 gave these three lists an opt-in page:
+# limit and cursor both None is the unpaged register they answered before, so each tool reads exactly what it read then.
+PINNED = {"obligations": {"limit": None, "cursor": None}, "controls": {"limit": None, "cursor": None},
+          "issues": {"limit": None, "cursor": None}}
 TOOLS: dict[str, Tool] = {}
+_LOAD_LOCK = threading.Lock()
 
 
 def load() -> dict[str, Tool]:
-    if TOOLS:
+    """The registry: built and checked on first use, and published only once every tool has passed. A failure publishes
+    nothing, so it is raised again on every call instead of leaving unchecked tools behind, and the lock means no caller
+    is handed a registry that is still being built or checked."""
+    global TOOLS
+    published = TOOLS
+    if published:
+        return published
+    with _LOAD_LOCK:
+        if TOOLS:                                       # published by another caller while this one waited
+            return TOOLS
+        from ..main import ROUTERS
+        found: dict[str, Tool] = {}
+        for rt in ROUTERS:
+            for r in rt.routes:
+                if getattr(r, "path", None) in WRAPPED and "GET" in r.methods:
+                    name = WRAPPED[r.path]
+                    found[name] = Tool(name, "GET", "/api" + r.path, r.endpoint, dict(PINNED.get(name, {})))
+        missing = set(WRAPPED.values()) - set(found)
+        if missing:
+            raise RuntimeError(f"copilot tools not found in the route table: {sorted(missing)}")
+        for t in found.values():
+            _validate(t)
+        TOOLS = found                                   # publish: only a registry in which every tool passed
         return TOOLS
-    from ..main import ROUTERS
-    for rt in ROUTERS:
-        for r in rt.routes:
-            if getattr(r, "path", None) in WRAPPED and "GET" in r.methods:
-                TOOLS[WRAPPED[r.path]] = Tool(WRAPPED[r.path], "GET", "/api" + r.path, r.endpoint)
-    missing = set(WRAPPED.values()) - set(TOOLS)
-    if missing:
-        TOOLS.clear()
-        raise RuntimeError(f"copilot tools not found in the route table: {sorted(missing)}")
-    for t in TOOLS.values():
-        _validate(t)
-    return TOOLS
 
 
 class ToolDenied(Exception):
