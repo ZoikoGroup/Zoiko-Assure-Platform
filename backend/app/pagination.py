@@ -59,10 +59,17 @@ def query_fingerprint(query: dict[str, Any]) -> str:
     return hashlib.sha256(canon.encode()).hexdigest()[:32]
 
 
-def encode_cursor(*, scope: str, query: str, position: list, watermark: int, now: float | None = None) -> str:
-    body = json.dumps({"v": CURSOR_VERSION, "s": scope, "q": query, "p": position, "w": watermark,
-                       "e": int((now if now is not None else time.time()) + CURSOR_TTL_SECONDS)},
-                      sort_keys=True, separators=(",", ":")).encode()
+def encode_cursor(*, scope: str, query: str, position: list, watermark: int, now: float | None = None,
+                  context: dict | None = None) -> str:
+    """``context``: any other part of the temporal query context the first page pinned besides the record watermark
+    (e.g. the valid-time instant a derived state was computed for), signed with the rest and returned by decode_cursor,
+    so later pages reuse it instead of the time they are read at (API-REQ-012, TIM-REQ-018). Left out, the cursor body
+    is exactly what it was before the field existed."""
+    fields = {"v": CURSOR_VERSION, "s": scope, "q": query, "p": position, "w": watermark,
+              "e": int((now if now is not None else time.time()) + CURSOR_TTL_SECONDS)}
+    if context is not None:
+        fields["c"] = context
+    body = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
     return _b64(body) + "." + _b64(hmac.new(_key(), body, hashlib.sha256).digest())
 
 
@@ -90,7 +97,20 @@ def decode_cursor(token: str, *, scope: str, query: str, now: float | None = Non
         raise _invalid("The cursor belongs to a different filter or sort. Start again from the first page.")
     if int(data.get("e", 0)) <= (now if now is not None else time.time()):
         raise _invalid("The cursor has expired. Start again from the first page.", "cursor_expired")
-    return {"position": data["p"], "watermark": int(data["w"])}
+    return {"position": data["p"], "watermark": int(data["w"]), "context": data.get("c")}
+
+
+def position(cursor: dict, *types) -> tuple:
+    """A decoded cursor's sort position as exactly ``len(types)`` values, each converted by its type (a callable such as
+    int or str); 400 invalid_cursor if it has another shape. The position is signed, so this guards against a cursor of
+    another layout (a different endpoint version), never against a forged one."""
+    p = cursor.get("position")
+    if not isinstance(p, list) or len(p) != len(types):
+        raise _invalid("The cursor is not valid. Start again from the first page.")
+    try:
+        return tuple(t(v) for t, v in zip(types, p))
+    except (TypeError, ValueError):
+        raise _invalid("The cursor is not valid. Start again from the first page.") from None
 
 
 def page(items: list, *, next_cursor: str | None, watermark: dict, limit: int) -> dict:

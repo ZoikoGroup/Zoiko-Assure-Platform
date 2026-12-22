@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, ValidationError, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -782,7 +782,7 @@ def complete_registration(db: Session, reg: AuthRegistration, details: Organisat
 
 
 @router.post("/onboarding")
-def complete_onboarding(body: OnboardingIn, request: Request, db: Session = Depends(get_db)):
+def complete_onboarding(body: OnboardingIn, request: Request, response: Response, db: Session = Depends(get_db)):
     """Take a verified registration's organisation details, create its organisation (PENDING_REVIEW) and account
     (complete_registration) and sign it in: the session sees the review status only until the organisation is approved.
     Authorised by the one-time onboarding token alone (handed over only after the email was verified and the password
@@ -813,8 +813,11 @@ def complete_onboarding(body: OnboardingIn, request: Request, db: Session = Depe
                                           job_title=body.job_title)
         tok.used_at = now
         db.flush()
-        return start_session(db, actor, request,
-                             reason="first sign-in after self-service registration; organisation pending review")
+        out = start_session(db, actor, request,
+                            reason="first sign-in after self-service registration; organisation pending review")
+    # The answer carries the new session's bearer token: never cached, as the sign-in answer (app/auth.py login).
+    response.headers["Cache-Control"] = "no-store"
+    return out
 
 
 @router.post("/password-reset/request", status_code=202)

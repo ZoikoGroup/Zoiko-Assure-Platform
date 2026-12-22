@@ -2,7 +2,7 @@
 
 import Link, { useLinkStatus } from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Bell, Building, ChevronDown, Loader2, LogOut, Menu, Palette, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, UserCog } from "lucide-react";
 import { api, errText } from "@/lib/api";
@@ -27,9 +27,9 @@ import {
 const initials = (n?: string) => (n ?? "?").replace(/\(.*\)/, "").trim().split(/\s+/).slice(0, 2).map((x) => x[0]).join("").toUpperCase();
 const shortName = (n?: string) => (n ?? "").replace(/\s*\(.*\)/, "");
 
-/** Open work for the alerts menu, and the entity count for the organisation sidebar's scope (null: not readable by
- *  this person's roles). */
-type OpenWork = { issues: number; facts: number; entities: number | null };
+/** Open work for the alerts menu. The organisation sidebar's entity count is held apart from it (Frame), so each is
+ *  shown as soon as its own read answers. */
+type OpenWork = { issues: number; facts: number };
 
 /** Whether the shell's own background reads (record watermark, alert counts, entity scope) will be served to someone
  *  with `permissions`. Generated from the backend guards (lib/screen-access.json `shell`): a read that would be refused
@@ -67,6 +67,9 @@ function Frame({ children }: { children: React.ReactNode }) {
   const [mobile, setMobile] = useState(false);
   const [synthetic, setSynthetic] = useState(false);
   const [work, setWork] = useState<OpenWork | null>(null);
+  // The legal-entity count for the organisation sidebar's scope: undefined until read, null when this person's roles do
+  // not read the organisation record.
+  const [entities, setEntities] = useState<number | null | undefined>(undefined);
   const { title } = usePageTitle();
   // A new page fades in place (no remount, so nothing about the page's own state changes).
   const mainRef = useRef<HTMLElement>(null);
@@ -84,17 +87,27 @@ function Frame({ children }: { children: React.ReactNode }) {
   useEffect(() => { try { setCollapsed(localStorage.getItem("za-nav-collapsed") === "1"); } catch {} }, []);
   const toggle = () => { const v = !collapsed; setCollapsed(v); try { localStorage.setItem("za-nav-collapsed", v ? "1" : "0"); } catch {} };
   useEffect(() => setMobile(false), [path]);
-  useEffect(() => {
-    setWork(null);
+  // A layout effect, so that these two reads are sent before the page's own (useApi reads start in passive effects),
+  // which would otherwise queue ahead of them for the browser's few connections to the API. It sets no state while it
+  // runs: a state update from a layout effect makes React run every pending page effect at once, before the sidebar is
+  // painted. The counts are cleared instead when the account changes or signs out (the cleanup below).
+  useLayoutEffect(() => {
     if (!me?.tenant_id || !mayRead(SHELL.attention, me.permissions)) return;
     // Only the two counts (/dashboard/attention), not the full /dashboard aggregation: this runs on every full page
     // load. The organisation sidebar's entity count comes from the organisation record, the same legal entities.
+    // Each is shown as soon as its own read answers, neither waiting for the other; one that fails leaves its own
+    // display as it was (no counts, or the entity scope still loading).
     let current = true;  // counts that arrive after the account changed (a sign-out, another tab) belong to the earlier one
-    const entities = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
-    Promise.all([api("/dashboard/attention"), entities])
-      .then(([a, t]) => { if (current) setWork({ issues: a.open_issues, facts: a.open_fact_requests, entities: t ? t.entities.length : null }); })
+    const tenant = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
+    api("/dashboard/attention")
+      .then((a) => { if (current) setWork({ issues: a.open_issues, facts: a.open_fact_requests }); })
       .catch(() => {});
-    return () => { current = false; };
+    tenant
+      .then((t) => { if (current) setEntities(t ? t.entities.length : null); })
+      .catch(() => {});
+    // Leaving this account (a sign-out, another tab's sign-in, its access read again): its counts are cleared, and
+    // answers still on the way are dropped.
+    return () => { current = false; setWork(null); setEntities(undefined); };
   }, [me]);
 
   // The public account pages (sign-in, registration, verification, onboarding, password reset: lib/authFlow.ts) have no
@@ -147,12 +160,12 @@ function Frame({ children }: { children: React.ReactNode }) {
         <aside aria-label="Primary navigation" data-theme={org ? "light" : undefined}
           className={`fixed inset-y-0 left-0 z-30 hidden flex-col border-r transition-[width] duration-200 ease-standard lg:flex
             ${org ? "border-navy-950 bg-navy-900 dark:border-white/[0.06] dark:bg-navy-950" : "border-slate-200 bg-white"} ${collapsed ? "w-16" : org ? "w-[240px]" : "w-[232px]"}`}>
-          {org ? <OrgSidebar narrow={collapsed} path={path} onToggle={toggle} entities={work?.entities} />
+          {org ? <OrgSidebar narrow={collapsed} path={path} onToggle={toggle} entities={entities} />
             : <SidebarBody narrow={collapsed} path={path} onToggle={toggle} />}
         </aside>
         <Drawer open={mobile} onClose={() => setMobile(false)} title="Navigation" side="left" width="max-w-[272px]">
           <div data-theme={org ? "light" : undefined} className={`-m-4 flex h-[calc(100vh-49px)] flex-col ${org ? "bg-navy-900 dark:bg-navy-950" : ""}`}>
-            {org ? <OrgSidebar narrow={false} path={path} entities={work?.entities} /> : <SidebarBody narrow={false} path={path} showContext />}
+            {org ? <OrgSidebar narrow={false} path={path} entities={entities} /> : <SidebarBody narrow={false} path={path} showContext />}
           </div>
         </Drawer>
         <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ease-standard ${collapsed ? "lg:pl-16" : org ? "lg:pl-[240px]" : "lg:pl-[232px]"}`}>
