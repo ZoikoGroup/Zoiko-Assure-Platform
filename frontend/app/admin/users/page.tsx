@@ -18,6 +18,10 @@ import {
   Badge, Card, Drawer, ErrorBox, ErrorState, Field, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, SearchInput, Select, Table,
   useAction, useToast,
 } from "@/components/ui";
+import {
+  canManage, deliveryText, inviteBody, inviteProblem, newRoleDraft, STATUS_TEXT as INVITATION_STATUS_TEXT, validityText,
+  type Invitation, type InvitationOptions, type InviteDraft, type RoleDraft, type ScopeType,
+} from "@/lib/invitations";
 import { AccountStatusBadge } from "@/components/AccountStatus";
 import { PlatformUsers } from "@/components/PlatformUsers";
 import { YourAccess } from "@/components/your-access/YourAccess";
@@ -74,6 +78,11 @@ function TeamAndAccess() {
   const { me } = useAuth();
   const tenant = personaOf(me) === "tenant";
   const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
+  // Organisation role administrators invite people (backend app/invitations.py; the server decides which roles each may
+  // propose). Bumped after an invitation is sent, so the pending list is read again.
+  const canInvite = tenant && holds(PANELS.invitations.perms, me?.permissions);
+  const [inviting, setInviting] = useState(false);
+  const [sent, setSent] = useState(0);
   return (
     <>
       {/* Organisation users' sidebar calls this screen Team & Access; content staff's calls it Users & Roles. */}
@@ -84,10 +93,12 @@ function TeamAndAccess() {
       <div className="space-y-4">
         <YourAccess onRefreshed={sessions.reload} />
         <YourSessions sessions={sessions} />
-        {holds(PANELS.directory.perms, me?.permissions) && <Directory />}
+        {holds(PANELS.directory.perms, me?.permissions) && <Directory onInvite={canInvite ? () => setInviting(true) : undefined} />}
+        {canInvite && <Invitations version={sent} />}
+        {inviting && <InviteMember onClose={() => setInviting(false)} onSent={() => setSent((n) => n + 1)} />}
         <Notice>
           {tenant
-            ? "Organisation Admins are appointed by the Zoiko Super Admin; security administrators by an Organisation Admin; every other role by a security administrator, at organisation or legal-entity scope. To manage someone's roles or account, open Manage access on their row. Adding new people (invitations, enterprise sign-in and SCIM provisioning, ZA-IAM-001 §03–§04) is not available yet."
+            ? "Organisation Admins are appointed by the Zoiko Super Admin; security administrators are invited or appointed by an Organisation Admin; every other role by a security administrator, at organisation or legal-entity scope. To manage someone's roles or account, open Manage access on their row. People are added by invitation: an invitation link works once and expires after 24 hours, and someone who already has a Zoiko Assure account can't accept one. Enterprise sign-in and SCIM provisioning (ZA-IAM-001 §03–§04) are not available yet."
             : "Zoiko platform roles are granted only by the one-time server bootstrap, never through this screen (WF-IAM-01: no “make super admin” button)."}
         </Notice>
       </div>
@@ -95,7 +106,7 @@ function TeamAndAccess() {
   );
 }
 
-function Directory() {
+function Directory({ onInvite }: { onInvite?: () => void }) {
   const { me } = useAuth();
   const tenant = personaOf(me) === "tenant";
   const [text, setText] = useState("");
@@ -119,7 +130,8 @@ function Directory() {
   const filtered = !!(q || type || role || status);
   return (
     <Card title={tenant ? `People and agents in ${me?.tenant_name ?? "your organisation"}` : "Zoiko staff accounts"}
-      subtitle="Only HUMAN and EXTERNAL_AUDITOR actors can sign in. Agents and services act only through the authority granted to them.">
+      subtitle="Only HUMAN and EXTERNAL_AUDITOR actors can sign in. Agents and services act only through the authority granted to them."
+      actions={onInvite && <button type="button" className="btn-primary" onClick={onInvite}>Invite member</button>}>
       <form className="mb-3 flex flex-wrap items-end gap-2" role="search" aria-label="Filter the directory"
         onSubmit={(e) => { e.preventDefault(); setQ(text.trim()); }}>
         <SearchInput aria-label="Name or email" placeholder="Name or email" maxLength={100} value={text} onChange={(e) => setText(e.target.value)}
@@ -648,5 +660,239 @@ function AccountStatusChange({ actor, current, onClose, onDone, onStale }: {
         })}>{a.busy ? (deactivating ? "Deactivating…" : "Reactivating…") : (deactivating ? "Deactivate account" : "Reactivate account")}</button>
       </div>
     </Modal>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------- invitations (0024) */
+
+/** An invitation refusal in the server's own plain words (backend app/invitations.py writes them for people: a pending
+ *  invitation, an existing member, email not available); any other error as lib/errors.ts words it. */
+const invitationError = (e: unknown): unknown => {
+  const d = e instanceof ApiError ? (e.detail as { message?: unknown } | null) : null;
+  return e instanceof ApiError && d && typeof d === "object" && typeof d.message === "string"
+    ? new ApiError(e.status, d.message, e.reference, e.method) : e;
+};
+const INVITATION_VIEWS = [
+  { value: "OPEN", label: "Open (pending or expired)" }, { value: "ACCEPTED", label: "Accepted" },
+  { value: "REVOKED", label: "Withdrawn" }, { value: "ALL", label: "All invitations" },
+];
+const INVITATION_TONE: Record<string, "info" | "warn" | "good" | "neutral"> = {
+  PENDING: "info", EXPIRED: "warn", ACCEPTED: "good", REVOKED: "neutral",
+};
+
+/** The organisation's invitations (GET /invitations): who was invited, the roles proposed, by whom, until when; resend a
+ *  new link (earlier links stop working) or withdraw one, where the administrator may (lib/invitations.ts canManage;
+ *  the server decides again). */
+function Invitations({ version }: { version: number }) {
+  const [view, setView] = useState("OPEN");
+  const [local, setLocal] = useState(0);
+  const list = useApi<Invitation[]>(`/invitations?status=${view}`, [version, local]);
+  const options = useApi<InvitationOptions>("/invitations/options");
+  const grantable = (options.data?.roles ?? []).map((r) => r.role_code);
+  const [withdraw, setWithdraw] = useState<Invitation | null>(null);
+  const resend = useAction();
+  const toast = useToast();
+  const reload = () => setLocal((n) => n + 1);
+  const scope = (r: Invitation["roles"][number]) => r.scope_type === "LEGAL_ENTITY" ? (r.entity_name ?? "One legal entity") : "Whole organisation";
+  return (
+    <Card title="Invitations" subtitle="People invited to join the organisation. A link works once and expires; acceptance grants only the roles the inviter can still grant then."
+      actions={<div className="w-full sm:w-56"><Select aria-label="Which invitations" value={view} onChange={(e) => setView(e.target.value)} options={INVITATION_VIEWS} /></div>}>
+      <ErrorBox error={invitationError(list.error ?? resend.error)} />
+      <Table head={["Person", "Proposed roles", { label: "Invited", className: WIDE }, "Status", ""]} empty={list.data?.length === 0}
+        loading={list.loading && !list.data}
+        emptyTitle={view === "OPEN" ? "No open invitations" : "No invitations here"}
+        emptyDescription={view === "OPEN" ? "Use Invite member to invite someone to the organisation." : "Choose another view to see the rest."}>
+        {list.data?.map((inv) => {
+          const manageable = canManage(inv, grantable);
+          return (
+            <tr key={inv.invitation_id} className="align-top">
+              <td className="td"><div className="font-medium text-slate-900">{inv.display_name}</div>
+                <div className="mono text-[11px] text-slate-500 [overflow-wrap:anywhere]">{inv.email}</div></td>
+              <td className="td text-[13px]">
+                {inv.roles.length === 0 ? <span className="text-slate-500">None (roles assigned after joining)</span> : inv.roles.map((r, i) => (
+                  <div key={`${r.role_code}-${i}`}>{roleLabel(r.role_code)} <span className="text-[11px] text-slate-500">· {scope(r)}</span>
+                    <div className="text-[11px] text-slate-500">{validityText(r, (v) => fmtDate(v, true))}</div></div>
+                ))}
+              </td>
+              <td className={`td text-xs text-slate-600 ${WIDE}`}>
+                {inv.invited_by_name ?? inv.invited_by} · {fmtDate(inv.created_at, true)}
+                {inv.send_count > 1 && <div>Resent {inv.send_count - 1}× · last by {inv.last_sent_by_name ?? inv.last_sent_by}</div>}
+                <div className="mt-1 text-slate-500">{inv.reason}</div>
+              </td>
+              <td className="td text-xs">
+                <Badge code={inv.status} label={INVITATION_STATUS_TEXT[inv.status]} tone={INVITATION_TONE[inv.status]} />
+                {(inv.status === "PENDING" || inv.status === "EXPIRED") && (
+                  <div className="mt-1 text-[11px] text-slate-500">{inv.status === "EXPIRED" ? "Expired" : "Expires"} {fmtDate(inv.expires_at, true)}</div>
+                )}
+                {inv.status === "ACCEPTED" && <div className="mt-1 text-[11px] text-slate-500">{fmtDate(inv.accepted_at, true)}</div>}
+                {inv.status === "REVOKED" && (
+                  <div className="mt-1 text-[11px] text-slate-500">By {inv.revoked_by_name ?? inv.revoked_by} · {fmtDate(inv.revoked_at, true)}{inv.revoke_reason ? `: ${inv.revoke_reason}` : ""}</div>
+                )}
+              </td>
+              <td className="td text-right">
+                {manageable && (
+                  <div className="flex flex-col items-end gap-1 sm:flex-row sm:justify-end">
+                    <button type="button" className="btn-ghost" disabled={resend.busy} aria-label={`Resend the invitation to ${inv.display_name}`}
+                      onClick={() => resend.run(async () => {
+                        try {
+                          const r = await api<Invitation>(`/invitations/${encodeURIComponent(inv.invitation_id)}/resend`, { method: "POST", json: {} });
+                          toast(`New link sent to ${inv.email}. ${deliveryText(r.delivery)}`, "good");
+                        } finally {
+                          reload();
+                        }
+                      })}>Resend</button>
+                    <button type="button" className="btn-ghost" aria-label={`Withdraw the invitation to ${inv.display_name}`} onClick={() => setWithdraw(inv)}>Withdraw</button>
+                  </div>
+                )}
+              </td>
+            </tr>
+          );
+        })}
+      </Table>
+      {withdraw && <WithdrawInvitation invitation={withdraw} onClose={() => setWithdraw(null)} onDone={reload} />}
+    </Card>
+  );
+}
+
+/** Confirmation before an invitation is withdrawn (POST /invitations/{id}/revoke {reason}): its link stops working. */
+function WithdrawInvitation({ invitation, onClose, onDone }: { invitation: Invitation; onClose: () => void; onDone: () => void }) {
+  const [reason, setReason] = useState("");
+  const a = useAction();
+  const toast = useToast();
+  return (
+    <Modal open onClose={onClose} title={`Withdraw the invitation to ${invitation.display_name}?`} size="sm" busy={a.busy}>
+      <ErrorBox error={invitationError(a.error)} />
+      <p className="mb-3 text-[13px] text-slate-600">The invitation link stops working at once. Nothing was granted by it; you can invite {invitation.email} again later.</p>
+      <ReasonField id="withdraw-reason" value={reason} onChange={setReason} />
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" className="btn-ghost" disabled={a.busy} onClick={onClose}>Cancel</button>
+        <button type="button" className="btn-danger" disabled={!!reasonProblem(reason) || a.busy} onClick={() => a.run(async () => {
+          try {
+            await api(`/invitations/${encodeURIComponent(invitation.invitation_id)}/revoke`, { method: "POST", json: { reason: reason.trim() } });
+          } catch (e) {
+            if (stale(e)) onDone();
+            throw e;
+          }
+          toast("Invitation withdrawn", "good");
+          onDone();
+          onClose();
+        })}>{a.busy ? "Withdrawing…" : "Withdraw invitation"}</button>
+      </div>
+    </Modal>
+  );
+}
+
+/** The invitation drawer (POST /invitations): name, work email, principal type (people only), the roles to propose
+ *  (only those GET /invitations/options says the administrator may grant), each with its scope and validity, and the
+ *  reason. Says honestly how the email leaves this deployment (never that it was delivered). */
+function InviteMember({ onClose, onSent }: { onClose: () => void; onSent: () => void }) {
+  const options = useApi<InvitationOptions>("/invitations/options");
+  const [draft, setDraft] = useState<InviteDraft>({ display_name: "", email: "", principal_type: "HUMAN", roles: [], reason: "" });
+  const [attempted, setAttempted] = useState(false);
+  const a = useAction();
+  const toast = useToast();
+  const o = options.data;
+  const problem = inviteProblem(draft, o);
+  const set = (patch: Partial<InviteDraft>) => setDraft((d) => ({ ...d, ...patch }));
+  const setRole = (i: number, patch: Partial<RoleDraft>) => set({ roles: draft.roles.map((r, j) => (j === i ? { ...r, ...patch } : r)) });
+  const submit = () => {
+    setAttempted(true);
+    if (problem || !o?.email_available) return;
+    a.run(async () => {
+      const r = await api<Invitation>("/invitations", { method: "POST", json: inviteBody(draft) });
+      toast(`Invitation sent to ${r.email}. ${deliveryText(r.delivery)}`, "good");
+      onSent();
+      onClose();
+    });
+  };
+  return (
+    <Drawer open onClose={onClose} title="Invite a member" busy={a.busy}>
+      <form className="space-y-4" noValidate onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        <ErrorBox error={invitationError(a.error ?? options.error)} />
+        {options.loading && !o && <LoadingSkeleton rows={3} />}
+        {o && (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Full name" htmlFor="invite-name">
+                <input id="invite-name" className="input" autoComplete="off" maxLength={120} value={draft.display_name} onChange={(e) => set({ display_name: e.target.value })} />
+              </Field>
+              <Field label="Work email" htmlFor="invite-email">
+                <input id="invite-email" type="email" className="input" autoComplete="off" maxLength={200} value={draft.email} onChange={(e) => set({ email: e.target.value })} />
+              </Field>
+              <Field label="Principal type" htmlFor="invite-type" hint="Only people are invited. Auditors' engagements and service identities are set up separately.">
+                <Select id="invite-type" value={draft.principal_type} onChange={(e) => set({ principal_type: e.target.value })}
+                  options={o.principal_types.map((t) => ({ value: t, label: t === "HUMAN" ? "Person (HUMAN)" : t }))} />
+              </Field>
+            </div>
+
+            <section aria-labelledby="invite-roles">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 id="invite-roles" className="text-[13px] font-semibold text-slate-900">Proposed roles (optional)</h3>
+                <button type="button" className="btn-ghost" disabled={o.roles.length === 0 || draft.roles.length >= 20}
+                  title={o.roles.length === 0 ? "None of your roles can grant a role through an invitation" : undefined}
+                  onClick={() => set({ roles: [...draft.roles, newRoleDraft(o)] })}>Add role</button>
+              </div>
+              <p className="mb-2 text-[12px] text-slate-600">
+                {o.roles.length === 0 ? "You can invite people without roles; a security administrator assigns them afterwards."
+                  : `You can propose: ${o.roles.map((r) => roleLabel(r.role_code)).join(", ")}. They are granted when the invitation is accepted, if you can still grant them then.`}
+              </p>
+              {draft.roles.length === 0 && <p className="text-[13px] text-slate-500">No roles proposed: the person joins without access until a role is assigned.</p>}
+              <ul className="space-y-3">
+                {draft.roles.map((r, i) => {
+                  const rule = o.roles.find((x) => x.role_code === r.role_code);
+                  const scopes = rule?.scope_types ?? ["TENANT"];
+                  const id = `invite-role-${i}`;
+                  return (
+                    <li key={i} className="rounded-lg border border-slate-200 p-3">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <Field label="Role" htmlFor={`${id}-code`} className="sm:col-span-2" hint={rule ? `Grants: ${rule.permissions.map(permissionText).join("; ")}` : undefined}>
+                          <Select id={`${id}-code`} value={r.role_code} onChange={(e) => {
+                            const next = o.roles.find((x) => x.role_code === e.target.value);
+                            setRole(i, { role_code: e.target.value, scope_type: next && !next.scope_types.includes(r.scope_type) ? next.scope_types[0] : r.scope_type });
+                          }} options={o.roles.map((x) => ({ value: x.role_code, label: `${roleLabel(x.role_code)} (${x.role_code})` }))} />
+                        </Field>
+                        <Field label="Scope" htmlFor={`${id}-scope`}>
+                          <Select id={`${id}-scope`} value={r.scope_type} onChange={(e) => setRole(i, { scope_type: e.target.value as ScopeType })}
+                            options={scopes.map((s) => ({ value: s, label: s === "TENANT" ? "Whole organisation" : "One legal entity" }))} />
+                        </Field>
+                        {r.scope_type === "LEGAL_ENTITY" && (
+                          <Field label="Legal entity" htmlFor={`${id}-entity`}>
+                            <Select id={`${id}-entity`} value={r.scope_id} onChange={(e) => setRole(i, { scope_id: e.target.value })}
+                              options={o.entities.map((x) => ({ value: x.entity_id, label: `${x.legal_name} (${x.country})` }))} />
+                          </Field>
+                        )}
+                        <Field label="Valid from (optional; default on acceptance)" htmlFor={`${id}-from`}>
+                          <input id={`${id}-from`} type="datetime-local" className="input" value={r.valid_from} onChange={(e) => setRole(i, { valid_from: e.target.value })} />
+                        </Field>
+                        <Field label="Valid until (optional)" htmlFor={`${id}-to`}>
+                          <input id={`${id}-to`} type="datetime-local" className="input" value={r.valid_to} onChange={(e) => setRole(i, { valid_to: e.target.value })} />
+                        </Field>
+                      </div>
+                      <div className="mt-2 flex justify-end">
+                        <button type="button" className="btn-ghost" aria-label={`Remove ${roleLabel(r.role_code)}`}
+                          onClick={() => set({ roles: draft.roles.filter((_, j) => j !== i) })}>Remove</button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+
+            <ReasonField id="invite-reason" value={draft.reason} onChange={(v) => set({ reason: v })} />
+
+            <Notice tone={o.email_available ? "info" : "warn"}>
+              {o.email_available
+                ? `The invitation link is emailed to the address above. It works once and expires after ${o.lifetime_hours} hours. ${o.delivery === "DEVELOPMENT_OUTBOX" ? "Development mode: email is written to the local development outbox and not sent to anyone." : ""}`
+                : deliveryText(o.delivery)}
+            </Notice>
+            {attempted && problem && <p role="alert" className="text-[13px] text-red-700">{problem}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-ghost" disabled={a.busy} onClick={onClose}>Cancel</button>
+              <button type="submit" className="btn-primary" disabled={a.busy || !o.email_available}>{a.busy ? "Sending…" : "Send invitation"}</button>
+            </div>
+          </>
+        )}
+      </form>
+    </Drawer>
   );
 }

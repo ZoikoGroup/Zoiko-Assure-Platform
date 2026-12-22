@@ -15,13 +15,23 @@ reports it blocked by the first (pg_blocking_pids) and reads from pg_locks what 
 organisation's write is queued behind them. Then both are answered, the ledger is contiguous and verifies, each ledger
 event and outbox event is there exactly once, a repeated upload changes nothing, and no lock is held or awaited. Any
 deadlock PostgreSQL reports to an API transaction fails the test (``deadlocks``).
+
+A package build is held to the same order (EIP-01, 22 December 2026). When the organisation's own checkpoint covered its
+head and the last verification was behind it, verify_chain's note of the verified head was an UPDATE that
+append_ledger_event's lock_record_seq flushed before it took the record sequence: the build held the head and waited
+for an upload that held the record sequence and waited for the head (40P01 in 20 of 20 forced runs). The build now
+takes the record sequence before it verifies the chain. A head row counts as taken when it is selected FOR UPDATE or
+UPDATEd (``HEAD_WRITE``), so a flushed write cannot pass unseen.
 """
 from __future__ import annotations
 
+import io
+import json
 import re
 import secrets
 import threading
 import time
+import zipfile
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -38,6 +48,15 @@ ROUNDS = 5
 UPLOAD, INVALIDATE = "upload", "invalidation"
 SEQ, HEAD = "record sequence", "ledger head"
 GATES = {SEQ: SEQUENCE, HEAD: LEDGER_HEAD}
+
+PACKAGE = "package build"
+# A ledger-head row as PostgreSQL receives it: selected FOR UPDATE, or UPDATEd by a flush (EIP-01's head write).
+HEAD_WRITE = re.compile(r"FROM evidence_tenant_ledger_head\b.*FOR UPDATE|^\s*UPDATE evidence_tenant_ledger_head\b", re.S)
+COVERED = "own checkpoint covers the head, verification behind"  # EIP-01's state
+VERIFIED_FIRST = "own checkpoint covers the head, verified"
+UNCOVERED = "no checkpoint covers the head"  # the build takes one
+PACKAGE_STATES = (COVERED, VERIFIED_FIRST, UNCOVERED)
+VERIFIER_PASS = ("PASS", "PASS_WITH_WARNINGS")
 
 
 def _forced_cases():
@@ -241,14 +260,30 @@ def test_unforced_overlap(t):
     assert seen <= {UPLOAD, INVALIDATE}
 
 
-ROUTES = ("upload", "verify", "supersede", "invalidate", "hold", "release-hold", "erase")
+ROUTES = ("upload", "verify", "supersede", "invalidate", "hold", "release-hold", "erase", "checkpoint")
+
+
+def _traced(call):
+    """`call`'s response, and the order in which it first took the record sequence and the ledger head, as PostgreSQL
+    received the statements (a head row selected FOR UPDATE or UPDATEd counts as taken)."""
+    from app.db import engine
+    taken: list[str] = []
+
+    def seen(conn, cursor, statement, parameters, context, executemany):
+        for kind, pattern in ((SEQ, SEQUENCE), (HEAD, HEAD_WRITE)):
+            if pattern.search(statement) and kind not in taken:
+                taken.append(kind)
+    event.listen(engine, "before_cursor_execute", seen)
+    try:
+        return call(), taken
+    finally:
+        event.remove(engine, "before_cursor_execute", seen)
 
 
 @pytest.mark.parametrize("route", ROUTES)
 def test_each_ledger_write_takes_the_record_sequence_before_the_head(t, route):
-    """Every route that appends to the ledger takes the record sequence first and the tenant's ledger head after it, as
-    PostgreSQL receives the statements."""
-    from app.db import engine
+    """Every route that appends to the ledger, or writes the ledger head (an organisation checkpoint), takes the record
+    sequence first and the tenant's ledger head after it, as PostgreSQL receives the statements."""
     api = t.api
     o = _organisation(api)
     eid = o.existing
@@ -263,19 +298,12 @@ def test_each_ledger_write_takes_the_record_sequence_before_the_head(t, route):
             "invalidate": _invalidate(api, o, eid),
             "hold": lambda: api.post(f"/api/evidence/{eid}/hold", headers=o.cco_h, json=REASON),
             "release-hold": lambda: api.post(f"/api/evidence/{eid}/release-hold", headers=o.cco_h, json=REASON),
-            "erase": lambda: api.post(f"/api/evidence/{eid}/erase", headers=o.cco_h, json=REASON)}[route]
-    taken: list[str] = []
-
-    def seen(conn, cursor, statement, parameters, context, executemany):
-        for kind, pattern in ((SEQ, SEQUENCE), (HEAD, LEDGER_HEAD)):
-            if pattern.search(statement) and kind not in taken:
-                taken.append(kind)
-    event.listen(engine, "before_cursor_execute", seen)
-    try:
-        r = call()
-    finally:
-        event.remove(engine, "before_cursor_execute", seen)
+            "erase": lambda: api.post(f"/api/evidence/{eid}/erase", headers=o.cco_h, json=REASON),
+            "checkpoint": lambda: api.post("/api/ledger/checkpoint", headers=o.auditor_h)}[route]
+    r, taken = _traced(call)
     assert r.status_code == 200, r.text
+    if route == "checkpoint":
+        assert "checkpoint_id" in r.json(), r.text  # one was taken: the head was written
     assert taken == [SEQ, HEAD]
     assert _ledger(o).result == "VERIFIED"
 
@@ -335,3 +363,147 @@ def test_ledger_writes_answer_as_before(client):
     for kind, evidence_id in (("evidence.captured", eid), ("evidence.captured", second),
                               ("evidence.invalidated", eid), ("evidence.verified", second), ("evidence.erased", eid)):
         assert _outbox(kind, evidence_id) == 1, kind
+
+
+# ====================================================================================================== package build
+def _packaged_organisation(api) -> SimpleNamespace:
+    """`_organisation`, with what a package build needs: an adopted obligation and a frozen assurance snapshot whose
+    dependency manifest names the organisation's existing evidence (stored below the API, as a snapshot leaves them;
+    its digest computed as engines/assurance.py computes it, which the offline verifier checks)."""
+    from app.db import AdminSession
+    from app.models import AssuranceSnapshot, ObligationInstance, new_id
+    from app.platform import digest, next_record_seq
+    o = _organisation(api)
+    o.lineage, now = new_id(), datetime.now(timezone.utc)
+    deps = {"evidence": [o.existing]}
+    with AdminSession() as db:
+        seq = next_record_seq(db)
+        db.add(ObligationInstance(lineage_id=o.lineage, tenant_id=o.id, entity_id=o.entity, subject_id=new_id(),
+                                  obligation_definition_id=new_id(), determination_revision_id=new_id(),
+                                  attestation_id=new_id(), owner_actor_id=o.cco.id, valid_from=now - timedelta(days=90),
+                                  record_from_seq=seq))
+        db.add(AssuranceSnapshot(tenant_id=o.id, entity_id=o.entity, obligation_lineage_id=o.lineage,
+                                 obligation_revision_id=new_id(), period_from=now - timedelta(days=30), period_to=now,
+                                 record_cutoff_seq=seq, perspective="CURRENT", expression_version_id=new_id(),
+                                 rollup_engine_version="lock-order", state="PROVEN", segments=[],
+                                 dependency_manifest=deps, dependency_digest=digest(deps),
+                                 snapshot_hash=digest({"state": "PROVEN", "segments": [], "deps": digest(deps)}),
+                                 created_by=o.cco.id))
+        db.commit()
+    return o
+
+
+def _package(api, o):
+    return lambda: api.post("/api/packages", headers=o.auditor_h, json={
+        "entity_id": o.entity, "period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z",
+        "obligation_lineage_ids": [o.lineage]})
+
+
+def _in_state(api, o, state: str) -> None:
+    """Puts the organisation's ledger (one capture, head 1) in `state` for a package build, and checks it is there."""
+    from app.db import AdminSession
+    from app.models import TenantLedgerHead
+    if state in (COVERED, VERIFIED_FIRST):
+        r = api.post("/api/ledger/checkpoint", headers=o.auditor_h)
+        assert r.status_code == 200 and "checkpoint_id" in r.json(), r.text
+    if state == VERIFIED_FIRST:
+        r = api.post("/api/ledger/verify", headers=o.auditor_h)
+        assert r.status_code == 200 and r.json()["result"] == "VERIFIED", r.text
+    with AdminSession() as db:
+        h = db.get(TenantLedgerHead, o.id)
+        current, checkpointed, verified = h.current_seq, h.last_checkpointed_seq or 0, h.last_verified_seq or 0
+    assert {COVERED: checkpointed == current > verified, VERIFIED_FIRST: checkpointed == verified == current,
+            UNCOVERED: checkpointed < current}[state], (state, current, checkpointed, verified)
+
+
+def _check_package(api, o, pkg: dict) -> None:
+    """The package holds the existing evidence and its payload, anchored at ledger position 1 by the organisation's own
+    checkpoint, and verifies offline: stored, uploaded and with the standalone verifier."""
+    from app.db import AdminSession
+    from app.engines import keys
+    from app.engines.evidence import PACKAGE_DIR, read_payload
+    from app.models import EvidenceArtifact
+    from app.routers.evidence import _load_verifier
+    assert pkg["verification_report"]["ledger"] == "VERIFIED", pkg["verification_report"]
+    raw = (PACKAGE_DIR / pkg["file_ref"]).read_bytes()
+    z = zipfile.ZipFile(io.BytesIO(raw))
+    manifest = json.loads(z.read("package-manifest.json"))
+    assert manifest["tenant_id"] == o.id and manifest["evidence_ids"] == [o.existing]
+    with AdminSession() as db:
+        assert z.read(f"evidence/{o.existing}") == read_payload(db.get(EvidenceArtifact, o.existing))
+    chain = json.loads(z.read("ledger-proofs/tenant-chain.json"))
+    assert chain["checkpointed_head"]["head_seq"] == 1 and [e["ledger_seq"] for e in chain["events"]] == [1]
+    stored = api.post(f"/api/packages/{pkg['package_id']}/verify", headers=o.auditor_h)
+    uploaded = api.post("/api/packages/verify-upload", files={"file": ("package.zip", raw, "application/zip")})
+    assert stored.status_code == uploaded.status_code == 200, (stored.text, uploaded.text)
+    for out in (stored.json(), uploaded.json(), _load_verifier().verify(raw, keys.public_key_pem().encode())):
+        assert out["result"] in VERIFIER_PASS, out
+
+
+@pytest.mark.parametrize("state", PACKAGE_STATES)
+def test_a_package_build_takes_the_record_sequence_before_the_head(t, state):
+    """EIP-01: in every state a package build takes the record sequence before any ledger-head row, as PostgreSQL
+    receives the statements, a head UPDATE written by a flush included."""
+    o = _packaged_organisation(t.api)
+    _in_state(t.api, o, state)
+    r, taken = _traced(_package(t.api, o))
+    assert r.status_code == 200, r.text
+    assert taken == [SEQ, HEAD]
+    assert _ledger(o).result == "VERIFIED"
+
+
+def _forced_package_cases():
+    for first, second in ((PACKAGE, UPLOAD), (UPLOAD, PACKAGE)):
+        for gate in (SEQ, HEAD):
+            yield pytest.param(first, second, gate, id=f"{first} first, held at its {gate}")
+
+
+@pytest.mark.parametrize("first,second,gate", list(_forced_package_cases()))
+def test_package_build_and_upload_forced_overlap(t, first, second, gate):
+    """EIP-01, in the state that deadlocked (the organisation's own checkpoint covers its head, the last verification is
+    behind it): `first` is held right after it takes its `gate` lock, holding the record sequence, and the ledger head
+    only if held there; `second` waits for it at the record sequence (pg_locks), holding no ledger head. Then both are
+    answered with no deadlock; the ledger holds each event once, in order, and verifies; the upload's payload is stored
+    once; the package holds the existing evidence and verifies offline."""
+    o = _packaged_organisation(t.api)
+    _in_state(t.api, o, COVERED)
+    o.title = f"New {TAG} {next(_n)}"
+    calls = {PACKAGE: _package(t.api, o), UPLOAD: _upload(t.api, o, o.h1, o.title)}
+    objects = _objects()
+    with Gate({SEQ: SEQUENCE, HEAD: HEAD_WRITE}[gate]) as g:
+        one = g.start(calls[first])
+        assert g.held.wait(60), one.response and one.response.text
+        assert _holds(g.pid, "platform_record_sequence")
+        assert _holds(g.pid, "evidence_tenant_ledger_head") == (gate == HEAD)
+        two = g.start(calls[second])
+        blocked = _blocked_by(g.pid, at_least=1, alive=two.is_alive)
+        assert blocked, f"{second} never waited for {first}: {two.done().text}"
+        assert _waits_for_row_of(blocked[0]) == "platform_record_sequence"
+        assert not _holds(blocked[0], "evidence_tenant_ledger_head")
+    r = {first: one.done(), second: two.done()}
+    assert {op: resp.status_code for op, resp in r.items()} == {PACKAGE: 200, UPLOAD: 200}, \
+        {op: resp.text for op, resp in r.items()}
+    _quiet()
+    new, pkg = r[UPLOAD].json()["evidence_id"], r[PACKAGE].json()
+    mine = {UPLOAD: ("MANIFEST_CREATED", new), PACKAGE: ("EXPORT_INCLUDED", o.existing)}
+    ledger = _ledger(o)
+    assert ledger.events == [(1, "MANIFEST_CREATED", o.existing), (2, *mine[first]), (3, *mine[second])], ledger.events
+    assert ledger.result == "VERIFIED" and ledger.head == 3
+    assert r[UPLOAD].json()["ledger_seq"] == (2 if first == UPLOAD else 3)
+    assert _new_evidence(o) == [new] and _objects() == objects + 1
+    assert _outbox("evidence.captured", new) == 1 and _outbox("evidence.package_signed", pkg["package_id"]) == 1
+    _check_package(t.api, o, pkg)
+
+
+@pytest.mark.parametrize("state", PACKAGE_STATES)
+def test_a_package_build_answers_as_before(client, state):
+    """The record sequence is taken before the chain is verified; no answer changes (both databases): in every state the
+    build returns the package, appends one EXPORT_INCLUDED, the ledger verifies and the package verifies offline."""
+    o = _packaged_organisation(client)
+    _in_state(client, o, state)
+    r = _package(client, o)()
+    assert r.status_code == 200, r.text
+    ledger = _ledger(o)
+    assert ledger.events == [(1, "MANIFEST_CREATED", o.existing), (2, "EXPORT_INCLUDED", o.existing)], ledger.events
+    assert ledger.result == "VERIFIED" and _outbox("evidence.package_signed", r.json()["package_id"]) == 1
+    _check_package(client, o, r.json())

@@ -597,6 +597,11 @@ PUBLIC_MUTATIONS = {
     "/api/auth/password-reset/confirm": "authenticated by the single-use emailed reset token",
     "/api/auth/admin-enrolment/confirm": "authenticated by the single-use enrolment token emailed to an appointed "
                                          "Organisation Admin",
+    # Organisation invitations (app/invitations.py): the invitee has no account yet.
+    "/api/auth/invitations/lookup": "authenticated by the single-use invitation link; reads that invitation only "
+                                    "(POST so the link stays out of URLs and logs); rate-limited",
+    "/api/auth/invitations/accept": "authenticated by the single-use invitation link emailed to the invitee; creates "
+                                    "only that account, with the roles its issuer can still grant; rate-limited",
     # Federated sign-in (app/federation.py): OpenID Connect authorization code + PKCE, bound to the starting browser.
     "/api/auth/sso/{provider_id}/start": "records a sign-in attempt and returns the provider's authorization URL",
     "/api/auth/sso/{provider_id}/callback": "the provider's form_post redirect; authenticated by state and the code",

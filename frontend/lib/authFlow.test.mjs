@@ -29,11 +29,12 @@ const REGISTRATION_PY = read("../../backend/app/registration.py");
 const FEDERATION_PY = read("../../backend/app/federation.py");
 const AUTH_PY = read("../../backend/app/auth.py");
 const SECURITY_PY = read("../../backend/app/security.py");
+const INVITATIONS_PY = read("../../backend/app/invitations.py");
 
 /* ---------------------------------------------------------------------------------------------- public pages */
 test("the public account pages are exactly these, each has a page, and nothing else is public", () => {
   assert.deepEqual([...flow.PUBLIC_AUTH_PATHS].sort(), [
-    "/admin-enrolment", "/forgot-password", "/legal/privacy", "/legal/terms", "/login", "/login/sso", "/onboarding", "/register",
+    "/accept-invitation", "/admin-enrolment", "/forgot-password", "/legal/privacy", "/legal/terms", "/login", "/login/sso", "/onboarding", "/register",
     "/reset-password", "/verify-email",
   ]);
   for (const p of flow.PUBLIC_AUTH_PATHS) {
@@ -50,7 +51,7 @@ test("the public account pages are exactly these, each has a page, and nothing e
 test("every link the backend emails or redirects to opens a public page", () => {
   for (const [source, page] of [
     [REGISTRATION_PY, "/verify-email?token="], [REGISTRATION_PY, "/reset-password?token="], [REGISTRATION_PY, "/forgot-password"],
-    [REGISTRATION_PY, "/admin-enrolment?token="],
+    [REGISTRATION_PY, "/admin-enrolment?token="], [INVITATIONS_PY, "/accept-invitation?token="],
     [REGISTRATION_PY, "/login"], [FEDERATION_PY, "/login/sso?"],
   ]) {
     assert.ok(source.includes(`{app_url()}${page}`), `backend links to ${page}`);
@@ -60,7 +61,8 @@ test("every link the backend emails or redirects to opens a public page", () => 
 
 test("every endpoint the account pages call is a public route on the backend", () => {
   for (const path of ["/register", "/register/resend", "/register/verify", "/onboarding", "/password-reset/request",
-    "/password-reset/confirm", "/admin-enrolment/confirm", "/sso/{provider_id}/start", "/sso/exchange"]) {
+    "/password-reset/confirm", "/admin-enrolment/confirm", "/invitations/lookup", "/invitations/accept",
+    "/sso/{provider_id}/start", "/sso/exchange"]) {
     assert.ok(SECURITY_PY.includes(`"/api/auth${path}"`), `PUBLIC_MUTATIONS lists /api/auth${path}`);
   }
   assert.ok(SECURITY_PY.includes('"/api/auth/options"'), "GET /auth/options is a public read");

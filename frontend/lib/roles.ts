@@ -84,6 +84,7 @@ const ASSIGNMENT_SOURCES: Record<string, string> = {
   MIGRATION: "Carried over from the earlier role list",
   PLATFORM_APPOINTMENT: "Appointed by the Zoiko Super Admin",
   ADMIN: "Assigned by an organisation administrator",
+  INVITATION: "Granted on accepting an invitation",
 };
 export const assignmentSourceText = (code: string) => ASSIGNMENT_SOURCES[code] ?? code;
 

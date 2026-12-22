@@ -232,3 +232,68 @@ def test_verifier_cli_function_applies_the_same_limits_directly(package, monkeyp
     assert v.verify(package)["result"] in OK
     monkeypatch.setenv("ZA_VERIFY_MAX_ARCHIVE_BYTES", "100")
     assert v.verify(package)["reason_codes"] == ["LIMIT_EXCEEDED"]
+
+
+# ---------------------------------------------------------------- step 8: RFC 3161 timestamp token (EIP-08)
+def _resigned(raw: bytes, name: str, data: bytes) -> bytes:
+    """`raw` with member `name` replaced by `data`, its manifest digest updated and the manifest signed again with the
+    cell key, so the package is intact in every step except the one under test."""
+    import hashlib
+    import json
+    from app.engines import keys
+    from app.platform import canonical_json
+    src = zipfile.ZipFile(io.BytesIO(raw))
+    manifest = json.loads(src.read("package-manifest.json"))
+    manifest["members"][name] = hashlib.sha256(data).hexdigest()
+    mbytes = canonical_json(manifest)
+    return rebuild(raw, replace={name: data, "package-manifest.json": mbytes, "SIGNATURE": keys.sign(mbytes)})
+
+
+def _with_tsa_token(raw: bytes, token) -> bytes:
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(raw)).read("timestamp/checkpoint.json"))
+    return _resigned(raw, "timestamp/checkpoint.json", canonical_json({**ts, "tsa_token": token}))
+
+
+def _step(body: dict, name: str) -> dict:
+    return next(s for s in body["steps"] if s["step"] == name)
+
+
+@pytest.mark.parametrize("token", ["not-a-token", "MIIBYzADAgEAMIIBWg==", "00" * 64])
+def test_an_unvalidated_timestamp_token_is_a_warning_never_a_pass(client, package, token):
+    """ZA-EVD-001 §18 step 8 passes only when the token's imprint, signature, certificate and policy checks pass. The
+    verifier cannot check them yet, so any token, however it looks, is reported as not validated."""
+    from app.routers.evidence import _load_verifier
+    data = _with_tsa_token(package, token)
+    for body in (_load_verifier().verify(data), upload(client, data).json()):
+        assert body["result"] == "PASS_WITH_WARNINGS" and body["reason_codes"] == [], body
+        assert _step(body, "8. RFC 3161") == {"step": "8. RFC 3161", "result": "WARN",
+                                              "detail": "token present, not validated"}
+        assert [w for w in body["warnings"] if w.startswith("TIMESTAMP_")] == [
+            "TIMESTAMP_TOKEN_NOT_VALIDATED: this verifier does not yet validate RFC 3161 tokens (imprint, signature, "
+            "certificate, policy); the token was not checked"]
+        assert all(s["result"] == "PASS" for s in body["steps"] if s["step"][0] in "1234567" and s["step"][1] == ".")
+        assert not any(s["result"] == "PASS" for s in body["steps"] if s["step"].startswith("8."))
+
+
+def test_a_package_without_a_timestamp_token_keeps_its_not_available_warning(client, package):
+    """The generator records no token while no TSA is configured: step 8 stays WARN with the TSA status, unchanged."""
+    import json
+    from app.routers.evidence import _load_verifier
+    assert json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))["tsa_token"] is None
+    for data in (package, _with_tsa_token(package, "")):
+        body = _load_verifier().verify(data)
+        assert body["result"] == "PASS_WITH_WARNINGS" and _step(body, "8. RFC 3161")["result"] == "WARN", body
+        assert any(w.startswith("TIMESTAMP_NOT_AVAILABLE: ") for w in body["warnings"])
+        assert not any(w.startswith("TIMESTAMP_TOKEN_NOT_VALIDATED") for w in body["warnings"])
+
+
+def test_a_token_on_an_otherwise_tampered_package_does_not_hide_the_failure(client, package):
+    """The warning never softens a real failure: a token added without re-signing breaks the member digests."""
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))
+    data = rebuild(package, replace={"timestamp/checkpoint.json": canonical_json({**ts, "tsa_token": "x"})})
+    body = failed(upload(client, data), "3. Member digests")
+    assert _step(body, "8. RFC 3161")["result"] == "WARN"

@@ -111,6 +111,10 @@ COLUMN_GRANTED = {
     # Migration 0022 (SA5 BE-04, A13): a registry-write key never changes its key, operation or principal and is never
     # deleted; only a key whose replay window has passed is taken over by its next request.
     "platform_registry_retry": ({"request_hash", "result_ref", "response_status", "created_at", "expires_at"}, False),
+    # Migration 0024 (organisation invitations): who was invited, by whom, for which roles and why never changes; only
+    # the lifecycle does (a resend's new link and expiry, acceptance, revocation). Nothing is deleted at runtime.
+    "org_invitation": ({"status", "expires_at", "token_hash", "send_count", "last_sent_at", "last_sent_by",
+                        "accepted_at", "accepted_actor_id", "revoked_at", "revoked_by", "revoke_reason"}, False),
 }
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {

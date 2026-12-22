@@ -239,8 +239,13 @@ def _verify(archive: _Archive, trusted_key_pem: bytes | None, steps: list, warni
     cp_ok = _verify_sig(pem, canonical(ts["manifest"]), ts["cell_signature"]) and ts["manifest"]["merkle_root"] == mp["merkle_root"]
     step("7. Checkpoint signature", cp_ok, ts["manifest"]["checkpoint_id"])
 
+    # ZA-EVD-001 §18 step 8 passes only when the token's "imprint/root/nonce/signature/certificate/policy checks pass
+    # according to verifier trust bundle". This verifier has no token parser or trust bundle yet (EIP-07), so a token's
+    # presence proves nothing: it is a declared warning (EVD-REQ-030), never PASS (EIP-08).
     if ts.get("tsa_token"):
-        steps.append({"step": "8. RFC 3161", "result": "PASS", "detail": "token present"})
+        steps.append({"step": "8. RFC 3161", "result": "WARN", "detail": "token present, not validated"})
+        warnings.append("TIMESTAMP_TOKEN_NOT_VALIDATED: this verifier does not yet validate RFC 3161 tokens "
+                        "(imprint, signature, certificate, policy); the token was not checked")
     else:
         steps.append({"step": "8. RFC 3161", "result": "WARN", "detail": ts.get("tsa_status")})
         warnings.append(f"TIMESTAMP_NOT_AVAILABLE: checkpoint TSA status {ts.get('tsa_status')}")

@@ -307,8 +307,8 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         policies = c.execute(text("SELECT tablename, policyname, cmd, roles::text, coalesce(qual, ''), "
                                   "coalesce(with_check, '') FROM pg_policies WHERE schemaname = 'public'")).all()
     # 42 + 6 Stage 3c governance event tables + 2 Stage 4b role registry tables + the 0011 authority grant event table
-    # + the 0020 Organisation Admin appointment requests (security review D1)
-    assert len(tenant_tables) == 52
+    # + the 0020 Organisation Admin appointment requests (security review D1) + the 0024 organisation invitations
+    assert len(tenant_tables) == 53
     for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY) | set(PLATFORM_RETRY):
         assert flags[t] == (True, True), t  # RLS enabled and forced (DAT-REQ-003, TEN-REQ-022)
     by_table: dict[str, set] = {}
@@ -330,8 +330,11 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
     for t in ("integration_extraction_contract_version", "integration_mapping_contract_version"):  # migration 0013
         assert by_table[t] == {("contract_read", "SELECT"), ("contract_platform_update", "UPDATE"),
                                ("migrator_all", "ALL")}, t  # no runtime INSERT (R039-03)
-    for t in tenant_tables - set(PLATFORM_LOGS) - set(ROLE_REGISTRY) - {"org_actor"}:
+    for t in tenant_tables - set(PLATFORM_LOGS) - set(ROLE_REGISTRY) - {"org_actor", "org_invitation"}:
         assert by_table[t] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL")}, t
+    # + 0024: the public invitation link finds its invitation under the signed `auth` capability, read only
+    assert by_table["org_invitation"] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
+                                          ("invitation_lookup", "SELECT")}
     # Zoiko platform principals' assignments: readable by a verified platform principal only (0009), plus migration 0023:
     # the commercial staff grant path under the signed commercial_access capability, its restrictive guards and the
     # lock-only own-rows policy (tests/test_commercial_access_rls.py)

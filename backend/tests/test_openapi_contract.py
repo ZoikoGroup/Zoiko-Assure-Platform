@@ -201,6 +201,56 @@ def test_an_optional_request_field_made_required_fails(change, field):
     assert _breaking(change) == [f"optional request field made required: {field}"]
 
 
+# ------------------------------------------------------------------------------------------------ coverage (DSA-11)
+def test_coverage_lists_only_success_bodies_without_a_schema():
+    """GET /api/things answers 200 with schema {}. The POST declares ThingOut; the read and patch answer 200 with no
+    body; the delete is a 204; the 422 is not a success. Only the first is listed."""
+    assert oc.undeclared_success_responses(_doc()) == [f"GET /api/things 200 {JSON}"]
+
+
+def test_coverage_counts_an_absent_schema_every_2xx_status_and_each_media_type():
+    doc = _doc()
+    doc["paths"]["/api/things/{thing_id}"]["patch"]["responses"] = {
+        "201": {"description": "made", "content": {JSON: {}, "text/csv": {"schema": {}}}},
+        "202": {"description": "queued", "content": {JSON: {"schema": {"type": "object"}}}},
+        "409": {"description": "conflict", "content": {JSON: {"schema": {}}}}}
+    assert oc.undeclared_success_responses(doc) == [
+        f"GET /api/things 200 {JSON}", f"PATCH /api/things/{{thing_id}} 201 {JSON}",
+        "PATCH /api/things/{thing_id} 201 text/csv"]
+
+
+def test_coverage_follows_a_shared_response_reference():
+    doc = _doc()
+    doc["components"]["responses"] = {"Bare": {"description": "ok", "content": {JSON: {"schema": {}}}}}
+    doc["paths"]["/api/things/{thing_id}"]["get"]["responses"]["200"] = {"$ref": "#/components/responses/Bare"}
+    assert f"GET /api/things/{{thing_id}} 200 {JSON}" in oc.undeclared_success_responses(doc)
+
+
+def test_coverage_does_not_change_the_contract_comparison():
+    """Coverage only reads: the document it reports on compares equal to itself and is not modified."""
+    doc = _doc()
+    before = copy.deepcopy(doc)
+    oc.undeclared_success_responses(doc)
+    assert doc == before and oc.compare(before, doc) == ([], [])
+
+
+def test_the_coverage_command_reports_the_snapshot_and_always_exits_zero(tmp_path):
+    raw = oc.SNAPSHOT.read_bytes()
+    snapshot = json.loads(raw.decode("utf-8"))
+    missing = oc.undeclared_success_responses(snapshot)
+    routes = set(oc.contract(snapshot))
+    assert {" ".join(line.split(" ")[:2]) for line in missing} <= routes
+    synthetic = tmp_path / "doc.json"
+    synthetic.write_bytes(oc.render(_doc()))
+    for document in (oc.SNAPSHOT, synthetic):
+        run = subprocess.run([sys.executable, str(TOOL), "coverage", "--document", str(document)], cwd=BACKEND,
+                             capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert run.stdout.isascii() and "declares no schema" in run.stdout
+    assert f"no schema  GET /api/things 200 {JSON}" in run.stdout and "1 with a success response" in run.stdout
+    assert oc.SNAPSHOT.read_bytes() == raw, "the coverage report must never rewrite the snapshot"
+
+
 # ------------------------------------------------------------------------------------------------ the real app
 @pytest.fixture(scope="module")
 def live() -> list[dict]:
