@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
 import { Upload as UploadIcon } from "lucide-react";
 import { uploadForm, useApi } from "@/lib/api";
 import { fmtBytes, fmtDate } from "@/lib/format";
-import { DATA_CLASSES } from "@/lib/codes";
+import { DATA_CLASSES, codeLabel } from "@/lib/codes";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, FieldError, Modal, PageHeader, PermissionNote, SearchInput, Table, useAction, useToast } from "@/components/ui";
-import { ConflictRegister, type EvidenceConflict } from "@/components/EvidenceConflicts";
+import { A, Badge, ErrorBox, FieldError, GuardedButton, ListCard, Modal, Notice, PageHeader, PermissionNote, Table, ToolbarSearch, ToolbarSelect, useAction, useRetrievedAt, useToast } from "@/components/ui";
+import { type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { openMemberIds } from "@/lib/evidenceConflicts";
 
@@ -24,10 +25,25 @@ const IN_OPEN_CONFLICT = "IN_OPEN_CONFLICT";
 export function EvidenceRecords() {
   const { data, error, reload, loading } = useApi<any[]>("/evidence");
   const conflicts = useApi<EvidenceConflict[]>("/evidence-conflicts");
+  // Refresh reads both: the list and the conflicts that mark its rows and feed the notice and the conflict filter.
+  const retrievedAt = useRetrievedAt({ loading, error, data }, conflicts);
+  const refresh = () => { reload(); conflicts.reload(); };
   const inOpenConflict = openMemberIds(conflicts.data ?? []);
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
-  const [cond, setCond] = useState("ALL");
+  // The condition filter is kept in the address (?condition=, beside the page's ?tab=), so the Overview's evidence links
+  // open this list filtered; refresh and Back keep it.
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const asked = params.get("condition") ?? "";
+  const cond = CONDITIONS.includes(asked) || asked === IN_OPEN_CONFLICT ? asked : "ALL";
+  const setCond = (value: string) => {
+    const next = new URLSearchParams(window.location.search);
+    if (value && value !== "ALL") next.set("condition", value); else next.delete("condition");
+    const qs = next.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
   const [fresh, setFresh] = useState<string | null>(null);
   const toast = useToast();
   const { can, why } = useCan();
@@ -41,9 +57,9 @@ export function EvidenceRecords() {
   const rows = all.filter((e) => (cond === "ALL" || (cond === IN_OPEN_CONFLICT ? inOpenConflict.has(e.evidence_id) : e.condition === cond))
     && (!q || `${e.title} ${e.source_system ?? ""}`.toLowerCase().includes(q.toLowerCase())));
   const uploadButton = (
-    <button className="btn-primary" disabled={!canUpload} title={why("submit_evidence")} onClick={() => setOpen(true)}>
+    <GuardedButton className="btn-primary" blocked={why("submit_evidence")} onClick={() => setOpen(true)}>
       <UploadIcon size={14} aria-hidden />Upload evidence
-    </button>
+    </GuardedButton>
   );
   return (
     <>
@@ -51,21 +67,29 @@ export function EvidenceRecords() {
         subtitle="Files and system extracts that show your controls operated."
         help={<>
           <p>Evidence comes from control test outputs, connector extracts and manual uploads. Each record is encrypted, content-addressed and chained on your organisation&apos;s own ledger, so it cannot be changed after it is recorded.</p>
-          <p>Only <b>CURRENT</b> evidence can support current-period proof. STALE evidence is past its validity date; manual uploads carry lower provenance (P4) and cannot on their own satisfy a control that requires automation.</p>
+          <p>Only <b>current</b> evidence can support current-period proof. <b>Stale</b> evidence is past its validity date; manual uploads carry lower provenance (P4) and cannot on their own satisfy a control that requires automation.</p>
         </>}
         actions={uploadButton} />
       <PermissionNote perms={["submit_evidence", "assurance_review"]} actions={{ submit_evidence: "Upload evidence and raise evidence conflicts", assurance_review: "Resolve evidence conflicts" }} />
       <ErrorBox error={error} />
-      <Card bodyClassName="p-0"
-        title={<span>Evidence <span className="font-normal text-slate-500">{data ? `· ${rows.length}${rows.length !== all.length ? ` of ${all.length}` : ""}` : ""}</span></span>}
-        actions={<>
-          <SearchInput aria-label="Search evidence by title or source" className="w-56" inputClassName="py-1 text-xs" placeholder="Search title or source" value={q} onChange={(e) => setQ(e.target.value)} />
-          <select aria-label="Filter by condition or open conflict" className="input w-44 py-1 text-xs" value={cond} onChange={(e) => setCond(e.target.value)}>
+      {/* The conflict register itself is the Conflicts tab's (frontend UX audit, finding 11: it was repeated here);
+          this notice sits above the list, so a long list cannot hide it. */}
+      {!!conflictCount && (
+        <div className="mb-4"><Notice>
+          {conflictCount === 1 ? "1 evidence record is" : `${conflictCount} evidence records are`} in an open conflict, so control evaluations treat {conflictCount === 1 ? "it" : "them"} as conflicting until the conflict is resolved.{" "}
+          <A href="/evidence?tab=conflicts">Review conflicts</A>
+        </Notice></div>
+      )}
+      <ListCard title="Evidence" shown={rows.length} total={data ? all.length : undefined}
+        toolbar={<>
+          <ToolbarSearch label="Search evidence by title or source" placeholder="Search title or source" value={q} onChange={(e) => setQ(e.target.value)} />
+          <ToolbarSelect label="Filter by condition or open conflict" value={cond} onChange={(e) => setCond(e.target.value)}>
             <option value="ALL">All conditions{data ? ` (${all.length})` : ""}</option>
-            {CONDITIONS.map((x) => <option key={x} value={x}>{x}{data ? ` (${counts[x]})` : ""}</option>)}
+            {CONDITIONS.map((x) => <option key={x} value={x}>{codeLabel(x)}{data ? ` (${counts[x]})` : ""}</option>)}
             <option value={IN_OPEN_CONFLICT}>In open conflict{data && conflictCount !== null ? ` (${conflictCount})` : ""}</option>
-          </select>
-        </>}>
+          </ToolbarSelect>
+        </>}
+        refresh={{ loading: loading || conflicts.loading, onRefresh: refresh, at: retrievedAt }}>
         <Table head={["Title", "Source", "Coverage", "Condition", "Lifecycle", "IPE", "Ledger"]} loading={loading && !data}
           empty={!!data && rows.length === 0}
           emptyTitle={conflictFilterUnavailable && all.length ? (conflicts.error ? "The conflict list could not be read, so this filter can't be applied" : "Reading the conflict list…")
@@ -77,11 +101,11 @@ export function EvidenceRecords() {
               <td className="td min-w-[13rem] max-w-[22rem]">
                 <A href={`/evidence/${e.evidence_id}`}>{e.title}</A>
                 <div className="text-[11px] text-slate-500">{e.source_system ?? e.content_type} · {fmtBytes(e.size_bytes)}</div>
-                {e.legal_hold && <div className="mt-1"><Badge tone="exception" label="LEGAL HOLD" /></div>}
+                {e.legal_hold && <div className="mt-1"><Badge tone="exception" label="Legal hold" /></div>}
               </td>
               <td className="td">
                 {ORIGIN[e.origin_class] && !["HUMAN_UPLOAD", "ATTESTATION"].includes(e.origin_class) ? <span className="text-xs text-slate-800">{ORIGIN[e.origin_class]}</span> : <ManualProvenance origin={e.origin_class} />}
-                <div className="mono text-[10px] text-slate-500" title={`${e.origin_class} · ${e.provenance_class}`}>{e.provenance_class}</div>
+                <div className="text-[11px] text-slate-500" title={`Recorded as ${e.origin_class} · ${e.provenance_class}`}>{codeLabel(e.provenance_class)}</div>
               </td>
               <td className="td whitespace-nowrap text-xs">{fmtDate(e.coverage_from)} – {fmtDate(e.coverage_to)}</td>
               <td className="td"><Badge code={e.condition} />{inOpenConflict.has(e.evidence_id) && (
@@ -93,12 +117,7 @@ export function EvidenceRecords() {
             </tr>
           ))}
         </Table>
-      </Card>
-      <Card className="mt-4" title="Evidence conflicts"
-        subtitle="Evidence from different sources that materially disagrees. Members are never altered; control evaluations treat members of an OPEN conflict as CONFLICTING until it is resolved (ZA-EVD-001 §13)."
-        actions={<A href="/evidence?tab=conflicts">Open Conflicts tab →</A>}>
-        <ConflictRegister conflicts={conflicts} evidence={{ data, error }} />
-      </Card>
+      </ListCard>
       {open && <Upload onClose={() => setOpen(false)} onDone={(r, title) => {
         setOpen(false);
         setQ(""); setCond("ALL");

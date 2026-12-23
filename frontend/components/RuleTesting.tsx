@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { api } from "@/lib/api";
+import { codeLabel, countOf } from "@/lib/codes";
 import { Badge, Card, ErrorBox, Notice, Table, useAction } from "./ui";
 import { RuleTrace } from "./Trace";
 
@@ -9,19 +10,37 @@ import { RuleTrace } from "./Trace";
 
 const OUTCOMES = ["APPLIES", "DOES_NOT_APPLY", "UNCERTAIN"];
 
+/* What the report's pass and fail pills say (backend engines/rules.py): a vector passes when the rule gives its
+   expected outcome and every trace assertion it states holds; an input problem or an evaluator error fails it with no
+   outcome; the report passes when at least one vector ran and every vector passed. */
+function vectorsMeaning(rep: { all_passed?: boolean; passed?: number; total?: number }): string {
+  if (rep.all_passed) return "Every golden vector gave its expected outcome, with no trace mismatch.";
+  if (!rep.total) return "No golden vector was run, so the report does not pass.";
+  const failed = rep.total - (rep.passed ?? 0);
+  return `${failed} of ${rep.total} golden vectors did not pass: a different outcome, a trace mismatch or an error.`;
+}
+
+function vectorMeaning(r: { passed?: boolean; actual?: string | null; expected?: string; error?: string | null; trace_mismatches?: unknown[] }): string {
+  if (r.passed) return "The rule gave the expected outcome, and every trace assertion of this vector held.";
+  if (!r.actual) return `No outcome: this vector stopped with ${r.error ?? "an error"}.`;
+  const mism = r.trace_mismatches?.length ?? 0;
+  if (r.actual !== r.expected) return `The outcome differs from the expected outcome${mism ? `, and ${countOf(mism, "trace mismatch", "trace mismatches")} ${mism === 1 ? "was" : "were"} found` : ""}.`;
+  return `The outcome is as expected, but ${countOf(mism, "trace mismatch", "trace mismatches")} ${mism === 1 ? "was" : "were"} found.`;
+}
+
 /** Golden-vector regression report stored on the draft by POST /rules/drafts/{id}/test. */
 export function VectorReport({ rep }: { rep: any }) {
   if (!rep) return <Notice>Golden vectors not run yet.</Notice>;
   return (
-    <Card title={`Golden vectors · ${rep.passed}/${rep.total} passed`} actions={<Badge code={rep.all_passed ? "PASS" : "FAIL"} />}>
-      {rep.missing_mandatory_classes?.length > 0 && <Notice tone="warn">Missing mandatory classes: {rep.missing_mandatory_classes.join(", ")}</Notice>}
+    <Card title={`Golden vectors · ${rep.passed}/${rep.total} passed`} actions={<Badge tone={rep.all_passed ? "good" : "bad"} label={codeLabel(rep.all_passed ? "PASS" : "FAIL")} explain={vectorsMeaning(rep)} />}>
+      {rep.missing_mandatory_classes?.length > 0 && <Notice tone="warn">Missing mandatory classes: <span title={`Recorded as ${rep.missing_mandatory_classes.join(", ")}`}>{rep.missing_mandatory_classes.map(codeLabel).join(", ")}</span></Notice>}
       <div className="mt-3">
         <Table head={["Vector", "Expected", "Actual", "Result", "Trace mismatches"]}>
           {rep.results.map((r: any) => (
             <tr key={r.vector_id}>
               <td className="td"><div className="mono text-xs">{r.vector_id}</div><div className="text-[11px] text-slate-500">{r.description}</div></td>
               <td className="td"><Badge code={r.expected} /></td><td className="td">{r.actual ? <Badge code={r.actual} /> : <Badge code={r.error} tone="info" title={r.message ?? r.error} />}</td>
-              <td className="td"><Badge code={r.passed ? "PASS" : "FAIL"} /></td>
+              <td className="td"><Badge tone={r.passed ? "good" : "bad"} label={codeLabel(r.passed ? "PASS" : "FAIL")} explain={vectorMeaning(r)} /></td>
               <td className="td text-xs">{r.message || r.trace_mismatches?.map((m: any) => `${m.node_id}: ${m.expected}≠${m.got}`).join("; ")}</td>
             </tr>
           ))}
@@ -58,7 +77,7 @@ export function RuleSandbox({ id, compare = false, onSaveVector }: { id: string;
           {compare && (
             <div><label className="label" htmlFor={`sb-exp-${id}`}>Expected result</label>
               <select id={`sb-exp-${id}`} className="input" value={expected} onChange={(e) => setExpected(e.target.value)}>
-                <option value="">No expectation</option>{OUTCOMES.map((o) => <option key={o}>{o}</option>)}
+                <option value="">No expectation</option>{OUTCOMES.map((o) => <option key={o} value={o}>{codeLabel(o)}</option>)}
               </select></div>
           )}
         </div>
@@ -66,7 +85,7 @@ export function RuleSandbox({ id, compare = false, onSaveVector }: { id: string;
       </Card>
       <Card title="Result & trace" actions={a.result && <>
         <Badge code={outcome} />
-        {compare && expected && <Badge tone={outcome === expected ? "good" : "bad"} label={outcome === expected ? "MATCHES EXPECTED" : `EXPECTED ${expected}`} />}
+        {compare && expected && <Badge tone={outcome === expected ? "good" : "bad"} label={outcome === expected ? "Matches expected" : `Expected: ${codeLabel(expected)}`} />}
       </>}>
         {a.result ? (
           <>

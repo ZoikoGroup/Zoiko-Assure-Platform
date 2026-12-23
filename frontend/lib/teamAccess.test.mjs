@@ -214,7 +214,20 @@ test("the page offers each action only where the server would allow it, and adds
   // invitation only (migration 0024, lib/invitations.test.mjs), never through the Super Admin's appointment workflow.
   assert.doesNotMatch(PAGE, /\/platform\/|admin-appointments|\/organisations\//i);
   assert.match(PAGE, /People are added by invitation/);
-  assert.match(PAGE, /Enterprise sign-in and SCIM provisioning \(ZA-IAM-001 §03–§04\) are not available yet\./);
+  // Said in plain words (frontend UX audit): no internal specification numbers or protocol names in the note.
+  assert.match(PAGE, /Enterprise sign-in and automatic provisioning are not available yet\./);
+  const note = /const ADMIN_NOTE = "([^"]*)";/.exec(PAGE);
+  assert.ok(note, "the note to administrators");
+  assert.match(note[1], /People are added by invitation/);
+  assert.doesNotMatch(note[1], /SCIM|ZA-IAM|§/);
+});
+
+test("a person's own drawer says plainly that nobody assigns a role to themselves, with no requirement number", () => {
+  // The button is still disabled for oneself, and for someone none of your roles can assign anything to.
+  assert.match(PAGE, /disabled=\{self \|\| assignable\.length === 0\}\n\s+title=\{self \? "Nobody can assign a role to themselves\." : assignable\.length === 0 \? "None of your roles can assign a role to this principal" : undefined\}/);
+  // No requirement number reaches the screen. The server's refusal still carries its own and is matched and said
+  // plainly (role refusals, below).
+  assert.doesNotMatch(PAGE, /IAM-REQ-\d+/);
 });
 
 /* ------------------------------------------------------------------ retrying the revocation after a partial change */

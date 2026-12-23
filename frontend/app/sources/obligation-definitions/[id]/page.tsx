@@ -26,7 +26,7 @@ export default function ObligationDefinitionPage() {
     <>
       <PageHeader kicker={<A href={listHref(personaOf(me), ctx)}>{ctx.view === "requirements" ? "← Back to requirements" : ctx.view === "link-check" ? "← Back to the link check" : "← Back to obligation definitions"}</A>}
         spec="ZA-DOM-001 §6.1 · §13" title={d?.title ?? "Obligation definition"} subtitle={d ? `${d.key} · ${d.instrument?.identifier ?? ""}` : undefined}
-        help="Reusable obligation semantics derived from explicitly linked provisions. An organization's obligation is adopted from a definition once a rule for it is published in a signed release." />
+        help="Reusable obligation semantics derived from explicitly linked provisions. An organisation's obligation is adopted from a definition once a rule for it is published in a signed release." />
       <RecordBody state={state} error={read.error} loading={read.loading} reload={read.reload} what="obligation definition">
         {() => <DefinitionRecord id={id} read={read} ctx={ctx} />}
       </RecordBody>

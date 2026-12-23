@@ -4,7 +4,7 @@ import { useId, useRef, useState } from "react";
 import { ApiError, api, useApi } from "@/lib/api";
 import { singleFlight } from "@/lib/issues";
 import { useCan } from "@/lib/roles";
-import { Badge, Card, ErrorBox, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { Badge, Card, ErrorBox, GuardedButton, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
 
 export default function CellsAndResidency() {
   return (
@@ -53,7 +53,7 @@ function Tenancy() {
       {!data && !error && <Card><LoadingSkeleton rows={4} /></Card>}
       {data && (
         <>
-          <Card title={data.tenant?.legal_name} subtitle="Tenant" actions={<button className="btn-primary" disabled={!can("manage_tenant")} title={why("manage_tenant")} onClick={() => { setSaved(null); setOpen(true); }}>Register legal entity</button>}>
+          <Card title={data.tenant?.legal_name} subtitle="Tenant" actions={<GuardedButton className="btn-primary" blocked={why("manage_tenant")} onClick={() => { setSaved(null); setOpen(true); }}>Register legal entity</GuardedButton>}>
             <LiveRegion>{saved && <div className="mb-3"><Notice tone="good">{saved}</Notice></div>}</LiveRegion>
             <KV cols={4} items={Object.entries(data.tenant || {}).slice(0, 8).map(([k, v]) => [k, typeof v === "object" ? JSON.stringify(v) : String(v)])} />
           </Card>

@@ -10,7 +10,8 @@ import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { ErrorBox, Notice, PageHeader, usePageTitle } from "@/components/ui";
 import { OrganisationCard } from "./OrganisationCard";
 import { OutstandingWork } from "./OutstandingWork";
-import { WorkspaceSections, YourActions } from "./QuickNavigation";
+import { NextActions } from "./NextActions";
+import { WorkspaceSections } from "./QuickNavigation";
 import { RecentActivity } from "./RecentActivity";
 import { AssurancePosition, MoreFigures, SummaryCards, keyFigures } from "./SummaryCards";
 import {
@@ -44,7 +45,7 @@ function AccessAdminHome({ orgName }: { orgName: string }) {
   return (
     <>
       <PageHeader kicker={orgName} title={TITLE} subtitle="Your organisation's current assurance position." />
-      <Notice>Your roles administer who can access {orgName || "this organization"}, not its regulatory records, so there are no figures to show here.
+      <Notice>Your roles administer who can access {orgName || "this organisation"}, not its regulatory records, so there are no figures to show here.
         Manage people, roles and sessions in <Link href="/admin/users" className={LINK}>Team &amp; Access</Link>.</Notice>
     </>
   );
@@ -82,8 +83,9 @@ function OverviewView() {
   const now = isNaN(readTime) ? Date.now() : readTime;
   const orgName = r.org.data?.tenant.legal_name ?? me?.tenant_name ?? "";
   const jurisdictions = countriesOf(entitiesOf(r));
-  // When the projection was read, and the home-cell record watermark it reflects.
-  const readAt = d ? `read ${fmtDate(d.as_of.valid_at, true)}, known as of ${d.as_of.cell_id}#${d.as_of.record_seq}` : "";
+  // When the projection was read, and how far into the organisation's records it reflects (the data cell is in the tooltip).
+  const readAt = d ? `read ${fmtDate(d.as_of.valid_at, true)}, up to record ${d.as_of.record_seq}` : "";
+  const readTip = d ? `Dashboard read ${fmtDate(d.as_of.valid_at, true)}. It reflects everything recorded in data cell ${d.as_of.cell_id} up to record ${d.as_of.record_seq}.` : undefined;
   // Failures are reported (refusals are shown in place as "not available to your role"); Retry re-reads what failed.
   const failed = (Object.values(r) as Read<unknown>[]).filter((x) => stateOf(x) === "failed");
   const retry = () => failed.forEach((x) => x.reload());
@@ -100,8 +102,8 @@ function OverviewView() {
           <p className="mt-1 text-[14px] text-slate-600">What needs your team&apos;s attention, from your organisation&apos;s own records.</p>
         </div>
         <div className="min-w-0 sm:max-w-[40%] sm:pt-1 sm:text-right">
-          <div title={`Organization ${orgName}`} className="truncate text-[15px] font-bold uppercase tracking-[0.04em] text-teal-700">{orgName}</div>
-          <div title={readAt ? `Dashboard ${readAt}` : undefined} className="mt-1 text-[13px] text-slate-600">
+          <div title={`Organisation ${orgName}`} className="truncate text-[15px] font-bold uppercase tracking-[0.04em] text-teal-700">{orgName}</div>
+          <div title={readTip} className="mt-1 text-[13px] text-slate-600">
             {d ? `As of ${utcTime(d.as_of.valid_at)} UTC` : r.dash.error ? "Records unavailable" : "Reading records…"}
             {jurisdictions.length ? ` · ${jurisdictions.join(", ")}` : ""}
             {opens("/entities") && <>{" · "}<Link href="/entities" className={LINK}>Entities</Link></>}
@@ -124,7 +126,7 @@ function OverviewView() {
         </SectionBoundary>
         <div className="grid min-w-0 content-start gap-6 md:grid-cols-2 xl:flex xl:flex-col">
           <SectionBoundary name="Assurance position"><AssurancePosition dash={r.dash} opens={opens} /></SectionBoundary>
-          <SectionBoundary name="Your actions"><YourActions className="xl:flex-1" /></SectionBoundary>
+          <SectionBoundary name="Your next actions"><NextActions r={r} open={open} opens={opens} className="xl:flex-1" /></SectionBoundary>
         </div>
       </div>
 

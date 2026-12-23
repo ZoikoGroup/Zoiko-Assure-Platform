@@ -7,6 +7,7 @@ import {
   controlKeysOf, currentVersion, dossierTabHref, historyHref, integrityIntact, isVersionList, latestVersion, snapshotsUsing, versionHref,
   versionStanding, type ExpressionVersion,
 } from "@/lib/expressionVersions";
+import { codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
@@ -62,7 +63,7 @@ function Version({ lineage, v, versions, dossier }: { lineage: string; v: Expres
           ["Standing", <span key="s"><StandingBadge standing={s} latest={v === latestVersion(versions)} />{standingText(s) && <span className="mt-0.5 block text-[11px] text-slate-500">{standingText(s)}</span>}</span>],
           ["Valid", `${fmtDate(v.valid_from)} → ${v.valid_to ? fmtDate(v.valid_to) : "open"}`],
           ["Record", <span key="r" className="mono text-xs">#{v.record_seq}</span>],
-          ["Expression hash", <span key="h"><Hash value={v.ast_hash} n={10} /> {integrityIntact(v) ? <span className="text-[11px] text-slate-500">matches</span> : <Badge code="FAIL" label="MISMATCH" />}</span>],
+          ["Expression hash", <span key="h"><Hash value={v.ast_hash} n={10} /> {integrityIntact(v) ? <span className="text-[11px] text-slate-500">matches</span> : <Badge tone="bad" label="MISMATCH" title="The stored expression does not match its recorded hash (or its integrity was not reported)" />}</span>],
         ]} />
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div className="min-w-0"><div className="text-[12px] font-medium text-slate-600">Rationale</div>
@@ -117,7 +118,7 @@ function Uses({ lineage, versionId, snapshots }: { lineage: string; versionId: s
           <div className="flex flex-wrap items-center gap-2 text-[13px]">
             <span className="font-medium">{fmtDate(u.periodFrom)} → {fmtDate(u.periodTo)}</span>
             {u.state && <Badge code={u.state} />}
-            {u.perspective && <span className="mono text-[11px] text-slate-500">{u.perspective}</span>}
+            {u.perspective && <span className="text-[11px] text-slate-500" title={`Recorded as ${u.perspective}`}>{codeLabel(u.perspective)}</span>}
           </div>
           <p className="mt-0.5 text-[11px] text-slate-500">Snapshot <span className="mono">{u.snapshotId.slice(0, 8)}…</span>{u.recordCutoffSeq !== null && <> · record cutoff #{u.recordCutoffSeq}</>}{u.createdAt && <> · frozen {fmtDate(u.createdAt, true)}</>}</p>
           {u.pinnedOnly ? <p className="mt-1 text-xs text-slate-600">Pinned by this snapshot, but no segment was evaluated under it.</p> : u.segments.map((g, k) => (

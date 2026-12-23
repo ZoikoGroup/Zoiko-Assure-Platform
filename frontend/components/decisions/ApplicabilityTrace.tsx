@@ -3,12 +3,15 @@
 import { useState } from "react";
 import { useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
-import { A, Badge, Card, ErrorBox, PageHeader, Table } from "@/components/ui";
+import { A, Badge, ErrorBox, ListCard, PageHeader, Table, ToolbarSelect, useRetrievedAt } from "@/components/ui";
+import { codeLabel } from "@/lib/codes";
+import { MissingFacts } from "@/components/Trace";
 
 const OUTCOMES = ["APPLIES", "DOES_NOT_APPLY", "UNCERTAIN"];
 
 export function ApplicabilityTrace() {
   const evals = useApi<any[]>("/applicability/evaluations");
+  const retrievedAt = useRetrievedAt(evals);
   const [subject, setSubject] = useState("");
   const [obligation, setObligation] = useState("");
   const [outcome, setOutcome] = useState("");
@@ -24,18 +27,23 @@ export function ApplicabilityTrace() {
         subtitle="Every applicability evaluation and the inputs it used."
         help="Each evaluation is an immutable record bound to a frozen input bundle, rule version and record cutoff. Open one to see each predicate, the exact fact revision it used, and the tri-valued result." />
       <ErrorBox error={evals.error} />
-      <Card title={`${evals.data ? rows.length : "…"} evaluation(s)`} actions={<>
-        <select aria-label="Filter by subject" className="input w-44 py-1 text-xs" value={subject} onChange={(e) => setSubject(e.target.value)}>
-          <option value="">All subjects</option>{subjects.map((s) => <option key={s}>{s}</option>)}
-        </select>
-        <select aria-label="Filter by obligation" className="input w-52 py-1 text-xs" value={obligation} onChange={(e) => setObligation(e.target.value)}>
-          <option value="">All obligations</option>{obligations.map((o) => <option key={o}>{o}</option>)}
-        </select>
-        <select aria-label="Filter by outcome" className="input w-40 py-1 text-xs" value={outcome} onChange={(e) => setOutcome(e.target.value)}>
-          <option value="">All outcomes</option>{OUTCOMES.map((o) => <option key={o}>{o}</option>)}
-        </select>
-      </>}>
-        <Table head={["Subject", "Obligation", "Outcome", "Current determination", "Effective at", "Cutoff", "Rule", "Trigger", "Missing facts"]} empty={evals.data !== null && rows.length === 0} loading={!evals.data && !evals.error}>
+      <ListCard title="Evaluations" shown={rows.length} total={evals.data ? all.length : undefined}
+        toolbar={<>
+          <ToolbarSelect label="Filter by subject" className="sm:w-44" value={subject} onChange={(e) => setSubject(e.target.value)}>
+            <option value="">All subjects</option>{subjects.map((s) => <option key={s} value={s}>{s}</option>)}
+          </ToolbarSelect>
+          <ToolbarSelect label="Filter by obligation" className="sm:w-52" value={obligation} onChange={(e) => setObligation(e.target.value)}>
+            <option value="">All obligations</option>{obligations.map((o) => <option key={o} value={o}>{o}</option>)}
+          </ToolbarSelect>
+          <ToolbarSelect label="Filter by outcome" className="sm:w-40" value={outcome} onChange={(e) => setOutcome(e.target.value)}>
+            <option value="">All outcomes</option>{OUTCOMES.map((o) => <option key={o} value={o}>{codeLabel(o)}</option>)}
+          </ToolbarSelect>
+        </>}
+        refresh={{ loading: evals.loading, onRefresh: evals.reload, at: retrievedAt }}>
+        <Table head={["Subject", "Obligation", "Outcome", "Current determination", "Effective at", "Cutoff", "Rule", "Trigger", "Missing facts"]} empty={evals.data !== null && rows.length === 0} loading={!evals.data && !evals.error}
+          emptyTitle={all.length ? "No evaluations match these filters" : "No applicability evaluations yet"}
+          emptyDescription={all.length ? undefined : "Evaluations appear here when applicability rules are run for your subjects."}
+          emptyAction={all.length && (subject || obligation || outcome) ? <button type="button" className="btn-ghost" onClick={() => { setSubject(""); setObligation(""); setOutcome(""); }}>Clear filters</button> : undefined}>
           {rows.map((e) => (
             <tr key={e.evaluation_id}>
               <td className="td">{e.subject.display_name}</td>
@@ -46,12 +54,12 @@ export function ApplicabilityTrace() {
               <td className="td text-xs">{fmtDate(e.effective_at, true)}</td>
               <td className="td mono text-xs">#{e.record_cutoff_seq}</td>
               <td className="td mono text-xs">v{e.rule_version.version}</td>
-              <td className="td mono text-[11px]">{e.trigger}</td>
-              <td className="td text-xs">{(e.missing_facts || []).map((m: any) => (typeof m === "string" ? m : `${m.fact_definition ?? m.fact} (${m.reason_code ?? m.reason})`)).join(", ") || "—"}</td>
+              <td className="td text-xs" title={e.trigger ? `Recorded as ${e.trigger}` : undefined}>{e.trigger ? codeLabel(e.trigger) : "—"}</td>
+              <td className="td text-xs"><MissingFacts facts={e.missing_facts} /></td>
             </tr>
           ))}
         </Table>
-      </Card>
+      </ListCard>
     </>
   );
 }

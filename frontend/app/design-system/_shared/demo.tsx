@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { AlertTriangle, Check, RotateCcw } from "lucide-react";
 import { Button, Callout, Card, DescriptionList, EmptyState, ErrorState, PlaneBadge, SkeletonText, STATUS_ICON, STATUS_TONE, TabPanel, Tabs, type Plane } from "@/components/ds";
 import { useAuth } from "@/lib/actor";
-import { permissionText, rolesText, useCan } from "@/lib/roles";
+import { NO_WIDE_ROLE, permissionText, roleLabels, rolesShown, rolesText, useCan } from "@/lib/roles";
 
 /* Shared scaffolding for the Design Governance prototypes (High-Assurance Flows, Super Admin Planes). Every prototype is
    a client-side demonstration on sample data: nothing here calls the backend. The frame says so every time, names the
@@ -100,10 +100,13 @@ export const Section = ({ title, children, aside }: { title: string; children: R
 /** Marks a value as illustrative sample data. */
 export const Sample = () => <span className="ml-1.5 rounded-chip border border-dashed border-line-strong px-1 type-caption text-fg-muted">sample</span>;
 
-/** The signed-in person, from the session (the one real input the demos use). */
+/** The signed-in person, from the session (the one real input the demos use). `roles` lists the role labels as the rest
+ *  of the interface does ("Encoding Engineer (Zoiko)"); `rolesInText` names the same roles for use inside brackets or a
+ *  sentence, as role explanations do (lib/roleWording.ts: "Encoding Engineer – Zoiko", never brackets inside brackets).
+ *  With no organisation-wide role, both read "No organisation-wide role" (NO_WIDE_ROLE), as role explanations do. */
 export function useYou() {
   const { me } = useAuth();
-  return { name: (me?.display_name ?? "You").replace(/\s*\(.*\)/, ""), roles: rolesText(me) || "no roles", authority: me?.authority_basis ?? null };
+  return { name: (me?.display_name ?? "You").replace(/\s*\(.*\)/, ""), roles: rolesText(me) || NO_WIDE_ROLE, rolesInText: rolesShown(roleLabels(me)), authority: me?.authority_basis ?? null };
 }
 
 /** Simulated progress for a demo operation, cleared on unmount. `failAt` stops it there with a failure. */

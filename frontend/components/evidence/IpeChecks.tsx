@@ -3,7 +3,7 @@
 import { useId, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Modal, PageHeader, PermissionNote, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, Modal, PageHeader, PermissionNote, ReasonList, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 
 const DISPOSITIONS = ["SOURCE_DEFECT", "CONNECTOR_DEFECT", "CONFIG_SCOPE", "MAPPING_DEFECT", "ACCEPTED_LIMITATION", "FALSE_POSITIVE"];
 
@@ -41,10 +41,10 @@ function Anomalies() {
         emptyTitle="No IPE anomalies" emptyDescription="Anomalies appear here when an IPE check on a source run fails.">
         {data?.map((x) => (
           <tr key={x.anomaly_id}>
-            <td className="td mono text-xs">{x.check_id}</td><td className="td mono text-xs">{x.anomaly_class}</td><td className="td text-xs">{x.dimension}</td>
+            <td className="td mono text-xs">{x.check_id}</td><td className="td text-xs"><ReasonList codes={[x.anomaly_class]} /></td><td className="td text-xs">{x.dimension}</td>
             <td className="td">{x.affected_count}<div className="mono text-[11px] text-slate-500">{(x.affected_keys || []).slice(0, 4).join(", ")}</div></td>
-            <td className="td"><Badge code={x.severity === "CRITICAL" || x.severity === "HIGH" ? "FAIL" : "WARN"} label={x.severity} /></td>
-            <td className="td text-xs">{x.disposition_code ? <><Badge code="CLOSED" label={x.disposition_code} /><div className="text-slate-500">{x.disposition_rationale}</div></> : "—"}</td>
+            <td className="td"><Severity value={x.severity} /></td>
+            <td className="td text-xs">{x.disposition_code ? <><Badge code={x.disposition_code} tone="good" label={x.disposition_code} explain={`Disposition recorded as ${x.disposition_code}. A disposition is a governed record; it never edits the original check result.`} /><div className="text-slate-500">{x.disposition_rationale}</div></> : "—"}</td>
             <td className="td"><A href={`/ipe/${x.source_run_id}`}>Run</A> {!x.disposition_code && <button className="btn-ghost" disabled={!perm.can("assurance_review")} title={perm.why("assurance_review")} onClick={() => { a.setError(null); setWhy(""); setSel(x); }}>Disposition</button>}</td>
           </tr>
         ))}
@@ -59,6 +59,14 @@ function Anomalies() {
       </Modal>
     </Card>
   );
+}
+
+/** An anomaly's recorded severity in words (HIGH reads "High"), red when critical or high and amber otherwise. The colour
+ *  is all the pill takes from a status, so its tooltip names the recorded severity, not a status the anomaly does not
+ *  hold (engines/ipe.py records HIGH for a failed check and MEDIUM otherwise). */
+function Severity({ value }: { value?: string | null }) {
+  if (!value) return <>—</>;
+  return <Badge code={value} tone={value === "CRITICAL" || value === "HIGH" ? "bad" : "warn"} title={`Severity recorded as ${value}`} />;
 }
 
 function Policies() {

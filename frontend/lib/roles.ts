@@ -2,7 +2,10 @@
 
 import { useCallback } from "react";
 import { personaOf, useAuth, type Me, type RoleAssignment } from "./actor";
+import { NO_WIDE_ROLE, rolesShown, rolesSubject, toYourRoles, unavailableText } from "./roleWording";
 import SCREEN_ACCESS from "./screen-access.json";
+
+export { NO_WIDE_ROLE, rolesShown, rolesSubject, toYourRoles };
 
 /* Plain-English names for the backend role catalogue (backend/app/security.py ROLE_PERMISSIONS) and the permissions
    they grant. Display only: the backend decides what every role may do. Codes stay visible beside the names so
@@ -67,7 +70,10 @@ export const ROLE_CODES = Object.keys(ROLES);
 export const roleLabel = (code: string) => ROLES[code]?.label ?? code;
 export const roleAbout = (code: string) => ROLES[code]?.about;
 export const permissionText = (code: string) => PERMISSIONS[code] ?? code;
-export const rolesText = (me: Pick<Me, "roles"> | null) => (me?.roles ?? []).map(roleLabel).join(", ");
+/** The names of the person's organisation- or platform-wide roles. A role explanation passes them to lib/roleWording.ts
+ *  (toYourRoles, unavailableText), which names them without nesting brackets. */
+export const roleLabels = (me: Pick<Me, "roles"> | null) => (me?.roles ?? []).map(roleLabel);
+export const rolesText = (me: Pick<Me, "roles"> | null) => roleLabels(me).join(", ");
 
 /** Where the signed-in person works. A customer organisation, or Zoiko's own staff, who belong to no organisation. */
 export function workContext(me: Me | null): { kind: "organisation" | "platform" | "content"; label: string; name: string; id?: string } {
@@ -121,8 +127,7 @@ export function useCan() {
   const canAny = useCallback((perms: readonly string[]) => perms.some((p) => !!me?.permissions?.includes(p)), [me]);
   const whyAny = useCallback((perms: readonly string[]) => {
     if (perms.some((p) => me?.permissions?.includes(p))) return undefined;
-    const held = heldByText(perms);
-    return `Not available to your role (${rolesText(me) || "none"}). Needs “${perms.map(permissionText).join("” or “")}”${held ? `, held by ${held}` : ""}.`;
+    return unavailableText(roleLabels(me), perms.map(permissionText), heldByText(perms));
   }, [me]);
   const why = useCallback((perm: string) => whyAny([perm]), [whyAny]);
   return { can, why, canAny, whyAny };

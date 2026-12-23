@@ -31,7 +31,7 @@ export function OrganizationReadOnlyNote() {
   return (
     <Notice>
       Requirements, provisions and obligation definitions are authored, verified and linked by Zoiko content operations.
-      Your organization reads them here; changes reach you through signed content releases.
+      Your organisation reads them here; changes reach you through signed content releases.
     </Notice>
   );
 }

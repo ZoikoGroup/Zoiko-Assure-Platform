@@ -7,9 +7,10 @@ import {
   controlPageHref, evaluatedTests, evaluationFindings, evaluationHref, evidenceHref, isEvaluationRecord, isMissing, readControlContext,
   recordedStanding, recordState, testFlags, testRunHref, windowNow, windowStatePath, type IssueRef, type RecentEvaluation,
 } from "@/lib/controlRecords";
-import { A, Badge, Card, EmptyState, Hash, Json, KV, Notice, PageHeader, Table } from "@/components/ui";
+import { A, Badge, Card, EmptyState, Hash, Json, KV, Notice, PageHeader, ReasonBadge, ReasonList, Table } from "@/components/ui";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { RecordBody, SectionRead, recordGate } from "@/components/ControlRecords";
+import { codeLabel } from "@/lib/codes";
 
 /* One stored ControlEvaluation (GET /control-evaluations/{id}): what it recorded and what it was derived from, exactly
    as stored (lib/controlRecords.ts). Beside it, from their own reads: whether a later evaluation of the control was
@@ -30,7 +31,7 @@ export default function ControlEvaluationPage() {
       <PageHeader kicker={<A href={controlPageHref(ciId, ctx)}>← Back to the control</A>} spec="WF-STA-02 Control Evaluation · ZA-STA-001 §18"
         title={title ? `Evaluation · ${title}` : "Control evaluation"}
         subtitle={d ? [d.definition?.key, d.subject?.display_name && `scope ${d.subject.display_name}`, e.created_at && `recorded ${fmtDate(e.created_at, true)}`].filter(Boolean).join(" · ") : undefined}
-        help="A stored control evaluation is immutable: it keeps the state derived for its window from the records known at its record cutoff, with the exact test runs and evidence it read. A later evaluation is a new record; this one is never changed." />
+        help="A stored control evaluation never changes: it keeps the state worked out for its window from the records known when it was made, with the exact test runs and evidence it read. A later evaluation is a new record." />
       <RecordBody state={state} error={read.error} loading={read.loading} reload={read.reload} what="control evaluation">
         {() => <Evaluation d={d} urlControlId={id} ctx={ctx} />}
       </RecordBody>
@@ -64,7 +65,7 @@ function Evaluation({ d, urlControlId, ctx }: { d: any; urlControlId: string; ct
         ]} />
         <div className="mt-3">
           <div className="text-[12px] font-medium text-slate-600">Reason codes</div>
-          {reasons.length ? <div className="mt-1 flex flex-wrap gap-1">{reasons.map((r) => <Badge key={r} code="WARN" label={r} />)}</div>
+          {reasons.length ? <div className="mt-1 flex flex-wrap gap-1">{reasons.map((r) => <ReasonBadge key={r} reason={r} />)}</div>
             : <p className="mt-0.5 text-[13px] text-slate-600">None recorded.</p>}
         </div>
         <p className="mt-3 text-xs text-slate-500">Evaluation ID <span className="mono select-all break-all">{e.evaluation_id}</span></p>
@@ -97,7 +98,7 @@ function Evaluation({ d, urlControlId, ctx }: { d: any; urlControlId: string; ct
                   <div className="text-[11px] text-slate-500">{[...testFlags(t), t.definition?.sourceClass, t.definition?.cadenceDays != null ? `every ${t.definition.cadenceDays} days` : null].filter(Boolean).join(" · ")}</div>
                 </td>
                 <td className="td">{t.status ? <Badge code={t.status} /> : "—"}</td>
-                <td className="td mono text-[11px]">{t.reasonCodes.join(", ") || "—"}</td>
+                <td className="td text-xs"><ReasonList codes={t.reasonCodes} /></td>
                 <td className="td text-xs">
                   {t.runs.length === 0 ? <span className="text-slate-500">None in window</span> : t.runs.map((r, j) => (
                     <div key={r.testRunId ?? j} className="mb-1 flex flex-wrap items-center gap-1">
@@ -149,9 +150,9 @@ function Standing({ e, ciId, ctx }: { e: any; ciId: string; ctx: ReturnType<type
             <SectionRead read={control} what="this control's recorded evaluations">
               {() => {
                 const s = recordedStanding(e, recent);
-                if (s.kind === "latest") return <p><Badge code="OK" label="LATEST" /> This is the most recently recorded evaluation of the control.</p>;
+                if (s.kind === "latest") return <p><Badge tone="good" label="LATEST" explain="The most recently recorded evaluation of this control." /> This is the most recently recorded evaluation of the control.</p>;
                 if (s.kind === "superseded") return (
-                  <p><Badge code="INFO" tone="info" label="EARLIER RECORD" /> A later evaluation was recorded on {fmtDate(s.latest.createdAt, true)} with state <Badge code={s.latest.state} />.{" "}
+                  <p><Badge tone="info" label="EARLIER RECORD" explain="Not the most recently recorded evaluation of this control: a later one has been recorded." /> A later evaluation was recorded on {fmtDate(s.latest.createdAt, true)} with state <Badge code={s.latest.state} />.{" "}
                     <A href={evaluationHref(ciId, s.latest.evaluationId, ctx)}>Open the latest evaluation</A></p>
                 );
                 return <p className="text-slate-600">Whether a later evaluation was recorded could not be told from the control&apos;s list.</p>;
@@ -170,7 +171,7 @@ function Standing({ e, ciId, ctx }: { e: any; ciId: string; ctx: ReturnType<type
                   <>
                     <p>
                       At the current record watermark{w.recordSeq != null ? <> (#{w.recordSeq})</> : null} this window derives <Badge code={w.state} />
-                      {w.kind === "same" ? " with the same reason codes: the result has not changed." : <> with reason codes <span className="mono text-xs">{w.reasonCodes.join(", ") || "none"}</span>: different from this record.</>}
+                      {w.kind === "same" ? " with the same reason codes: the result has not changed." : <> with reason codes <ReasonList codes={w.reasonCodes} empty="none" />: different from this record.</>}
                     </p>
                     {w.storedId && w.storedId !== e.evaluation_id && <p className="mt-1"><A href={evaluationHref(ciId, w.storedId, ctx)}>Open the stored evaluation of that result</A></p>}
                     <p className="mt-1 text-xs text-slate-500">Derived for display only; nothing is stored, and this record stays as it is.</p>
@@ -200,7 +201,7 @@ function Findings({ evaluationId }: { evaluationId: string }) {
               <Table head={["Issue", "Type", "State", "Raised"]}>
                 {mine.map((i) => (
                   <tr key={i.issue_id}>
-                    <td className="td font-medium">{i.title}</td><td className="td mono text-xs">{i.issue_type}</td>
+                    <td className="td font-medium">{i.title}</td><td className="td text-xs" title={i.issue_type}>{codeLabel(i.issue_type)}</td>
                     <td className="td"><Badge code={i.state} /></td><td className="td text-xs">{fmtDate(i.created_at, true)}</td>
                   </tr>
                 ))}

@@ -5,7 +5,7 @@ import Link from "next/link";
 import type { Me } from "@/lib/actor";
 import { fmtDate, fmtRange } from "@/lib/format";
 import { Badge, KV } from "@/components/ui";
-import { CODE, LINK, PANEL, PANEL_TITLE, codeWords, countriesOf, entitiesOf, plural, sentence, snapshotPeriods, stateOf, type Reads } from "./types";
+import { LINK, PANEL, PANEL_TITLE, codeWords, countriesOf, entitiesOf, plural, sentence, snapshotPeriods, stateOf, type Reads } from "./types";
 
 /* A. Organisation information. The organisation record (GET /org/tenant: status, contracting region, isolation tier,
    registration date) is read only for the roles it is served to; everyone who sees the Overview gets the name and
@@ -66,7 +66,7 @@ export function OrganisationCard({ r, me, opens }: { r: Reads; me: Me | null; op
     <section aria-labelledby="org-h" className={`${PANEL} px-5 pb-5 pt-5 sm:px-6`}>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h2 id="org-h" className={PANEL_TITLE}>Organisation profile</h2>
-        {t ? <span className={CODE}><Badge code={t.status} title={`Organisation status: ${t.status}`} /></span> : org === "loading" ? pending : null}
+        {t ? <Badge code={t.status} title={`Organisation status, recorded as ${t.status}`} /> : org === "loading" ? pending : null}
       </div>
       {/* Three columns: the profile sits in the page's two-thirds column on desktops. */}
       <KV cols={3} items={items} />

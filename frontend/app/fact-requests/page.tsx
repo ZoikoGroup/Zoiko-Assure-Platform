@@ -5,7 +5,7 @@ import { describeDetail, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { roleLabel, useCan } from "@/lib/roles";
 import Link from "next/link";
-import { A, Badge, Card, ErrorBox, LiveRegion, METRIC_GROUP, Notice, PageHeader, PermissionNote, Table } from "@/components/ui";
+import { A, Badge, ErrorBox, GuardedButton, ListCard, LiveRegion, METRIC_GROUP, Notice, PageHeader, PermissionNote, ReasonBadge, Table, useRetrievedAt } from "@/components/ui";
 import { AssertModal } from "@/components/AssertModal";
 import { reevaluationMessage } from "@/lib/factImpact";
 
@@ -13,9 +13,12 @@ import { reevaluationMessage } from "@/lib/factImpact";
    requests to decide) and the facts requested to finish applicability decisions. Counts are the records themselves;
    each opens the screen where the decision is made, and says whether the signed-in person's role can make it. */
 export default function FactRequests() {
-  const { data, error, reload } = useApi<any[]>("/fact-requests");
+  const { data, error, loading, reload } = useApi<any[]>("/fact-requests");
   const dets = useApi<any[]>("/applicability/determinations");
   const excs = useApi<any[]>("/exceptions");
+  // Refresh reads all three, so the queue figures above the list and the list itself are from the same moment.
+  const retrievedAt = useRetrievedAt({ loading, error, data }, dets, excs);
+  const refresh = () => { reload(); dets.reload(); excs.reload(); };
   const [target, setTarget] = useState<any>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const { can, why } = useCan();
@@ -23,7 +26,7 @@ export default function FactRequests() {
     <>
       <PageHeader spec="ZA-APP-001 §9 · WF-APP-04" title="My Work & Approvals"
         subtitle="Decisions waiting for sign-off, and facts needed to finish applicability decisions."
-        help="UNCERTAIN evaluations raise owned, due-dated requests for the material facts that are missing, stale, conflicting or of insufficient provenance." />
+        help="An evaluation whose outcome is uncertain raises owned, due-dated requests for the material facts that are missing, stale, conflicting or of insufficient provenance." />
       <PermissionNote perms={["manage_facts"]} actions={{ manage_facts: "Provide facts" }} />
       <ErrorBox error={error || dets.error || excs.error} />
       <LiveRegion>{msg && <div className="mb-4"><Notice tone="good">{msg}</Notice></div>}</LiveRegion>
@@ -36,27 +39,29 @@ export default function FactRequests() {
           hint="Approve or reject; not your own requests" failed={!!excs.error} />
         <WorkTile label="Fact requests open" href="#fact-requests" perm="manage_facts" can={can}
           value={data?.filter((r) => ["OPEN", "IN_PROGRESS"].includes(r.status)).length}
-          hint="Facts keeping decisions UNCERTAIN" failed={!!error} />
+          hint="Facts keeping decisions uncertain" failed={!!error} />
       </ul>
-      <Card title={<span id="fact-requests">Fact requests</span>}>
+      <ListCard title={<span id="fact-requests">Fact requests</span>} total={data ? data.length : undefined}
+        refresh={{ loading: loading || dets.loading || excs.loading, onRefresh: refresh, at: retrievedAt }}>
         <Table head={["Subject", "Fact", "Reason", "Owner role", "Due", "Status", "Linked evaluations", ""]} empty={data?.length === 0} loading={!data && !error}
-          emptyTitle="No fact requests" emptyDescription="Requests appear when an applicability evaluation is UNCERTAIN because a material fact is missing or stale.">
+          emptyTitle="No fact requests" emptyDescription="Requests appear when an applicability evaluation is uncertain because a material fact is missing or stale.">
           {data?.map((r) => {
             return (
               <tr key={r.request_id}>
                 <td className="td font-medium">{r.subject}</td>
                 <td className="td"><div className="mono text-xs">{r.fact_key}</div><div className="text-[11px] text-slate-500">{r.fact_label}</div></td>
-                <td className="td"><Badge code="UNKNOWN" label={r.reason_code} /></td>
+                {/* Words only for a Controlled Dictionary reason code; any other value exactly as recorded (lib/codes.ts). */}
+                <td className="td">{r.reason_code ? <ReasonBadge code="UNKNOWN" reason={r.reason_code} /> : "—"}</td>
                 <td className="td text-xs">{roleLabel(r.owner_role)}</td>
                 <td className="td text-xs">{fmtDate(r.due_at)}</td>
                 <td className="td"><Badge code={r.status} /></td>
                 <td className="td">{r.linked_evaluation_ids.map((e: string) => <div key={e}><A href={`/applicability/${e}`}>{e.slice(0, 8)}…</A></div>)}</td>
-                <td className="td">{["OPEN", "IN_PROGRESS"].includes(r.status) && <button className="btn-primary" disabled={!can("manage_facts")} title={why("manage_facts")} onClick={() => setTarget(r)}>Provide fact</button>}</td>
+                <td className="td">{["OPEN", "IN_PROGRESS"].includes(r.status) && <GuardedButton className="btn-primary" blocked={why("manage_facts")} onClick={() => setTarget(r)}>Provide fact</GuardedButton>}</td>
               </tr>
             );
           })}
         </Table>
-      </Card>
+      </ListCard>
       {target && <AssertModal key={target.fact_key} subjectId={target?.subject_id} fact={target} onClose={() => setTarget(null)}
         onDone={(r) => {
           setTarget(null);

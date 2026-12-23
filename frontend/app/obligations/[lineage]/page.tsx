@@ -14,13 +14,14 @@ import { useCan } from "@/lib/roles";
 import { singleFlight, type Issue } from "@/lib/issues";
 import { RAISE_ISSUE_PERMISSION, obligationIssueRule } from "@/lib/obligationIssues";
 import { IMPLEMENT_PERMISSION, controlAction } from "@/lib/controlShortcut";
-import { A, Badge, Card, CoverageBadge, ErrorBox, ExceptionBadge, Hash, Json, KV, LiveRegion, Modal, Notice, PageHeader, PeriodSelector, PermissionNote, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { A, Badge, Card, CoverageBadge, ErrorBox, GuardedButton, ExceptionBadge, Hash, Json, KV, LiveRegion, Modal, Notice, PageHeader, PeriodSelector, PermissionNote, ReasonList, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
 import { ExprTrace, SegmentRibbon, TreatmentList } from "@/components/Trace";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
-import { severityCode } from "@/components/issues/IssueLifecycle";
+import { SeverityBadge } from "@/components/issues/IssueLifecycle";
 import { RaiseObligationIssueDialog, type RaiseIssueResult } from "@/components/issues/RaiseObligationIssue";
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
+import { codeLabel, countOf } from "@/lib/codes";
 
 export default function Dossier() {
   const { lineage } = useParams<{ lineage: string }>();
@@ -114,7 +115,7 @@ function RaisedNotice({ result: { issue, created } }: { result: RaiseIssueResult
   return (
     <div className="mb-4"><Notice tone={created ? "good" : "info"}>
       {created ? (
-        <>Issue raised: <span className="font-medium">{issue.title}</span> · <span className="mono text-xs">{issue.issue_type}</span> · {issue.severity} · {issue.priority} · <Badge code={issue.state} />.
+        <>Issue raised: <span className="font-medium">{issue.title}</span> · <span title={issue.issue_type}>{codeLabel(issue.issue_type)}</span> · {issue.severity} · {issue.priority} · <Badge code={issue.state} />.
           {" "}It has no owner yet: assign and work it in {work}. Raising it changed no assurance, control or obligation state.</>
       ) : (
         <>Already covered: your request was linked to the open issue <span className="font-medium">{issue.title}</span> <Badge code={issue.state} />, which covers this condition.
@@ -136,8 +137,8 @@ function ObligationIssues({ issues, name, freshIssueId }: { issues: Issue[]; nam
         {rows.map((i) => (
           <tr key={i.issue_id} className={i.issue_id === freshIssueId ? "bg-emerald-50/70" : undefined}>
             <td className="td min-w-48 text-sm font-medium text-slate-900">{i.title}</td>
-            <td className="td mono text-xs">{i.issue_type}</td>
-            <td className="td"><Badge code={severityCode(i.severity)} label={i.severity} /></td>
+            <td className="td text-xs" title={i.issue_type}>{codeLabel(i.issue_type)}</td>
+            <td className="td"><SeverityBadge severity={i.severity} /></td>
             <td className="td text-xs">{i.priority}</td>
             <td className="td"><Badge code={i.state} /></td>
             <td className="td text-xs">{i.owner_actor_id ? name(i.owner_actor_id) : <span className="text-slate-500">Not assigned</span>}</td>
@@ -161,7 +162,7 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
   const tab = (t: string) => <button type="button" className="text-xs text-navy-700 hover:underline" onClick={() => go(t)}>{t} →</button>;
   const steps = [
     { label: "Requirement", about: "What the law requires, and of whom.",
-      status: <>{d.provisions.length} provision(s){d.provisions[0] && <> · <span className="mono text-xs">{d.provisions[0].locator}</span> · {d.provisions[0].duty_bearer}</>}</>,
+      status: <>{countOf(d.provisions.length, "provision")}{d.provisions[0] && <> · <span className="mono text-xs">{d.provisions[0].locator}</span> · {d.provisions[0].duty_bearer}</>}</>,
       action: tab("Legal basis") },
     { label: "Applicability", about: "Why it applies: the subject's facts evaluated against the encoded rule.",
       status: d.determination ? <><Badge code={d.determination.outcome} /> for {d.subject.display_name} · determination <Badge code={d.determination.state} /></> : "No determination recorded",
@@ -170,15 +171,16 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
       status: <><Badge code={d.obligation.lifecycle} /> {d.attestation ? <>adopted by {name(d.attestation.actor_id)} on {fmtDate(d.attestation.signed_at)}</> : "not attested"}</>,
       action: tab("Revisions") },
     { label: "Controls", about: "The shared controls its satisfaction expression requires.",
-      status: <>{d.controls.length} required · {implemented} implemented{missing > 0 && <> · <Badge code="MISSING" label={`${missing} MISSING`} /></>}</>,
+      status: <>{d.controls.length} required · {implemented} implemented{missing > 0 && <> · <Badge tone="warn" label={`${missing} MISSING`}
+        explain={`${countOf(missing, "required control has", "required controls have")} no implementation for this obligation's subject or its legal entity.`} /></>}</>,
       action: tab("Expression & controls") },
     { label: "Evidence", about: "Each control's tests carry their own evidence (open a control); recurring duties also need evidence per occurrence.",
-      status: d.occurrences.length ? <>{d.occurrences.length} occurrence(s) · {fulfilled} with fulfilment recorded</> : "No occurrences scheduled",
+      status: d.occurrences.length ? <>{countOf(d.occurrences.length, "occurrence")} · {fulfilled} with fulfilment recorded</> : "No occurrences scheduled",
       action: tab("Occurrences") },
     { label: "Assurance", about: "The most recently frozen snapshot, computed by the backend for a named period and record cutoff from everything above. Never edited by hand.",
-      status: latest ? <><Badge code={latest.state} /> {fmtDate(latest.period_from)} → {fmtDate(latest.period_to)} · <span className="mono text-[11px]">{latest.perspective}</span>
+      status: latest ? <><Badge code={latest.state} /> {fmtDate(latest.period_from)} → {fmtDate(latest.period_to)} · <span title={`Recorded as ${latest.perspective}`}>{codeLabel(latest.perspective)}</span>
         · record cutoff <span className="mono text-[11px]">#{latest.record_cutoff_seq}</span> · frozen {fmtDate(latest.created_at, true)}
-        {latest.reason_codes?.length > 0 && <span className="mono text-[11px] text-amber-700"> · {latest.reason_codes.join(", ")}</span>}</> : <Badge code="NOT_EVALUATED" label="NOT ASSESSED" />,
+        {latest.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"> · <ReasonList codes={latest.reason_codes} /></span>}</> : <Badge code="NOT_EVALUATED" label="Not assessed" title="No period snapshot has been frozen for this obligation yet" />,
       action: tab("Period assurance") },
   ];
   return (
@@ -201,8 +203,8 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
       </Card>
       {(approved > 0 || openIssues > 0) && (
         <Notice tone="warn">
-          {approved > 0 && <>{approved} approved exception(s) apply to this obligation. They are shown beside the assurance state and never change it. </>}
-          {openIssues > 0 && <>{openIssues} open issue(s) relate to it: see <A href="/governance?tab=issues">Findings &amp; Actions</A>.</>}
+          {approved > 0 && <>{countOf(approved, "approved exception")} {approved === 1 ? "applies" : "apply"} to this obligation. They are shown beside the assurance state and never change it. </>}
+          {openIssues > 0 && <>{countOf(openIssues, "open issue")} {openIssues === 1 ? "relates" : "relate"} to it: see <A href="/governance?tab=issues">Findings &amp; Actions</A>.</>}
         </Notice>
       )}
       <ObligationIssues issues={d.issues} name={name} freshIssueId={freshIssueId} />
@@ -263,10 +265,10 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
           <PeriodSelector required from={from} to={to} onChange={(f, t) => { setFrom(f); setTo(t); }} />
           <div><label className="label" htmlFor={`${fid}-cutoff`}>Record cutoff seq (blank = current watermark)</label><input id={`${fid}-cutoff`} type="number" className="input w-36" value={cutoff} onChange={(e) => setCutoff(e.target.value)} /></div>
           <button className="btn-ghost" disabled={a.busy || !from || !to} onClick={() => a.run(async () => { const p = await api(`/obligations/${lineage}/preview`, { method: "POST", json: body() }); clearVerdict(); setPreview(p); setSeg(0); })}>Preview</button>
-          <button className="btn-primary" disabled={a.busy || !from || !to || !canAny(FREEZE)} title={whyAny(FREEZE)} onClick={() => a.run(async () => {
+          <GuardedButton className="btn-primary" disabled={a.busy || !from || !to} blocked={whyAny(FREEZE)} onClick={() => a.run(async () => {
             const r = await api(`/obligations/${lineage}/snapshots`, { method: "POST", json: body() });
             setPreview(null); await reload(); selectSnapshot(r.snapshot_id);
-          })}>Freeze snapshot</button>
+          })}>Freeze snapshot</GuardedButton>
         </div>
       </Card>
 
@@ -294,7 +296,7 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-sm">Whole-period state</span><Badge code={view.state} />
               <span className="text-xs text-slate-600">{fmtDate(period[0])} → {fmtDate(period[1])} (end exclusive)</span>
-              {view.reason_codes?.map((r: string) => <span key={r} className="mono text-[11px] text-amber-700">{r}</span>)}
+              {view.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"><ReasonList codes={view.reason_codes} /></span>}
               <TreatmentList treatments={view.exception_treatments} />
             </div>
             <SegmentRibbon segments={view.segments} excluded={view.excluded_segments || []} period={period} onSelect={setSeg} selected={seg} />
@@ -308,7 +310,7 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
                 <tr key={i} onClick={() => setSeg(i)} className={`cursor-pointer ${seg === i ? "bg-brand-50" : "hover:bg-navy-50"}`}>
                   <td className="td text-xs">{fmtDate(x.segment_range[0])} → {fmtDate(x.segment_range[1])}</td>
                   <td className="td"><Badge code={x.assurance_state} /></td><td className="td"><Badge code={x.expression_result} /></td>
-                  <td className="td mono text-[11px]">{x.reason_codes.join(", ") || "—"}</td>
+                  <td className="td text-[11px]"><ReasonList codes={x.reason_codes} /></td>
                   <td className="td">{x.exception_treatments.map((t: any) => <ExceptionBadge key={t.exception_id} state={t.state} />)}</td>
                   <td className="td text-xs">{x.coalesced_from ?? 1}</td>
                 </tr>
@@ -325,7 +327,7 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
                   {s.leaf_evaluations.map((l: any) => (
                     <div key={l.control_evaluation_id + l.control_key} className="mb-2 text-xs">
                       <div className="flex items-center gap-2"><span className="mono">{l.control_key}</span><Badge code={l.control_state} /></div>
-                      <div className="text-slate-500">rule {l.precedence_rule} {l.reason_codes.join(", ")}</div>
+                      <div className="text-slate-500">rule {l.precedence_rule} <ReasonList codes={l.reason_codes} empty={null} /></div>
                     </div>
                   ))}
                   {s.exception_treatments.length > 0 && <Notice tone="warn">An approved exception is a governance treatment shown alongside the state. It never turns a gap into PROVEN.</Notice>}
@@ -365,7 +367,7 @@ function ProofGaps({ segments, excluded, onInspect }: { segments: any[]; exclude
               <td className="td whitespace-nowrap text-xs">{fmtDate(s.segment_range[0], true)} → {fmtDate(s.segment_range[1], true)}</td>
               <td className="td whitespace-nowrap text-xs">{fmtDuration(s.segment_range[0], s.segment_range[1])}</td>
               <td className="td"><Badge code={s.assurance_state} /></td>
-              <td className="td mono text-[11px]">{s.reason_codes?.join(", ") || "—"}</td>
+              <td className="td text-[11px]"><ReasonList codes={s.reason_codes} /></td>
               <td className="td">{s.exception_treatments?.length ? s.exception_treatments.map((t: any) => <ExceptionBadge key={t.exception_id} state={t.state} />) : <span className="text-xs text-slate-500">None</span>}</td>
               <td className="td"><button type="button" className="btn-ghost text-xs" onClick={() => onInspect(i)}>Inspect segment</button></td>
             </tr>
@@ -410,7 +412,7 @@ function Controls({ d, lineage }: { d: any; lineage: string }) {
               <tr key={c.control_key}>
                 <td className="td"><div className="mono text-xs">{c.control_key}</div><div className="text-[11px] text-slate-500">{c.title}</div></td>
                 <td className="td">{act.kind === "open" ? <A href={act.href}>open<span className="sr-only"> {c.control_key}</span></A> : (
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><Badge code="MISSING" />
+                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><Badge tone="warn" label="Missing" explain="No implementation of this control was found for this obligation's subject, or for its legal entity." />
                     {act.kind === "implement" && <A href={act.href}>Implement control<span className="sr-only"> {c.control_key}</span></A>}</span>
                 )}</td>
                 <td className="td text-xs">{c.implementation?.method ?? "—"}</td>
@@ -538,11 +540,11 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
           <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-exc-reason`}>Request exception — reason (required)</label><input id={`${fid}-exc-reason`} required className="input" value={exc.reason} onChange={(e) => setExc({ ...exc, reason: e.target.value })} /></div>
           <div><label className="label" htmlFor={`${fid}-exc-from`}>From (required)</label><input id={`${fid}-exc-from`} type="date" required className="input" value={exc.valid_from} onChange={(e) => setExc({ ...exc, valid_from: e.target.value })} /></div>
           <div><label className="label" htmlFor={`${fid}-exc-to`}>To (required)</label><input id={`${fid}-exc-to`} type="date" required className="input" value={exc.valid_to} onChange={(e) => setExc({ ...exc, valid_to: e.target.value })} /></div>
-          <div className="sm:col-span-2"><button className="btn-primary" disabled={!exc.reason.trim() || !exc.valid_from || !exc.valid_to || a.busy || !canRequest} title={why("request_exception")} onClick={() => a.run(async () => {
+          <div className="sm:col-span-2"><GuardedButton className="btn-primary" disabled={!exc.reason.trim() || !exc.valid_from || !exc.valid_to || a.busy} blocked={why("request_exception")} onClick={() => a.run(async () => {
             await api("/exceptions", { method: "POST", json: { target_type: "OBLIGATION", target_id: lineage, reason: exc.reason.trim(), valid_from: new Date(exc.valid_from).toISOString(), valid_to: new Date(exc.valid_to).toISOString() } });
             setExc({ reason: "", valid_from: "", valid_to: "" }); toast("Exception requested. It now needs approval by someone other than you.", "good");
             reload();
-          })}>{a.busy ? "Requesting…" : "Request exception"}</button> <A href="/governance">Approve in governance →</A></div>
+          })}>{a.busy ? "Requesting…" : "Request exception"}</GuardedButton> <A href="/governance">Approve in governance →</A></div>
         </div>
       </Card>
       <Card title="Compensating controls" subtitle="Approval creates a new satisfaction-expression version with an explicit COMPENSATION branch — never a manual green flag.">
@@ -566,12 +568,12 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
           <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-comp-rationale`}>Equivalence rationale (required, ≥ 20 chars)</label><textarea id={`${fid}-comp-rationale`} required className="input" rows={2} value={comp.rationale} onChange={(e) => setComp({ ...comp, rationale: e.target.value })} /></div>
           <div className="sm:col-span-2"><CompensationSoDNote id={`${fid}-comp-sod`} stage="propose" /></div>
           <div><label className="label" htmlFor={`${fid}-comp-from`}>Valid from (required)</label><input id={`${fid}-comp-from`} type="date" required className="input" value={comp.valid_from} onChange={(e) => setComp({ ...comp, valid_from: e.target.value })} /></div>
-          <div className="flex items-end"><button className="btn-primary" aria-describedby={`${fid}-comp-sod`} disabled={!comp.compensating.trim() || !comp.valid_from || c.busy || !canRequest} title={why("request_exception")} onClick={() => c.run(async () => {
+          <div className="flex items-end"><GuardedButton className="btn-primary" aria-describedby={`${fid}-comp-sod`} disabled={!comp.compensating.trim() || !comp.valid_from || c.busy} blocked={why("request_exception")} onClick={() => c.run(async () => {
             await api("/compensations", { method: "POST", json: { obligation_lineage_id: lineage, primary_control_key: comp.primary_control_key,
               compensating_control_keys: comp.compensating.split(",").map((x) => x.trim()).filter(Boolean), equivalence_rationale: comp.rationale, valid_from: new Date(comp.valid_from).toISOString() } });
             setComp({ ...comp, compensating: "", rationale: "", valid_from: "" }); toast("Compensating control proposed for approval.", "good");
             reload();
-          })}>{c.busy ? "Proposing…" : "Propose compensation"}</button></div>
+          })}>{c.busy ? "Proposing…" : "Propose compensation"}</GuardedButton></div>
         </div>
       </Card>
       {historyOf && (

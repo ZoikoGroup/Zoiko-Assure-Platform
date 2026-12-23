@@ -2,10 +2,11 @@
 
 import { useId, useRef, useState } from "react";
 import { API, ApiError, api, download, responseError, useApi } from "@/lib/api";
+import { codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
 import { singleFlight } from "@/lib/issues";
-import { Badge, Card, ErrorBox, Hash, Json, LiveRegion, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { Badge, Card, ErrorBox, GuardedButton, Hash, Json, LiveRegion, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
 
 export function AuditPackages() {
   const { data, error, reload } = useApi<any[]>("/packages");
@@ -86,14 +87,14 @@ export function AuditPackages() {
               <label key={o.lineage_id} className="flex items-center gap-2 py-1 text-sm">
                 <input type="checkbox" checked={sel.includes(o.lineage_id)} onChange={(e) => setSel(e.target.checked ? [...sel, o.lineage_id] : sel.filter((x) => x !== o.lineage_id))} />
                 {o.definition.title} <Badge code={o.latest_snapshot.state} />
-                <span className="text-xs text-slate-500">{fmtDate(o.latest_snapshot.period_from)} → {fmtDate(o.latest_snapshot.period_to)} · <span className="mono">{o.latest_snapshot.perspective}</span> · cutoff #{o.latest_snapshot.record_cutoff_seq}</span>
+                <span className="text-xs text-slate-500">{fmtDate(o.latest_snapshot.period_from)} → {fmtDate(o.latest_snapshot.period_to)} · <span title={`Recorded as ${o.latest_snapshot.perspective}`}>{codeLabel(o.latest_snapshot.perspective)}</span> · cutoff #{o.latest_snapshot.record_cutoff_seq}</span>
               </label>
             ))}
           </fieldset>
           <label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" checked={f.include_payloads} onChange={(e) => setF({ ...f, include_payloads: e.target.checked })} />Include decrypted evidence payloads</label>
-          <div className="mt-4"><button className="btn-primary" disabled={!can("package") || !f.entity_id || !f.period_from || !f.period_to || !sel.length || a.busy} aria-busy={a.busy || undefined} title={why("package")} onClick={build}>{a.busy ? "Building & signing…" : "Build signed package"}</button></div>
+          <div className="mt-4"><GuardedButton className="btn-primary" disabled={!f.entity_id || !f.period_from || !f.period_to || !sel.length || a.busy} aria-busy={a.busy || undefined} blocked={why("package")} onClick={build}>{a.busy ? "Building & signing…" : "Build signed package"}</GuardedButton></div>
         </Card>
-        <Card title="Independent verification" subtitle="Upload any package. It is checked with the same logic as the standalone verifier (backend/verifier/verify_package.py), with no login or tenant secret.">
+        <Card title="Independent verification" subtitle="Upload any package to check its signatures and contents. The check uses the same logic as the standalone verifier given to auditors, and needs no sign-in or organisation secret.">
           <ErrorBox error={vr.error} />
           <input type="file" accept=".zip" aria-label="Package file to verify (.zip)" className="input" disabled={vr.busy} onChange={(e) => chooseFile(e.target.files?.[0] ?? null)} />
           <button className="btn-primary mt-2" disabled={!file || vr.busy} aria-busy={vr.busy || undefined} onClick={verifyUpload}>{vr.busy ? "Verifying…" : "Verify upload"}</button>

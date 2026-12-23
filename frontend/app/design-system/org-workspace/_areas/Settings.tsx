@@ -44,7 +44,7 @@ export function Settings() {
     <DemoFrame id="ow-settings" plane="workspace" title="Organization settings"
       intro="The organization's own record: its profile, the legal entities in scope, the jurisdictions they bring, where their data lives, and which configuration the application offers."
       app={{ screen: "Cells & Residency", route: "/admin/cells", action: "GET /org/tenant · POST /org/entities", permission: "manage_tenant",
-        enforced: ["Reading the record needs an organization account; Zoiko staff are refused (403, INV-14)", "Registering a legal entity needs Manage tenant", "The server places each new entity in its own cell; a request naming a cell is rejected", "Legal name, contracting region and isolation tier are fixed when the organization is registered"] }}
+        enforced: ["Reading the record needs an organization account; Zoiko staff are refused (403)", "Registering a legal entity needs Manage tenant", "The server places each new entity in its own cell; a request naming a cell is rejected", "Legal name, contracting region and isolation tier are fixed when the organization is registered"] }}
       availability={{ level: "partial", note: "The organization record, entities and cells are readable and an Organisation Admin can register a legal entity. There are no editable organization settings or preferences: the preference fields are proposals and are not stored." }}
       empty={{ title: "No organization record", description: "Your account is not a member of a customer organization." }}>
       <Body />
@@ -111,7 +111,7 @@ function Body() {
                 ]} />
               </div>
             )}
-            {live.state === "off" && <p className="type-caption text-fg-muted">Off by default. Zoiko staff and the Super Admin are refused (INV-14), which shows as an error here.</p>}
+            {live.state === "off" && <p className="type-caption text-fg-muted">Off by default. Zoiko staff and the Super Admin are refused, which shows as an error here.</p>}
           </div>
         </Card>
       </div>

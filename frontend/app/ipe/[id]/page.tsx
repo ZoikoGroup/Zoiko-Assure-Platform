@@ -6,7 +6,8 @@ import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Hash, Json, KV, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, Hash, Json, KV, Notice, PageHeader, PermissionNote, ReasonBadge, ReasonList, Table, useAction } from "@/components/ui";
+import { codeLabel } from "@/lib/codes";
 
 export default function SourceRunPage() {
   const { id } = useParams<{ id: string }>();
@@ -45,7 +46,7 @@ export default function SourceRunPage() {
               ["Extraction contract", <span key="x" className="mono text-xs">{d.extraction_contract?.source_object} v{d.extraction_contract?.version}</span>],
               ["Mapping contract", <span key="m" className="mono text-xs">v{d.mapping_contract?.version}</span>],
             ]} />
-            {ie?.reason_codes?.length > 0 && <div className="mt-3 flex flex-wrap gap-1">{ie.reason_codes.map((x: string) => <Badge key={x} code="FAIL" label={x} />)}</div>}
+            {ie?.reason_codes?.length > 0 && <div className="mt-3 flex flex-wrap gap-1">{ie.reason_codes.map((x: string) => <ReasonBadge key={x} code="FAIL" reason={x} />)}</div>}
           </Card>
 
           {eq && (
@@ -72,7 +73,7 @@ export default function SourceRunPage() {
             <Table head={["Check", "Family", "Dimension", "Result", "Reason", "Detail"]} empty={!ie?.checks?.length}>
               {ie?.checks?.map((c: any) => (
                 <tr key={c.check_id}><td className="td mono text-xs">{c.check_id}</td><td className="td text-xs">{c.family}</td><td className="td text-xs">{c.dimension}</td>
-                  <td className="td"><Badge code={c.result} /></td><td className="td mono text-[11px]">{c.reason_code ?? "—"}</td><td className="td max-w-md break-all text-[11px] text-slate-600">{c.detail}</td></tr>
+                  <td className="td"><Badge code={c.result} /></td><td className="td text-xs"><ReasonList codes={[c.reason_code]} /></td><td className="td max-w-md break-all text-[11px] text-slate-600">{c.detail}</td></tr>
               ))}
             </Table>
           </Card>
@@ -80,7 +81,9 @@ export default function SourceRunPage() {
           <div className="grid gap-4 lg:grid-cols-2">
             <Card title="Scope check">
               <KV cols={1} items={[["Required", <span key="r" className="mono text-xs">{d.scope_check.required.join(", ")}</span>], ["Actual", <span key="a" className="mono text-xs">{d.scope_check.actual.join(", ")}</span>],
-                ["Missing", d.scope_check.missing.length ? <Badge key="m" code="FAIL" label={d.scope_check.missing.join(", ")} /> : <Badge key="m" code="PASS" label="none" />]]} />
+                // Missing is worked out when the run is read (required minus actual): nothing records it as PASS or FAIL.
+                ["Missing", d.scope_check.missing.length ? <Badge key="m" tone="bad" label={d.scope_check.missing.join(", ")} title="Required scopes that are not among the run's actual scopes" />
+                  : <Badge key="m" tone="good" label="none" title="Every required scope is among the run's actual scopes" />]]} />
             </Card>
             <Card title="Digests (labelled by origin)">
               <Notice>Assure-generated digests are <b>not</b> source checksums. They prove that the bytes Assure received are unchanged, not that the source was complete.</Notice>
@@ -97,9 +100,9 @@ export default function SourceRunPage() {
           <Card title="Anomalies">
             <Table head={["Check", "Class", "Affected", "Severity", "Disposition"]} empty={!d.anomalies.length}>
               {d.anomalies.map((x: any) => (
-                <tr key={x.anomaly_id}><td className="td mono text-xs">{x.check_id}</td><td className="td mono text-xs">{x.anomaly_class}</td>
+                <tr key={x.anomaly_id}><td className="td mono text-xs">{x.check_id}</td><td className="td text-xs"><ReasonList codes={[x.anomaly_class]} /></td>
                   <td className="td">{x.affected_count} <span className="mono text-[11px] text-slate-500">{(x.affected_keys || []).slice(0, 5).join(", ")}</span></td>
-                  <td className="td">{x.severity}</td><td className="td text-xs">{x.disposition_code ?? <A href="/evidence?tab=ipe">disposition in queue →</A>}</td></tr>
+                  <td className="td">{codeLabel(x.severity)}</td><td className="td text-xs">{x.disposition_code ?? <A href="/evidence?tab=ipe">disposition in queue →</A>}</td></tr>
               ))}
             </Table>
           </Card>
@@ -127,7 +130,8 @@ function TerminalState({ state }: { state: any }) {
     <div className="flex flex-wrap items-center gap-1.5">
       {state.terminal_reached
         ? <Badge tone="good" label="TERMINAL REACHED" />
-        : <Badge tone="bad" code="IPE_CURSOR_INCOMPLETE" label="TERMINAL NOT REACHED" />}
+        : <Badge tone="bad" label="TERMINAL NOT REACHED"
+          explain="The enumeration was not shown to reach its last page: the source did not report reaching it, or a page cursor repeated. The Enumeration check records this as IPE_CURSOR_INCOMPLETE." />}
       {state.cursor_loop ? <Badge tone="bad" label="CURSOR LOOP" /> : <Badge tone="neutral" label="NO CURSOR LOOP" />}
       <span className="mono text-[11px] text-slate-500">last cursor {state.last_cursor ?? "—"}</span>
     </div>

@@ -9,6 +9,7 @@ import { api, errText } from "@/lib/api";
 import { SESSION_CHECK_TIMEOUT_MS, personaOf, useAuth, type SessionProblem } from "@/lib/actor";
 import { APPROVAL_STATUS_PATH, isPendingReview, isPublicAuthPath, publicPageTitle } from "@/lib/authFlow";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
+import { countOf } from "@/lib/codes";
 import { needsKeyConfirmation } from "@/lib/webauthn";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
@@ -30,6 +31,8 @@ const shortName = (n?: string) => (n ?? "").replace(/\s*\(.*\)/, "");
 /** Open work for the alerts menu. The organisation sidebar's entity count is held apart from it (Frame), so each is
  *  shown as soon as its own read answers. */
 type OpenWork = { issues: number; facts: number };
+/** The alert counts' read: not made for this role, still running, failed, or answered. */
+type AlertState = "skipped" | "loading" | "failed" | "ready";
 
 /** Whether the shell's own background reads (record watermark, alert counts, entity scope) will be served to someone
  *  with `permissions`. Generated from the backend guards (lib/screen-access.json `shell`): a read that would be refused
@@ -70,6 +73,9 @@ function Frame({ children }: { children: React.ReactNode }) {
   // The legal-entity count for the organisation sidebar's scope: undefined until read, null when this person's roles do
   // not read the organisation record.
   const [entities, setEntities] = useState<number | null | undefined>(undefined);
+  // Whether this account's alert-count read failed. The alerts menu's state (alertState, below) is worked out from it
+  // and the counts, so the layout effect that makes the read still sets no state while it runs.
+  const [alertsFailed, setAlertsFailed] = useState(false);
   const { title } = usePageTitle();
   // A new page fades in place (no remount, so nothing about the page's own state changes).
   const mainRef = useRef<HTMLElement>(null);
@@ -96,19 +102,22 @@ function Frame({ children }: { children: React.ReactNode }) {
     // Only the two counts (/dashboard/attention), not the full /dashboard aggregation: this runs on every full page
     // load. The organisation sidebar's entity count comes from the organisation record, the same legal entities.
     // Each is shown as soon as its own read answers, neither waiting for the other; one that fails leaves its own
-    // display as it was (no counts, or the entity scope still loading).
+    // display as it was (no counts, which the alerts menu says could not be loaded, or the entity scope still loading).
     let current = true;  // counts that arrive after the account changed (a sign-out, another tab) belong to the earlier one
     const tenant = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
     api("/dashboard/attention")
       .then((a) => { if (current) setWork({ issues: a.open_issues, facts: a.open_fact_requests }); })
-      .catch(() => {});
+      .catch(() => { if (current) setAlertsFailed(true); });
     tenant
       .then((t) => { if (current) setEntities(t ? t.entities.length : null); })
       .catch(() => {});
     // Leaving this account (a sign-out, another tab's sign-in, its access read again): its counts are cleared, and
     // answers still on the way are dropped.
-    return () => { current = false; setWork(null); setEntities(undefined); };
+    return () => { current = false; setWork(null); setEntities(undefined); setAlertsFailed(false); };
   }, [me]);
+  // The alerts menu: no read made for this role, the counts, a failed read, or one still on the way.
+  const alertState: AlertState = !me?.tenant_id || !mayRead(SHELL.attention, me.permissions) ? "skipped"
+    : work ? "ready" : alertsFailed ? "failed" : "loading";
 
   // The public account pages (sign-in, registration, verification, onboarding, password reset: lib/authFlow.ts) have no
   // app chrome and need no session. They are drawn for the light theme only (fixed artwork and colours), so they keep
@@ -169,7 +178,7 @@ function Frame({ children }: { children: React.ReactNode }) {
           </div>
         </Drawer>
         <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ease-standard ${collapsed ? "lg:pl-16" : org ? "lg:pl-[240px]" : "lg:pl-[232px]"}`}>
-          <Header path={path} org={org} synthetic={synthetic} alerts={work} onMenu={() => setMobile(true)} />
+          <Header path={path} org={org} synthetic={synthetic} alerts={work} alertState={alertState} onMenu={() => setMobile(true)} />
           <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{page}</main>
         </div>
         {COPILOT_ON && org && <CopilotPanel key={me.actor_id} actorId={me.actor_id} />}
@@ -358,7 +367,7 @@ function OrgSidebar({ narrow, path, onToggle, entities }: { narrow: boolean; pat
   // null: this person's roles do not read the organisation record (e.g. a security administrator or external auditor).
   const unreadable = entities === null || (entities === undefined && !mayRead(SHELL.entity_scope, me?.permissions));
   const scope = unreadable ? "policy checked" : entities === undefined ? null : `${entities} ${entities === 1 ? "entity" : "entities"} • policy checked`;
-  const scopeTitle = `Organization ${me?.tenant_name ?? ""}. The server authorizes every request against your roles and this organization's boundary; ${
+  const scopeTitle = `Organisation ${me?.tenant_name ?? ""}. The server authorises every request against your roles and this organisation's boundary; ${
     unreadable ? "your roles do not include reading its legal entities." : scope ? `it returned ${entities} legal ${entities === 1 ? "entity" : "entities"}.` : "entities are loading."}`;
 
   // Every entry carries its icon; collapsed, the icon alone with the label as a tooltip. The open entry is a lighter
@@ -396,7 +405,7 @@ function OrgSidebar({ narrow, path, onToggle, entities }: { narrow: boolean; pat
             <Link href="/" aria-label="Overview" className={`rounded ${ORG_NAV_FOCUS}`}><Logo width={110} onDark /></Link>
             <span className="-mr-2">{toggleButton}</span>
           </div>
-          <p className="za-fade-in -mt-1 text-[12px] font-medium leading-4 text-slate-400">Organization workspace</p>
+          <p className="za-fade-in -mt-1 text-[12px] font-medium leading-4 text-slate-400">Organisation workspace</p>
         </div>
       )}
 
@@ -458,7 +467,8 @@ export function OrgBreadcrumb({ items }: { items: { label: string; href?: string
   );
 }
 
-function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: boolean; synthetic: boolean; alerts: OpenWork | null; onMenu: () => void }) {
+function Header({ path, org, synthetic, alerts, alertState, onMenu }:
+  { path: string; org: boolean; synthetic: boolean; alerts: OpenWork | null; alertState: AlertState; onMenu: () => void }) {
   const { me, logout } = useAuth();
   const router = useRouter();
   const { title } = usePageTitle();
@@ -505,7 +515,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   // Organisation users' screens are named and grouped as their sidebar shows them (a group named like its only entry is
   // not repeated); a screen that sidebar does not offer keeps its NAV name.
   const om = org ? orgRouteMeta(path) ?? meta : null;
-  const orgCrumbs = path === "/" ? [{ label: "Zoiko Assure" }, { label: "Organization" }]
+  const orgCrumbs = path === "/" ? [{ label: "Zoiko Assure" }, { label: "Organisation" }]
     : [{ label: "Zoiko Assure", href: "/" }, ...(om && om.group !== om.item.label ? [{ label: om.group }] : []),
       ...(om ? [{ label: om.item.label, href: om.item.href }] : []), ...(om?.isDetail && title ? [{ label: title }] : [])];
   // Organisation users search their sidebar's entries and tabs, by current and former names; staff search NAV.
@@ -540,17 +550,27 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
       ))}
     </ul>
   );
+  /* The bell counts what GET /dashboard/attention returns (open issues and open fact requests, counted as the Overview's
+     tiles count them), so the two always agree. It never claims that nothing is open: controls, decisions awaiting
+     attestation, approvals and evidence gaps are listed on the Overview's Needs attention, which the menu links to. */
   const alertItems = (close: () => void) => (
     <>
-      <div className="border-b border-slate-200 px-3 py-2.5 text-[11px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-500">Needs attention</div>
+      <div className="border-b border-slate-200 px-3 py-2.5 text-[11px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-500">Open issues &amp; fact requests</div>
       {!me?.tenant_id ? <p className="px-3 py-3 text-[13px] text-slate-500">Notifications cover customer-organisation work, so Zoiko staff accounts have none.</p>
-        : !alerts ? <p className="px-3 py-3 text-[13px] text-slate-500">No notifications.</p>
-        : pending === 0 ? <p className="px-3 py-3 text-[13px] text-slate-500">Nothing open right now.</p> : (
+        : alertState === "skipped" ? <p className="px-3 py-3 text-[13px] text-slate-500">Open issues and fact requests aren&apos;t available to your role.</p>
+        : alertState === "failed" ? <p className="px-3 py-3 text-[13px] text-slate-500">These counts couldn&apos;t be loaded. Reload the page to try again.</p>
+        : !alerts ? <p role="status" className="px-3 py-3 text-[13px] text-slate-500">Loading…</p>
+        : pending === 0 ? <p className="px-3 py-3 text-[13px] text-slate-500">No open issues or fact requests.</p> : (
           <>
-            {alerts.issues > 0 && <DropdownItem href="/governance" onClick={close}>{alerts.issues} open issue(s)</DropdownItem>}
-            {alerts.facts > 0 && <DropdownItem href="/fact-requests" onClick={close}>{alerts.facts} open fact request(s)</DropdownItem>}
+            {alerts.issues > 0 && <DropdownItem href="/governance?tab=issues" onClick={close}>{alerts.issues} open {alerts.issues === 1 ? "issue" : "issues"}</DropdownItem>}
+            {alerts.facts > 0 && <DropdownItem href="/fact-requests" onClick={close}>{alerts.facts} open fact {alerts.facts === 1 ? "request" : "requests"}</DropdownItem>}
           </>
         )}
+      {me?.tenant_id && mayRead(SCREEN_ACCESS.panels.overview, me.permissions) && (
+        <div className="border-t border-slate-200">
+          <DropdownItem href="/" onClick={close}>See everything that needs attention</DropdownItem>
+        </div>
+      )}
     </>
   );
   const dot = pending > 0 && <span className={`absolute h-2 w-2 rounded-full bg-brand-500 ring-2 ring-white ${org ? "right-2 top-2" : "right-1 top-1"}`} aria-hidden />;
@@ -576,7 +596,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
             </ul>
           </div>
           <AccountContext />
-          <DropdownItem icon={UserCog} href="/admin/users" onClick={close}>My access & permissions</DropdownItem>
+          <DropdownItem icon={UserCog} href="/admin/users?tab=account" onClick={close}>My access & permissions</DropdownItem>
           <DropdownItem icon={Palette} href="/design-system" onClick={close}>Design system &amp; UI kit</DropdownItem>
           <div className="my-1 border-t border-slate-200" />
           <DropdownItem icon={LogOut} danger onClick={logout}>Sign out</DropdownItem>
@@ -590,7 +610,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   // "pages". It does not show the record watermark. Phones put the badge on the second line so the breadcrumb keeps its room.
   if (org) {
     const badge = (placement: string) => synthetic && (
-      <span title="This page includes synthetic demonstration figures, each marked SYNTHETIC. Unmarked figures are read from your organization's records."
+      <span title="This page includes synthetic demonstration figures, each marked SYNTHETIC. Unmarked figures are read from your organisation's records."
         className={`${placement} shrink-0 items-center whitespace-nowrap rounded-full border border-slate-200 bg-slate-100 px-2.5 py-[3px] text-[10px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-600 md:text-[11px]`}>
         Synthetic<span className="hidden lg:inline">&nbsp;demo data</span>
       </span>
@@ -620,7 +640,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
             {hitList}
           </div>
 
-          <Dropdown label={pending ? `Alerts, ${pending} open item(s)` : "Alerts"} menuClassName="w-72"
+          <Dropdown label={pending ? `Alerts, ${countOf(pending, "open item")}` : "Alerts"} menuClassName="w-72"
             buttonClassName={control} button={<><Bell size={17} aria-hidden />{dot}</>}>
             {alertItems}
           </Dropdown>
@@ -649,7 +669,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
         <div className="hidden min-w-0 max-w-[240px] md:flex"><WorkContext /></div>
 
         {watermark("hidden md:flex")}
-        <Dropdown label={pending ? `Notifications, ${pending} open item(s)` : "Notifications"} menuClassName="w-72"
+        <Dropdown label={pending ? `Notifications, ${countOf(pending, "open item")}` : "Notifications"} menuClassName="w-72"
           buttonClassName="relative inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400"
           button={<><Bell size={16} aria-hidden />{dot}</>}>
           {alertItems}

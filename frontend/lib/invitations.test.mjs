@@ -131,5 +131,5 @@ test("the invitation panel is shown to the role administrators the backend serve
   assert.match(PAGE, /holds\(PANELS\.invitations\.perms, me\?\.permissions\)/);
   assert.match(PAGE, /Invite member/);
   assert.doesNotMatch(PAGE, /invitations, enterprise sign-in and SCIM provisioning, ZA-IAM-001 §03–§04\) is not available yet/);
-  assert.match(PAGE, /Enterprise sign-in and SCIM provisioning \(ZA-IAM-001 §03–§04\) are not available yet/);
+  assert.match(PAGE, /Enterprise sign-in and automatic provisioning are not available yet/);
 });

@@ -96,7 +96,7 @@ function Architecture() {
   return (
     <Panel title="Architecture / two authority planes" icon={Layers}>
       <div className="grid items-center gap-stack lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
-        <Plane tone="secondary" title="Platform Control Plane" chip="Super Admin • SA-00–SA-12"
+        <Plane tone="secondary" title="Platform Control Plane" chip="Super Admin"
           items={[["Service health", BadgeCheck], ["Source integrity", FileText], ["Tenant metadata", Building], ["JIT access", KeyRound]]} />
         <div className="flex items-center justify-center gap-3 py-1 lg:flex-col lg:px-2">
           <span className="flex h-12 w-12 items-center justify-center rounded-full border border-status-critical-line bg-status-critical-tint text-status-critical ring-4 ring-status-critical-tint">
@@ -105,7 +105,7 @@ function Architecture() {
           <span className="type-label text-fg-muted">Boundary</span>
           <span className="sr-only">: the two planes share no data or authority. The server enforces this on every request.</span>
         </div>
-        <Plane tone="accent" title="Customer Assurance Workspace" chip="Organization • ORG-00–ORG-06"
+        <Plane tone="accent" title="Customer Assurance Workspace" chip="Organization"
           items={[["Obligations", ShieldCheck], ["Controls & Tests", SlidersHorizontal], ["Evidence", Files], ["Human Approvals", UserCheck]]} />
       </div>
       <p className="mt-5 max-w-4xl type-caption text-fg-muted">

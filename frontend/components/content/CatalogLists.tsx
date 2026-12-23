@@ -6,6 +6,7 @@ import { api, useApi } from "@/lib/api";
 import {
   LIFECYCLES, ORIGINS, coverageOf, definitionHref, linkIndex, requirementHref, requirementsPath, type Coverage, type ListContext,
 } from "@/lib/contentOps";
+import { countOf } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { Badge, Card, CoverageBadge, EmptyState, ErrorBox, LiveRegion, Notice, Table } from "@/components/ui";
 import { SectionRead } from "@/components/ControlRecords";
@@ -18,12 +19,25 @@ import { CreateDefinition, CreateRequirement } from "@/components/content/Create
 
 const linkCls = "font-medium text-navy-700 underline-offset-2 hover:text-navy-900 hover:underline";
 
+/** What a coverage pill says (lib/contentOps.ts coverageOf): how many of the version's provisions some obligation
+ *  definition links. */
+function coverageMeaning(c: Coverage): string {
+  if (c.kind === "full") return c.total === 1 ? "This version's only provision is linked by an obligation definition."
+    : `Every provision of this version (${c.total}) is linked by at least one obligation definition.`;
+  if (c.kind === "partial") {
+    const rest = c.total - c.linked;
+    return `${c.linked} of this version's ${c.total} provisions ${c.linked === 1 ? "is" : "are"} linked by an obligation definition; ${rest === 1 ? "the other is" : `the other ${rest} are`} not.`;
+  }
+  return c.total === 1 ? "This version's only provision is not linked by an obligation definition."
+    : `None of this version's ${c.total} provisions is linked by an obligation definition.`;
+}
+
 function CoverageCell({ c }: { c: Coverage }) {
   if (c.kind === "no_provisions") return <span className="text-xs text-slate-500">No provisions</span>;
   return (
     <span className="inline-flex flex-wrap items-center gap-1 text-xs">
       <span>{c.linked} of {c.total}</span>
-      <Badge code={c.kind === "full" ? "OK" : c.kind === "partial" ? "WARN" : "MISSING"} label={c.kind === "full" ? "ALL LINKED" : c.kind === "partial" ? "PARTLY LINKED" : "NOT LINKED"} />
+      <Badge tone={c.kind === "full" ? "good" : "warn"} label={c.kind === "full" ? "ALL LINKED" : c.kind === "partial" ? "PARTLY LINKED" : "NOT LINKED"} explain={coverageMeaning(c)} />
     </span>
   );
 }
@@ -152,13 +166,16 @@ export function LinkCheck({ ctx }: { ctx: ListContext }) {
           const issues: any[] = Array.isArray(d?.issues) ? d.issues : [];
           return (
             <>
-              <p className="mb-3 text-[13px] text-slate-700">{d?.ok ? <Badge code="OK" label="NO ERRORS" /> : <Badge code="FAIL" label={`${d?.errors ?? "?"} ERROR${d?.errors === 1 ? "" : "S"}`} />}{" "}
+              <p className="mb-3 text-[13px] text-slate-700">{d?.ok ? <Badge tone="good" label="NO ERRORS" explain="The link check found no finding of severity ERROR. Any warnings are listed below." />
+                : <Badge tone="bad" label={`${d?.errors ?? "?"} ERROR${d?.errors === 1 ? "" : "S"}`}
+                  explain={typeof d?.errors === "number" ? `The link check found ${countOf(d.errors, "finding")} of severity ERROR, listed below.` : "The link check did not report how many findings of severity ERROR it found."} />}{" "}
                 {d?.warnings ?? 0} warning{d?.warnings === 1 ? "" : "s"} · checked {d?.checked?.sources ?? "?"} sources, {d?.checked?.requirement_versions ?? "?"} requirement versions, {d?.checked?.provisions ?? "?"} provisions, {d?.checked?.instruments ?? "?"} instruments.</p>
               {issues.length === 0 ? <p className="text-[13px] text-slate-600">No missing or broken link was found.</p> : (
                 <Table head={["Severity", "Finding", "Records"]}>
                   {issues.map((i, k) => (
                     <tr key={k}>
-                      <td className="td"><Badge code={i.severity === "ERROR" ? "FAIL" : "WARN"} label={i.severity} /></td>
+                      {/* The finding's own severity (ERROR or WARNING), in the colour of FAIL or WARN: the tooltip names the severity. */}
+                      <td className="td"><Badge code={i.severity} tone={i.severity === "ERROR" ? "bad" : "warn"} label={i.severity} title={`Link check severity: ${i.severity}`} /></td>
                       <td className="td text-xs"><div className="mono font-medium">{i.code}</div><div className="text-slate-700">{i.message}</div></td>
                       <td className="td text-xs">
                         {i.requirement_version_id && <div><Link href={requirementHref(i.requirement_version_id, ctx)} className={linkCls}>{i.requirement_key ?? "Requirement version"}</Link></div>}

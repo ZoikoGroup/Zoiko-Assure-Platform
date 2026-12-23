@@ -3,42 +3,54 @@
 import { useRouter } from "next/navigation";
 import { useId, useState } from "react";
 import { api, useApi } from "@/lib/api";
-import { codeText, RULE_CHANGE_CLASSES } from "@/lib/codes";
+import { codeLabel, codeWords, RULE_CHANGE_CLASSES } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, CoverageBadge, ErrorBox, Hash, Modal, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { A, Badge, CoverageBadge, ErrorBox, GuardedButton, Hash, ListCard, Modal, PageHeader, PermissionNote, Table, useAction, useRetrievedAt } from "@/components/ui";
+
+/** The stored code, for a title beside its words, when the words differ from it. */
+const recorded = (code: string | null | undefined, shown: string) => (code && code !== shown ? `Recorded as ${code}` : undefined);
 
 export default function Rules() {
   const drafts = useApi<any[]>("/rules/drafts");
   const versions = useApi<any[]>("/rules/versions");
+  const draftsAt = useRetrievedAt(drafts);
+  const versionsAt = useRetrievedAt(versions);
   const [open, setOpen] = useState(false);
-  const { can, why } = useCan();
+  const { why } = useCan();
   return (
     <>
       <PageHeader spec="ZA-RUL-001 §§10-17" title="Rule Authoring"
         subtitle="Applicability rules: drafts, review and signed releases."
-        help="Rules are typed ASTs and decision tables with static validation, golden vectors, shadow impact, separation-of-duties review and signed release. They are authored by Zoiko's content team."
-        actions={<button className="btn-primary" disabled={!can("content_author")} title={why("content_author")} onClick={() => setOpen(true)}>New draft</button>} />
+        help="A rule is a typed syntax tree (AST) or a decision table. It is checked by static validation, golden vectors, shadow impact and separation-of-duties review, then released signed. Rules are written by Zoiko's content team."
+        actions={<GuardedButton className="btn-primary" blocked={why("content_author")} onClick={() => setOpen(true)}>New draft</GuardedButton>} />
       <PermissionNote perms={["content_author"]} />
       <ErrorBox error={drafts.error || versions.error} />
       <div className="space-y-5">
-        <Card title="Drafts">
-          <Table head={["Obligation", "Mode", "Revision", "Status", "Change class", "Author", "Updated"]} empty={drafts.data?.length === 0} loading={!drafts.data && !drafts.error}>
-            {drafts.data?.map((d) => (
-              <tr key={d.draft_id}>
-                <td className="td"><A href={`/rules/${d.draft_id}`}>{d.obligation_definition}</A></td>
-                <td className="td mono text-xs">{d.authoring_mode}</td>
-                <td className="td">r{d.revision}</td>
-                <td className="td"><Badge code={d.status} /></td>
-                <td className="td mono text-xs">{codeText(d.change_class, RULE_CHANGE_CLASSES)}</td>
-                <td className="td text-xs">{d.author_id}</td>
-                <td className="td text-xs">{fmtDate(d.updated_at, true)}</td>
-              </tr>
-            ))}
+        <ListCard title="Drafts" total={drafts.data?.length} refresh={{ loading: drafts.loading, onRefresh: drafts.reload, at: draftsAt }}>
+          <Table head={["Obligation", "Mode", "Revision", "Status", "Change class", "Author", "Updated"]} empty={drafts.data?.length === 0} loading={!drafts.data && !drafts.error}
+            emptyTitle="No rule drafts yet" emptyDescription="A draft appears here when a content author starts one from an obligation definition.">
+            {drafts.data?.map((d) => {
+              const mode = codeLabel(d.authoring_mode);
+              const change = codeWords(d.change_class, RULE_CHANGE_CLASSES);
+              return (
+                <tr key={d.draft_id}>
+                  <td className="td"><A href={`/rules/${d.draft_id}`}>{d.obligation_definition}</A></td>
+                  <td className="td text-xs" title={recorded(d.authoring_mode, mode)}>{mode}</td>
+                  <td className="td">r{d.revision}</td>
+                  <td className="td"><Badge code={d.status} /></td>
+                  <td className="td text-xs" title={recorded(d.change_class, change)}>{change}</td>
+                  <td className="td text-xs">{d.author_id}</td>
+                  <td className="td text-xs">{fmtDate(d.updated_at, true)}</td>
+                </tr>
+              );
+            })}
           </Table>
-        </Card>
-        <Card title="Published rule versions" subtitle="Immutable. Superseded versions remain resolvable for historical reconstruction.">
-          <Table head={["Obligation", "Version", "Coverage mode", "Validity", "AST hash", "Schema / operators", "Release", "Superseded by"]} loading={!versions.data && !versions.error}>
+        </ListCard>
+        <ListCard title="Published rule versions" subtitle="Immutable. Superseded versions remain resolvable for historical reconstruction."
+          total={versions.data?.length} refresh={{ loading: versions.loading, onRefresh: versions.reload, at: versionsAt }}>
+          <Table head={["Obligation", "Version", "Coverage mode", "Validity", "AST hash", "Schema / operators", "Release", "Superseded by"]} loading={!versions.data && !versions.error}
+            empty={versions.data?.length === 0} emptyTitle="No published rule versions yet" emptyDescription="A draft becomes a rule version when it is signed and published.">
             {versions.data?.map((v) => (
               <tr key={v.rule_version_id}>
                 <td className="td mono text-xs">{v.obligation_definition}</td>
@@ -52,7 +64,7 @@ export default function Rules() {
               </tr>
             ))}
           </Table>
-        </Card>
+        </ListCard>
       </div>
       <NewDraft open={open} onClose={() => setOpen(false)} versions={versions.data || []} />
     </>

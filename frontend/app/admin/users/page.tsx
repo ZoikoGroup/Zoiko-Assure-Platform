@@ -1,12 +1,14 @@
 "use client";
 
-import { Suspense, useEffect, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
+import { codeLabel, countOf } from "@/lib/codes";
 import { assignmentSourceText, permissionText, ROLE_CODES, roleLabel } from "@/lib/roles";
 import {
   accountChangeBlocked, accountRefusal, accountTarget, assignableRoles, canRevoke, changeReasonMax, changeRole, eventChange,
@@ -16,7 +18,7 @@ import {
 } from "@/lib/teamAccess";
 import {
   Badge, Card, Drawer, ErrorBox, ErrorState, Field, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, SearchInput, Select, Table,
-  useAction, useToast,
+  TabPanel, Tabs, useAction, useToast,
 } from "@/components/ui";
 import {
   canManage, deliveryText, inviteBody, inviteProblem, newRoleDraft, STATUS_TEXT as INVITATION_STATUS_TEXT, validityText,
@@ -38,7 +40,7 @@ const holds = (perms: string[], mine?: readonly string[]) => perms.some((p) => m
 
 type Entity = { entity_id: string; legal_name: string; country: string };
 type Catalogue = { policy_version: string; tenant_id: string; entities: Entity[]; roles: CatalogueRole[] };
-const PRINCIPAL_TYPES = [{ value: "", label: "All principal types" }, ...["HUMAN", "EXTERNAL_AUDITOR", "AGENT", "SERVICE"].map((t) => ({ value: t, label: t }))];
+const PRINCIPAL_TYPES = [{ value: "", label: "All principal types" }, ...["HUMAN", "EXTERNAL_AUDITOR", "AGENT", "SERVICE"].map((t) => ({ value: t, label: codeLabel(t) }))];
 const ACCOUNT_STATUSES = [{ value: "", label: "Any account status" }, { value: "ACTIVE", label: "Active accounts" }, { value: "DEACTIVATED", label: "Deactivated accounts" }];
 const ASSIGNMENT_VIEWS: { value: AssignmentView; label: string }[] = [
   { value: "active", label: "Open (in force or starting later)" }, { value: "closed", label: "Closed (revoked or ended)" }, { value: "all", label: "All assignments" },
@@ -69,39 +71,74 @@ export default function UsersAndRoles() {
   // The Zoiko Super Admin has its own Users & Roles (components/PlatformUsers.tsx); everyone else keeps this view. Its
   // open tab is read from the address, hence the Suspense boundary.
   if (me && personaOf(me) === "platform") return <Suspense fallback={null}><PlatformUsers /></Suspense>;
-  return <TeamAndAccess />;
+  // Organisation users' open tab is read from the address too.
+  return <Suspense fallback={null}><TeamAndAccess /></Suspense>;
 }
 
-/** Organisation users and content staff: their own access and sessions (shared with the Super Admin's Your Access tab,
- *  components/your-access), then the directory where their roles are served it. */
+/** The organisation view's tabs (frontend UX audit, finding 10): People first, the reason most people open the page, and
+ *  the person's own access and sessions on their own tab (?tab=account, which the account menu's "My access &
+ *  permissions" opens). Someone whose roles are not served the directory sees their own access alone, without tabs. */
+const PEOPLE = "People", ACCOUNT = "Your access";
+const ADMIN_NOTE = "Organisation Admins are appointed by the Zoiko Super Admin; security administrators are invited or appointed by an Organisation Admin; every other role by a security administrator, at organisation or legal-entity scope. To manage someone's roles or account, open Manage access on their row. People are added by invitation: an invitation link works once and expires after 24 hours, and someone who already has a Zoiko Assure account can't accept one. Enterprise sign-in and automatic provisioning are not available yet.";
+
+/** Organisation users: the directory and their own access and sessions (shared with the Super Admin's Your Access tab,
+ *  components/your-access), as tabs. Content staff: their own access and sessions, then the staff directory. */
 function TeamAndAccess() {
   const { me } = useAuth();
   const tenant = personaOf(me) === "tenant";
+  const directory = holds(PANELS.directory.perms, me?.permissions);
   const sessions = useApi<Session[]>("/sessions", [], { keepOnFailure: false });
   // Organisation role administrators invite people (backend app/invitations.py; the server decides which roles each may
   // propose). Bumped after an invitation is sent, so the pending list is read again.
   const canInvite = tenant && holds(PANELS.invitations.perms, me?.permissions);
   const [inviting, setInviting] = useState(false);
   const [sent, setSent] = useState(0);
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const tabsId = useId();
+  const tab = directory && params.get("tab") !== "account" ? PEOPLE : ACCOUNT;
+  const setTab = (t: string) => {
+    const q = new URLSearchParams(window.location.search);
+    if (t === ACCOUNT) q.set("tab", "account"); else q.delete("tab");
+    const qs = q.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+  const own = <><YourAccess onRefreshed={sessions.reload} /><YourSessions sessions={sessions} /></>;
   return (
     <>
       {/* Organisation users' sidebar calls this screen Team & Access; content staff's calls it Users & Roles. */}
       <PageHeader spec="WF-IAM-01/02 · ZA-IAM-001 §08 · §23" title={tenant ? "Team & Access" : "Users & Roles"}
         subtitle={tenant
-          ? `Your own access and sessions, and everyone in ${me?.tenant_name ?? "your organisation"} with their roles.`
+          ? directory ? `Everyone in ${me?.tenant_name ?? "your organisation"} with their roles, and your own access and sessions.` : "Your own access, roles and sessions."
           : "Your own access and sessions, then the Zoiko staff accounts. Zoiko staff belong to no customer organisation."} />
-      <div className="space-y-4">
-        <YourAccess onRefreshed={sessions.reload} />
-        <YourSessions sessions={sessions} />
-        {holds(PANELS.directory.perms, me?.permissions) && <Directory onInvite={canInvite ? () => setInviting(true) : undefined} />}
-        {canInvite && <Invitations version={sent} />}
-        {inviting && <InviteMember onClose={() => setInviting(false)} onSent={() => setSent((n) => n + 1)} />}
-        <Notice>
-          {tenant
-            ? "Organisation Admins are appointed by the Zoiko Super Admin; security administrators are invited or appointed by an Organisation Admin; every other role by a security administrator, at organisation or legal-entity scope. To manage someone's roles or account, open Manage access on their row. People are added by invitation: an invitation link works once and expires after 24 hours, and someone who already has a Zoiko Assure account can't accept one. Enterprise sign-in and SCIM provisioning (ZA-IAM-001 §03–§04) are not available yet."
-            : "Zoiko platform roles are granted only by the one-time server bootstrap, never through this screen (WF-IAM-01: no “make super admin” button)."}
-        </Notice>
-      </div>
+      {tenant ? (
+        directory ? (
+          <>
+            <Tabs id={tabsId} tabs={[PEOPLE, ACCOUNT]} value={tab} onChange={setTab} />
+            <TabPanel id={tabsId} value={tab}>
+              <div className="space-y-4">
+                {tab === PEOPLE ? (
+                  <>
+                    <Directory onInvite={canInvite ? () => setInviting(true) : undefined} />
+                    {canInvite && <Invitations version={sent} />}
+                    <Notice>{ADMIN_NOTE}</Notice>
+                  </>
+                ) : own}
+              </div>
+            </TabPanel>
+          </>
+        ) : <div className="space-y-4">{own}</div>
+      ) : (
+        <div className="space-y-4">
+          {own}
+          {directory && <Directory />}
+          <Notice>Zoiko platform roles are granted only by the one-time server bootstrap, never through this screen (WF-IAM-01: no “make super admin” button).</Notice>
+        </div>
+      )}
+      {/* Outside the tabs: if the address changes tab while the invitation is open (the browser's Back), the drawer and
+          the request it may be sending stay where they are. */}
+      {inviting && <InviteMember onClose={() => setInviting(false)} onSent={() => setSent((n) => n + 1)} />}
     </>
   );
 }
@@ -130,7 +167,7 @@ function Directory({ onInvite }: { onInvite?: () => void }) {
   const filtered = !!(q || type || role || status);
   return (
     <Card title={tenant ? `People and agents in ${me?.tenant_name ?? "your organisation"}` : "Zoiko staff accounts"}
-      subtitle="Only HUMAN and EXTERNAL_AUDITOR actors can sign in. Agents and services act only through the authority granted to them."
+      subtitle="Only people and external auditors can sign in. Agents and services act only through the authority granted to them."
       actions={onInvite && <button type="button" className="btn-primary" onClick={onInvite}>Invite member</button>}>
       <form className="mb-3 flex flex-wrap items-end gap-2" role="search" aria-label="Filter the directory"
         onSubmit={(e) => { e.preventDefault(); setQ(text.trim()); }}>
@@ -252,7 +289,7 @@ function Principal({ actor, onClose, onChanged }: { actor: DirectoryRow; onClose
             <div className="flex flex-wrap items-center gap-2">
               <div className="w-full sm:w-60"><Select aria-label="Which assignments" value={view} onChange={(e) => setView(e.target.value as AssignmentView)} options={ASSIGNMENT_VIEWS} /></div>
               <button type="button" className="btn-primary" disabled={self || assignable.length === 0}
-                title={self ? "Nobody can assign a role to themselves (IAM-REQ-021)" : assignable.length === 0 ? "None of your roles can assign a role to this principal" : undefined}
+                title={self ? "Nobody can assign a role to themselves." : assignable.length === 0 ? "None of your roles can assign a role to this principal" : undefined}
                 onClick={() => setAssign(true)}>Assign role</button>
             </div>
           </div>
@@ -648,7 +685,7 @@ function AccountStatusChange({ actor, current, onClose, onDone, onStale }: {
           try {
             const r = await api<{ status: string; sessions_revoked: number }>(
               `/principals/${encodeURIComponent(actor.actor_id)}/${deactivating ? "deactivate" : "reactivate"}`, { method: "POST", json: { reason: reason.trim() } });
-            toast(deactivating ? `Account deactivated${r.sessions_revoked ? `; ${r.sessions_revoked} session(s) ended` : ""}` : "Account reactivated", "good");
+            toast(deactivating ? `Account deactivated${r.sessions_revoked ? `; ${countOf(r.sessions_revoked, "session")} ended` : ""}` : "Account reactivated", "good");
             onDone(r.status);
             onClose();
           } catch (e) {

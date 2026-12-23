@@ -84,7 +84,8 @@ function Console() {
           <Table head={["When", "Action", "Incident", "Reason", "By role", "Receipt"]} empty={data?.receipts?.length === 0} emptyTitle="The switch has not been used" loading={loading && !data}>
             {data?.receipts?.map((r: any) => (
               <tr key={r.receipt_id}>
-                <td className="td text-xs">{fmtDate(r.recorded_at, true)}</td><td className="td"><Badge code="DISABLED" label={r.action.replace(/_/g, " ")} /></td>
+                <td className="td text-xs">{fmtDate(r.recorded_at, true)}</td><td className="td"><Badge code={r.action} tone="neutral" label={r.action.replace(/_/g, " ")}
+                  explain={r.action === "disable_generation" ? "Recorded as disable_generation: model-generated answers were disabled (reviewed answers keep working)." : `Recorded as ${r.action}`} /></td>
                 <td className="td mono text-xs">{r.incident_id}</td><td className="td text-xs">{REASON_LABEL[r.reason_code] ?? r.reason_code}</td>
                 <td className="td text-xs">{String(r.actor_role).replace(/_/g, " ")}</td><td className="td mono text-xs">{r.receipt_id}</td>
               </tr>

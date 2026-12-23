@@ -11,7 +11,7 @@ import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Hash, Json, KV, LiveRegion, FieldError, Modal, Notice, PageHeader, PermissionNote, Table, useAction, useToast } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, GuardedButton, Hash, Json, KV, LiveRegion, FieldError, Modal, Notice, PageHeader, PermissionNote, ReasonBadge, ReasonList, Table, useAction, useToast } from "@/components/ui";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 
 /** Where "Review conflict" leads for a SOURCE_CONFLICT reason: the Evidence › Conflicts tab, showing the conflicts of the
@@ -47,13 +47,13 @@ export default function ControlPage() {
     <>
       <PageHeader kicker={fromDossier ? <A href={dossierHref(fromDossier)}>← Back to the obligation dossier</A> : "Control implementation"} spec="WF-STA-02 Control Evaluation" title={d?.definition.title ?? "Control"}
         subtitle={d ? `${d.definition.key} · scope ${d.subject.display_name}` : undefined}
-        help="Its tests and their evidence decide whether the control operated in the chosen window. Recording an evaluation stores an immutable ControlEvaluation for that window."
+        help="Its tests and their evidence decide whether the control operated in the chosen window. Recording an evaluation stores a permanent record of the result for that window; it is never changed afterwards."
         actions={<>
           <select aria-label="Evaluation window" className="input py-1 text-xs" value={days} onChange={(e) => chooseDays(Number(e.target.value))}>{WINDOW_DAYS.map((x) => <option key={x} value={x}>last {x} days</option>)}</select>
-          <button className="btn-primary" disabled={a.busy || !canAny(EVALUATE)} title={whyAny(EVALUATE)} onClick={() => a.run(async () => {
+          <GuardedButton className="btn-primary" disabled={a.busy} blocked={whyAny(EVALUATE)} onClick={() => a.run(async () => {
             const now = new Date(); const r = await api(`/controls/${id}/evaluate`, { method: "POST", json: { window_from: new Date(now.getTime() - days * 864e5).toISOString(), window_to: now.toISOString() } });
             reload(); return r;
-          })}>Record evaluation</button></>} />
+          })}>Record evaluation</GuardedButton></>} />
       <PermissionNote perms={[EVALUATE, "submit_evidence"]} actions={{ [EVALUATE.join("|")]: "Record evaluation", submit_evidence: "Record test result" }} />
       <ErrorBox error={error || a.error} />
       <LiveRegion>{a.result && <div className="mb-4"><Notice tone="good">Immutable ControlEvaluation recorded: {a.result.state}.</Notice></div>}</LiveRegion>
@@ -63,7 +63,7 @@ export default function ControlPage() {
             <KV cols={4} items={[["Objective", d.definition.objective], ["Method", d.implementation.method], ["Owner", name(d.implementation.owner_actor_id)], ["Category", d.definition.category],
               ["Window state", <Badge key="s" code={ce.state} />], ["Precedence rule", <span key="p" className="mono text-xs">{ce.precedence_rule}</span>],
               ["Aggregation", <span key="a" className="mono text-xs">{ce.aggregation_mode}</span>], ["Automation", <span key="u" className="mono text-xs">{ce.automation_requirement}</span>]]} />
-            {ce.reason_codes.length > 0 && <div className="mt-3 flex flex-wrap items-center gap-1">{ce.reason_codes.map((r: string) => <Badge key={r} code="WARN" label={r} />)}
+            {ce.reason_codes.length > 0 && <div className="mt-3 flex flex-wrap items-center gap-1">{ce.reason_codes.map((r: string) => <ReasonBadge key={r} reason={r} />)}
               {ce.reason_codes.includes("SOURCE_CONFLICT") && <span className="ml-1 text-xs"><A href={conflictReviewHref(ce.tests.flatMap((t: any) => t.evidence ?? []))}>Review conflict</A></span>}</div>}
             <p className="mt-3 text-xs text-slate-500">Precedence: FAILING &gt; REQUIRES_REVIEW &gt; NOT_EVALUATED &gt; DEGRADED &gt; OPERATING. External tool status is an input with provenance, never the control state.</p>
           </Card>
@@ -77,10 +77,10 @@ export default function ControlPage() {
                     <td className="td mono text-xs">{td?.source_class}</td>
                     <td className="td text-[11px]">{[t.required && "required", t.primary && "primary", t.ipe_required && "IPE required", t.degrades_on_fail && "degrades"].filter(Boolean).join(" · ")}</td>
                     <td className="td"><Badge code={t.status} /></td>
-                    <td className="td mono text-[11px]">{t.reason_codes.join(", ") || "—"}
+                    <td className="td text-xs"><ReasonList codes={t.reason_codes} />
                       {t.reason_codes.includes("SOURCE_CONFLICT") && <div className="mt-0.5 font-sans text-xs"><A href={conflictReviewHref(t.evidence ?? [])}>Review conflict</A></div>}</td>
                     <td className="td">{(t.evidence || []).map((e: any) => <div key={e.evidence_id ?? e}><A href={`/evidence/${e.evidence_id ?? e}`}>{String(e.evidence_id ?? e).slice(0, 8)}…</A> {e.condition && <Badge code={e.condition} />} <ManualProvenance origin={e.origin_class} /></div>)}</td>
-                    <td className="td"><button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setRun(td)}>Record result</button></td>
+                    <td className="td"><GuardedButton className="btn-ghost" blocked={why("submit_evidence")} onClick={() => setRun(td)}>Record result</GuardedButton></td>
                   </tr>
                 );
               })}
@@ -105,7 +105,7 @@ export default function ControlPage() {
                 <tr key={e.evaluation_id}><td className="td text-xs">{fmtDate(e.window_from)} → {fmtDate(e.window_to)}
                     {i === 0 && <div className="mt-0.5"><Badge code="OK" label="LATEST" title="The most recently recorded evaluation of this control" /></div>}</td><td className="td mono text-xs">#{e.record_cutoff_seq}</td>
                   <td className="td"><Badge code={e.state} /></td><td className="td mono text-xs">{e.precedence_rule}</td>
-                  <td className="td mono text-[11px]">{e.reason_codes.join(", ") || "—"}</td><td className="td"><Hash value={e.dependency_digest} n={8} /></td>
+                  <td className="td text-xs"><ReasonList codes={e.reason_codes} /></td><td className="td"><Hash value={e.dependency_digest} n={8} /></td>
                   <td className="td whitespace-nowrap text-xs"><RecordLink href={evaluationHref(id, e.evaluation_id, recordCtx)} label={`Details of the evaluation recorded ${fmtDate(e.created_at, true)}`} /></td></tr>
               ))}
             </Table>

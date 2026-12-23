@@ -51,17 +51,15 @@ function EventRow({ e, opens }: { e: RecentEvent; opens: (href: string) => boole
   return (
     <li className="flex flex-col gap-1 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
       <div className="min-w-0">
-        <p className="text-[14px] font-semibold text-slate-900">{describeEvent(e.event_type)}</p>
+        <p className="text-[14px] font-semibold text-slate-900" title={`Recorded as ${e.event_type}`}>{describeEvent(e.event_type)}</p>
         <p className="mt-0.5 break-words text-[12px] text-slate-500">
-          <span className="mono break-all">{e.event_type}</span>{" · "}
           {href && opens(href)
             ? <Link href={href} title={`${describeAggregate(e.aggregate_type)} ${e.aggregate_id}`} className={`${LINK} font-medium`}>{item}</Link>
             : <span title={`${describeAggregate(e.aggregate_type)} ${e.aggregate_id}`}>{item}</span>}
         </p>
       </div>
       <div className="flex shrink-0 flex-wrap gap-x-2 text-[12px] text-slate-500 sm:flex-col sm:items-end">
-        <time dateTime={e.at}>{fmtDate(e.at, true)}</time>
-        <span className="mono" title="Record sequence: the order in which the record was written">record #{e.record_seq}</span>
+        <time dateTime={e.at} title={`Record ${e.record_seq}: the order in which it was written`}>{fmtDate(e.at, true)}</time>
       </div>
     </li>
   );
