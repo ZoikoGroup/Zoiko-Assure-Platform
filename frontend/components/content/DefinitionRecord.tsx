@@ -30,12 +30,13 @@ export function DefinitionRecord({ id, read, ctx }: { id: string; read: Read; ct
   return (
     <div className="space-y-4">
       {role.isOrganization && <OrganizationReadOnlyNote />}
-      <Card title="Obligation definition" subtitle="Reusable obligation semantics derived from the provisions linked below. It binds organizations only through a published rule in a signed release.">
+      <Card title="Obligation definition" subtitle="Reusable obligation semantics derived from the provisions linked below. It binds organisations only through a published rule in a signed release.">
         <KV cols={4} items={[
           ["Key", <span key="k" className="mono text-xs">{d.key}</span>], ["Instrument", <span key="i" className="mono text-xs">{d.instrument?.identifier ?? d.instrument_id}</span>],
           ["Subject type", <span key="s" className="mono text-xs">{d.subject_type}</span>], ["Coverage mode", <CoverageBadge key="c" mode={d.coverage_mode} showMeaning />],
           ["Schedule", <span key="sc" className="mono text-xs">{d.schedule_kind}{d.recurrence_days ? ` · every ${d.recurrence_days} days` : ""}</span>], ["Material", d.material ? "Yes" : "No"],
-          ["Released", d.released ? <Badge key="r" code="PUBLISHED" label="RELEASED" /> : <Badge key="r" code="REVIEW_REQUIRED" label="NOT RELEASED" />],
+          ["Released", d.released ? <Badge key="r" tone="good" label="RELEASED" explain="A rule version of this definition is published, so it is part of a signed content release." />
+            : <Badge key="r" tone="review" label="NOT RELEASED" explain="No rule version of this definition is published yet, so it is not part of a signed content release." />],
           ["Current rule", d.current_rule_version ? <span key="cr" className="text-xs">v{d.current_rule_version.version} · <RuleStatus code={d.current_rule_version.effective_status} /></span> : <span key="cr" className="text-xs text-slate-500">No published rule</span>],
         ]} />
         {d.effective_rule_version && <p className="mt-2 text-xs text-slate-600">In force on {fmtDate(d.effective_rule_version.effective_on)}: rule v{d.effective_rule_version.version}, valid {fmtDate(d.effective_rule_version.valid_from)} → {d.effective_rule_version.valid_to ? fmtDate(d.effective_rule_version.valid_to) : "open"}.</p>}
@@ -75,7 +76,7 @@ export function DefinitionRecord({ id, read, ctx }: { id: string; read: Read; ct
           <Table head={["Control", "Binding", "Known"]}>
             {d.control_roles.map((c: any, k: number) => (
               <tr key={`${c.path}-${k}`}><td className="td"><div className="mono text-xs">{c.control_key}</div>{c.title && <div className="text-[11px] text-slate-500">{c.title}</div>}</td>
-                <td className="td mono text-xs">{c.binding}</td><td className="td">{c.known ? "Yes" : <Badge code="MISSING" label="NOT IN CATALOGUE" />}</td></tr>
+                <td className="td mono text-xs">{c.binding}</td><td className="td">{c.known ? "Yes" : <Badge tone="warn" label="NOT IN CATALOGUE" explain="No control definition with this key is in the control catalogue." />}</td></tr>
             ))}
           </Table>
         ) : <p className="text-[13px] text-slate-600">No satisfaction template is recorded, so no control role is mapped.</p>}
@@ -100,7 +101,7 @@ function Trace({ trace, ctx }: { trace: any; ctx: ListContext }) {
               <td className="td">{r.requirement ? <><Link href={requirementHref(r.requirement.requirement_version_id, ctx)} className={linkCls}>{r.requirement.title}</Link>
                 <div className="mono text-[11px] text-slate-500">{r.requirement.requirement_key} v{r.requirement.version_number}</div></> : <span className="text-xs text-amber-800">Requirement version not found</span>}</td>
               <td className="td">{r.requirement && <Badge code={r.requirement.lifecycle} />}</td>
-              <td className="td text-xs">{r.source ? <><div>{r.source.authority} · {r.source.title}</div><div className="flex flex-wrap items-center gap-1"><Hash value={r.source.fingerprint} n={8} />{r.source.fingerprint_intact === false && <Badge code="FAIL" label="TEXT CHANGED" />}<Badge code={r.source.lifecycle} /></div></> : "—"}</td>
+              <td className="td text-xs">{r.source ? <><div>{r.source.authority} · {r.source.title}</div><div className="flex flex-wrap items-center gap-1"><Hash value={r.source.fingerprint} n={8} />{r.source.fingerprint_intact === false && <Badge tone="bad" label="TEXT CHANGED" title="The stored fingerprint no longer matches the stored text" />}<Badge code={r.source.lifecycle} /></div></> : "—"}</td>
               <td className="td text-xs">{(r.provision_ids ?? []).length}</td>
             </tr>
           ))}

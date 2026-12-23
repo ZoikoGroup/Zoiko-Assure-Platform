@@ -8,10 +8,11 @@ import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
 import { useAuth } from "@/lib/actor";
 import { closureKind, singleFlight, type Issue, type IssueAction } from "@/lib/issues";
-import { A, Badge, Card, ConfirmDialog, ErrorBox, ExceptionBadge, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { A, Badge, Card, ConfirmDialog, ErrorBox, GuardedButton, ExceptionBadge, KV, ListCard, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useRetrievedAt, useToast } from "@/components/ui";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
-import { AssignOwnerDialog, IssueActionButtons, IssueDrawer, TransitionDialog, VerifiedCloseDialog, severityCode } from "@/components/issues/IssueLifecycle";
+import { AssignOwnerDialog, IssueActionButtons, IssueDrawer, SeverityBadge, TransitionDialog, VerifiedCloseDialog } from "@/components/issues/IssueLifecycle";
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
+import { codeLabel } from "@/lib/codes";
 
 /* The open tab is part of the address (?tab=compensations|issues|risks; none for Exceptions), so the links that lead to
    the Issues tab (an obligation's dossier, a control evaluation, an evidence integrity failure, the Overview) open it,
@@ -54,7 +55,8 @@ function GovernanceView() {
 }
 
 function Exceptions() {
-  const { data, error, reload } = useApi<any[]>("/exceptions");
+  const { data, error, loading, reload } = useApi<any[]>("/exceptions");
+  const retrievedAt = useRetrievedAt({ loading, error, data });
   const { can, why } = useCan();
   // The server refuses an approval by the person who requested the exception (engines/governance.py decide_exception:
   // "Requester cannot approve own exception"); rejecting or revoking it is allowed. So their Approve is disabled, with the
@@ -72,9 +74,10 @@ function Exceptions() {
     <p>Exception on {x.target_type.toLowerCase()} <span className="mono text-xs">{x.target_id.slice(0, 8)}…</span>, valid {fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}. Requested because: &ldquo;{x.reason}&rdquo;</p>
   );
   return (
-    <Card>
+    <ListCard title="Exceptions" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
       <ErrorBox error={error} />
-      <Table head={["Target", "Reason", "Validity", "State", "Requested by", "Approved by", ""]} empty={data?.length === 0} loading={!data && !error}>
+      <Table head={["Target", "Reason", "Validity", "State", "Requested by", "Approved by", ""]} empty={data?.length === 0} loading={!data && !error}
+        emptyTitle="No exceptions recorded" emptyDescription="Exceptions are requested from an obligation's dossier.">
         {data?.map((x) => (
           <tr key={x.exception_id}>
             <td className="td">{x.target_type === "OBLIGATION" ? <A href={`/obligations/${x.target_id}`}>obligation {x.target_id.slice(0, 8)}…</A> : <span className="mono text-xs">{x.target_type} {x.target_id.slice(0, 8)}</span>}</td>
@@ -84,11 +87,11 @@ function Exceptions() {
             <td className="td text-xs">{x.requested_by}</td><td className="td text-xs">{x.approved_by ?? "—"}</td>
             <td className="td whitespace-nowrap">
               <HistoryButton label={`History of exception ${x.exception_id.slice(0, 8)}`} onClick={() => setHistoryId(x.exception_id)} />{" "}
-              {x.state === "PENDING_APPROVAL" && <><button className="btn-primary" disabled={!can("approve_exception") || ownRequest(x)}
-                title={ownRequest(x) ? "You requested this exception, so another approver must approve it." : why("approve_exception")}
-                aria-describedby={ownRequest(x) && can("approve_exception") ? `own-${x.exception_id}` : undefined} onClick={() => setApproveFor(x)}>Approve</button> <button className="btn-ghost" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setPending({ x, decision: "REJECT" })}>Reject</button>
+              {x.state === "PENDING_APPROVAL" && <><GuardedButton className="btn-primary" disabled={ownRequest(x)}
+                blocked={why("approve_exception")} title={ownRequest(x) && can("approve_exception") ? "You requested this exception, so another approver must approve it." : undefined}
+                aria-describedby={ownRequest(x) && can("approve_exception") ? `own-${x.exception_id}` : undefined} onClick={() => setApproveFor(x)}>Approve</GuardedButton> <GuardedButton className="btn-ghost" blocked={why("approve_exception")} onClick={() => setPending({ x, decision: "REJECT" })}>Reject</GuardedButton>
                 {ownRequest(x) && can("approve_exception") && <span id={`own-${x.exception_id}`} className="mt-1 block whitespace-normal text-[11px] leading-4 text-slate-500">You requested this exception, so another approver must approve it.</span>}</>}
-              {x.state === "APPROVED" && <button className="btn-danger" disabled={!can("approve_exception")} title={why("approve_exception")} onClick={() => setPending({ x, decision: "REVOKE" })}>Revoke</button>}
+              {x.state === "APPROVED" && <GuardedButton className="btn-danger" blocked={why("approve_exception")} onClick={() => setPending({ x, decision: "REVOKE" })}>Revoke</GuardedButton>}
             </td>
           </tr>
         ))}
@@ -101,7 +104,7 @@ function Exceptions() {
         <ConfirmDialog title="Approve exception request" confirm="Approve exception" busyLabel="Approving…"
           onConfirm={() => send(approveFor.exception_id, "APPROVE", null)} onClose={() => setApproveFor(null)}>
           {about(approveFor)}
-          <p>The request moves from PENDING_APPROVAL to APPROVED and the approval is recorded under your identity in the audit trail. An approved exception is a governance treatment shown beside the assurance state; it never changes that state. You cannot approve an exception you requested yourself.</p>
+          <p>The request moves from awaiting approval to approved, and the approval is recorded under your identity in the audit trail. An approved exception is a governance treatment shown beside the assurance state; it never changes that state. You cannot approve an exception you requested yourself.</p>
         </ConfirmDialog>
       )}
       {pending && (
@@ -109,15 +112,16 @@ function Exceptions() {
           confirm={pending.decision === "REJECT" ? "Reject exception" : "Revoke exception"}
           onSubmit={(reason) => send(pending.x.exception_id, pending.decision, reason)} onClose={() => setPending(null)}>
           {about(pending.x)}
-          <p>{pending.decision === "REJECT" ? "The request moves from PENDING_APPROVAL to REJECTED." : "The exception moves from APPROVED to REVOKED."} This cannot be undone. Exception decisions never change assurance state. Any reason you give is recorded in the audit trail.</p>
+          <p>{pending.decision === "REJECT" ? "The request moves from awaiting approval to rejected." : "The exception moves from approved to revoked."} This cannot be undone. Exception decisions never change assurance state. Any reason you give is recorded in the audit trail.</p>
         </ReasonDialog>
       )}
-    </Card>
+    </ListCard>
   );
 }
 
 function Compensations() {
-  const { data, error, reload } = useApi<any[]>("/compensations");
+  const { data, error, loading, reload } = useApi<any[]>("/compensations");
+  const retrievedAt = useRetrievedAt({ loading, error, data });
   const a = useAction();
   const { can, why } = useCan();
   const [pending, setPending] = useState<{ c: any; decision: "REJECT" | "REVOKE" } | null>(null);
@@ -128,12 +132,13 @@ function Compensations() {
   const decide = (id: string, decision: string) => a.run(() => send(id, decision));
   const compensating = (c: any) => c.compensating_expression.control_key ?? c.compensating_expression.children?.map((k: any) => k.control_key).join(" AND ");
   return (
-    <Card>
-      <Notice>Approving a compensation creates a new versioned satisfaction expression with an explicit COMPENSATION branch. The trace then shows “satisfied via approved compensation”.</Notice>
+    <ListCard title="Compensations" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
+      <Notice>Approving a compensation creates a new versioned satisfaction expression with an explicit compensation branch. The trace then shows “satisfied via approved compensation”.</Notice>
       <div className="mt-3"><CompensationSoDNote id={sodId} stage="approve" /></div>
       <ErrorBox error={error || a.error} />
       <div className="mt-3">
-        <Table head={["Obligation", "Primary control", "Compensating expression", "Rationale", "Validity", "Status", "Proposed / approved by", ""]} empty={data?.length === 0} loading={!data && !error}>
+        <Table head={["Obligation", "Primary control", "Compensating expression", "Rationale", "Validity", "Status", "Proposed / approved by", ""]} empty={data?.length === 0} loading={!data && !error}
+          emptyTitle="No compensating controls proposed" emptyDescription="Compensating controls are proposed from an obligation's dossier.">
           {data?.map((c) => (
             <tr key={c.compensation_id}>
               <td className="td"><A href={`/obligations/${c.obligation_lineage_id}`}>{c.obligation_lineage_id.slice(0, 8)}…</A></td>
@@ -145,8 +150,8 @@ function Compensations() {
               <td className="td text-xs"><span className="text-slate-500">not recorded</span> / {c.approved_by ? name(c.approved_by) : "—"}</td>
               <td className="td whitespace-nowrap">
                 <HistoryButton label={`History of compensation ${c.compensation_id.slice(0, 8)}`} onClick={() => setHistoryId(c.compensation_id)} />{" "}
-                {c.status === "PENDING_APPROVAL" && <><button className="btn-primary" disabled={!can("approve_compensation")} title={why("approve_compensation")} aria-describedby={sodId} onClick={() => decide(c.compensation_id, "APPROVE")}>Approve</button> <button className="btn-ghost" disabled={!can("approve_compensation")} title={why("approve_compensation")} onClick={() => setPending({ c, decision: "REJECT" })}>Reject</button></>}
-                {c.status === "APPROVED" && <button className="btn-danger" disabled={!can("approve_compensation")} title={why("approve_compensation")} onClick={() => setPending({ c, decision: "REVOKE" })}>Revoke</button>}
+                {c.status === "PENDING_APPROVAL" && <><GuardedButton className="btn-primary" blocked={why("approve_compensation")} aria-describedby={sodId} onClick={() => decide(c.compensation_id, "APPROVE")}>Approve</GuardedButton> <GuardedButton className="btn-ghost" blocked={why("approve_compensation")} onClick={() => setPending({ c, decision: "REJECT" })}>Reject</GuardedButton></>}
+                {c.status === "APPROVED" && <GuardedButton className="btn-danger" blocked={why("approve_compensation")} onClick={() => setPending({ c, decision: "REVOKE" })}>Revoke</GuardedButton>}
               </td>
             </tr>
           ))}
@@ -163,12 +168,12 @@ function Compensations() {
           <p>Compensation for obligation <span className="mono text-xs">{pending.c.obligation_lineage_id.slice(0, 8)}…</span>: primary control <span className="mono text-xs">{pending.c.primary_control_key}</span>,
             compensating <span className="mono text-xs">{compensating(pending.c)}</span>, valid {fmtDate(pending.c.valid_from)} → {pending.c.valid_to ? fmtDate(pending.c.valid_to) : "open"}.</p>
           <p>{pending.decision === "REJECT"
-            ? "The proposal moves from PENDING_APPROVAL to REJECTED. The obligation's satisfaction expression is not changed."
-            : "The compensation moves from APPROVED to REVOKED. Later assurance evaluations no longer accept its compensation branch; snapshots already frozen are not changed."}
+            ? "The proposal moves from awaiting approval to rejected. The obligation's satisfaction expression is not changed."
+            : "The compensation moves from approved to revoked. Later assurance evaluations no longer accept its compensation branch; snapshots already frozen are not changed."}
             {" "}This cannot be undone here; a new compensation would have to be proposed.</p>
         </ConfirmDialog>
       )}
-    </Card>
+    </ListCard>
   );
 }
 
@@ -206,7 +211,8 @@ function CompensationSummary({ c, id, compensating, name }: { c: any; id: string
    successful request shows the issue it returned and re-reads the list and history; a refused one re-reads them too,
    so no state the backend no longer holds stays on screen. */
 function Issues() {
-  const { data, error, reload, setData } = useApi<Issue[]>("/issues");
+  const { data, error, loading, reload, setData } = useApi<Issue[]>("/issues");
+  const retrievedAt = useRetrievedAt({ loading, error, data });
   const { can, why } = useCan();
   const name = useActorNames();
   const toast = useToast();
@@ -230,17 +236,19 @@ function Issues() {
   const verified = target ? ["SNAPSHOT", "EVALUATION"].includes(closureKind(target.issue_type)) : false;
   const common = target ? { issue: target, name, onClose: () => setPending(null), onDone: done, onFailed: refresh } : null;
   return (
-    <Card subtitle="Closing an issue never changes assurance state. A new evaluation has to prove the remediation.">
+    <ListCard title="Issues" subtitle="Closing an issue never changes assurance state. A new evaluation has to prove the remediation."
+      total={data?.length} refresh={{ loading, onRefresh: refresh, at: retrievedAt }}>
       <ErrorBox error={error} />
-      <Table head={["Issue", "Type", "Severity", "Priority", "State", "Owner", "Source", "Created", "Actions"]} empty={data?.length === 0} loading={!data && !error}>
+      <Table head={["Issue", "Type", "Severity", "Priority", "State", "Owner", "Source", "Created", "Actions"]} empty={data?.length === 0} loading={!data && !error}
+        emptyTitle="No issues raised" emptyDescription="Issues are raised from an obligation's dossier, a control evaluation or an evidence record.">
         {data?.map((i) => (
           <tr key={i.issue_id}>
             <td className="td">
               <button type="button" className="text-left font-medium text-navy-700 underline-offset-2 hover:text-navy-900 hover:underline" aria-haspopup="dialog"
                 title="Open details and history" onClick={() => setOpenId(i.issue_id)}>{i.title}</button>
             </td>
-            <td className="td mono text-xs">{i.issue_type}</td>
-            <td className="td"><Badge code={severityCode(i.severity)} label={i.severity} /></td>
+            <td className="td text-xs" title={i.issue_type}>{codeLabel(i.issue_type)}</td>
+            <td className="td"><SeverityBadge severity={i.severity} /></td>
             <td className="td">{i.priority}</td><td className="td"><Badge code={i.state} /></td>
             <td className="td text-xs">{i.owner_actor_id ? name(i.owner_actor_id) : <span className="text-slate-500">Not assigned</span>}</td>
             <td className="td mono text-[11px]">{i.source_ref_type} {i.source_ref_id?.slice(0, 8)}</td>
@@ -258,7 +266,7 @@ function Issues() {
           : pending.action.kind === "close" && verified ? <VerifiedCloseDialog {...common} version={version} />
           : <TransitionDialog {...common} action={pending.action} />
       )}
-    </Card>
+    </ListCard>
   );
 }
 
@@ -295,7 +303,8 @@ function ReasonDialog({ title, children, label, required, confirm, dismiss = "Ca
 }
 
 function Risks() {
-  const { data, error, reload } = useApi<any[]>("/risk-acceptances");
+  const { data, error, loading, reload } = useApi<any[]>("/risk-acceptances");
+  const retrievedAt = useRetrievedAt({ loading, error, data });
   // Today on this computer's calendar, as the date input holds it (YYYY-MM-DD): never empty, and never the previous day
   // as the UTC date would be shortly after midnight east of Greenwich.
   const today = () => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`; };
@@ -324,15 +333,16 @@ function Risks() {
   }));
   return (
     <div className="grid gap-4 lg:grid-cols-2">
-      <Card title="Risk acceptances">
+      <ListCard title="Risk acceptances" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
         <ErrorBox error={error} />
-        <Table head={["Scope", "Residual risk", "Approver", "Validity"]} empty={data?.length === 0} loading={!data && !error}>
+        <Table head={["Scope", "Residual risk", "Approver", "Validity"]} empty={data?.length === 0} loading={!data && !error}
+          emptyTitle="No risk acceptances recorded">
           {data?.map((r) => (
             <tr key={r.risk_acceptance_id}><td className="td mono text-xs">{r.scope_ref}</td><td className="td text-sm">{r.residual_risk_statement}</td>
               <td className="td text-xs">{r.approver_id}</td><td className="td text-xs">{fmtDate(r.valid_from)} → {r.valid_to ? fmtDate(r.valid_to) : "open"}</td></tr>
           ))}
         </Table>
-      </Card>
+      </ListCard>
       <Card title="Record risk acceptance" subtitle="A human, authorised act. It does not change any assurance state.">
         <ErrorBox error={a.error} />
         <LiveRegion>{outcome && <div className="mb-3"><Notice tone={outcome.tone}>{outcome.text}</Notice></div>}</LiveRegion>
@@ -343,7 +353,7 @@ function Risks() {
             <div><label className="label" htmlFor={`${fid}-from`}>Valid from</label><input id={`${fid}-from`} type="date" className="input" value={f.valid_from} onChange={(e) => setF({ ...f, valid_from: e.target.value })} /></div>
             <div><label className="label" htmlFor={`${fid}-to`}>Valid to</label><input id={`${fid}-to`} type="date" className="input" value={f.valid_to} onChange={(e) => setF({ ...f, valid_to: e.target.value })} /></div>
           </div>
-          <button className="btn-primary" disabled={a.busy || !can("approve_exception") || !f.scope_ref || !f.residual_risk_statement} aria-busy={a.busy || undefined} title={why("approve_exception")} onClick={accept}>{a.busy ? "Recording…" : "Accept risk"}</button>
+          <GuardedButton className="btn-primary" disabled={a.busy || !f.scope_ref || !f.residual_risk_statement} aria-busy={a.busy || undefined} blocked={why("approve_exception")} onClick={accept}>{a.busy ? "Recording…" : "Accept risk"}</GuardedButton>
         </div>
       </Card>
     </div>

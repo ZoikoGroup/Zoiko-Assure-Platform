@@ -7,7 +7,7 @@ import { Building2, Clock, Lock, RefreshCw, RotateCcw } from "lucide-react";
 import { errText, useApi } from "@/lib/api";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
-import { rolesText } from "@/lib/roles";
+import { roleLabels, rolesSubject, toYourRoles } from "@/lib/roles";
 import { canOpen } from "@/components/nav";
 import { Card, EmptyState, ErrorState, LoadingSkeleton, PageHeader } from "@/components/ui";
 import { ASSURANCE_MEANING, LIFECYCLE_MEANING, NO_FILTERS, figures, filtersFromQuery, isFiltered, matches, writeFiltersToQuery, type Filters } from "./model";
@@ -76,8 +76,8 @@ export function ObligationsRegister() {
 
       {denied ? (
         <div className="card">
-          <EmptyState icon={Lock} title="Your roles can't read this organisation's obligations"
-            description={<>{errText(error)} The server checked your roles ({rolesText(me) || "none"}) and refused the list, so nothing was loaded.
+          <EmptyState icon={Lock} title={`This organisation's obligations aren't available to ${rolesSubject(roleLabels(me))}`}
+            description={<>{errText(error)} Nothing was loaded, because the server refused the list for {toYourRoles(roleLabels(me))}.
               Ask an Organisation Admin if you need access.</>} />
         </div>
       ) : (
@@ -102,8 +102,8 @@ export function ObligationsRegister() {
             </div>
           </Card>
           <p className="mt-3 text-[11px] leading-4 text-slate-500">
-            Figures, search and filters cover the whole list the server returned for your organisation; the list is not paged.
-            Assessment periods are end-exclusive. An approved exception is shown beside an assessment and never changes it.
+            Figures, search and filters cover every obligation returned for your organisation (the list is not split into pages).
+            An assessment period runs up to, but not including, its end date. An approved exception is shown beside an assessment and never changes it.
           </p>
         </>
       )}

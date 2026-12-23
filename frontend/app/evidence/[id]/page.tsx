@@ -5,15 +5,15 @@ import { useId, useRef, useState } from "react";
 import { api, download, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
-import { codeText, DATA_CLASS_CODES } from "@/lib/codes";
+import { codeText, DATA_CLASS_CODES, codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Hash, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, useAction } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, GuardedButton, Hash, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, useAction } from "@/components/ui";
 import { ConflictTable, useConflictWorkflow, type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { filterConflicts } from "@/lib/evidenceConflicts";
-import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
+import { GovernanceHistoryDrawer, HistoryButton, HoldStatusBadge } from "@/components/GovernanceHistory";
 
 export default function EvidenceRecord() {
   const { id } = useParams<{ id: string }>();
@@ -42,13 +42,13 @@ export default function EvidenceRecord() {
         actions={e && <>
           <button className="btn-primary" disabled={a.busy} onClick={() => a.run(async () => { const r = await api(`/evidence/${id}/verify`, { method: "POST" }); reload(); return r; })}>Verify integrity</button>
           {e.payload_available && <button className="btn-ghost" onClick={() => a.run(() => download(`/evidence/${id}/download`, `${e.title}`))}>Download</button>}
-          <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("bind")}>Bind</button>
-          <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("supersede")}>Supersede</button>
-          <button className="btn-ghost" disabled={!can("submit_evidence")} title={why("submit_evidence")} onClick={() => setAct("invalidate")}>Invalidate</button>
+          <GuardedButton className="btn-ghost" blocked={why("submit_evidence")} onClick={() => setAct("bind")}>Bind</GuardedButton>
+          <GuardedButton className="btn-ghost" blocked={why("submit_evidence")} onClick={() => setAct("supersede")}>Supersede</GuardedButton>
+          <GuardedButton className="btn-ghost" blocked={why("submit_evidence")} onClick={() => setAct("invalidate")}>Invalidate</GuardedButton>
           <button className="btn-ghost" aria-haspopup="dialog" disabled={!conflictFlow.canRaise} title={conflictFlow.raiseWhy} onClick={() => conflictFlow.openRaise([id])}>Raise conflict</button>
-          {e.legal_hold ? <button className="btn-ghost" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("release-hold")}>Release hold</button>
-            : <button className="btn-ghost" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("hold")}>Legal hold</button>}
-          {e.payload_available && <button className="btn-danger" disabled={!can("attest")} title={why("attest")} onClick={() => setAct("erase")}>Erase payload</button>}
+          {e.legal_hold ? <GuardedButton className="btn-ghost" blocked={why("attest")} onClick={() => setAct("release-hold")}>Release hold</GuardedButton>
+            : <GuardedButton className="btn-ghost" blocked={why("attest")} onClick={() => setAct("hold")}>Legal hold</GuardedButton>}
+          {e.payload_available && <GuardedButton className="btn-danger" blocked={why("attest")} onClick={() => setAct("erase")}>Erase payload</GuardedButton>}
         </>} />
       <PermissionNote perms={["submit_evidence", "attest", "assurance_review"]}
         actions={{ submit_evidence: "Bind, supersede, invalidate or raise a conflict", attest: "Legal hold and payload erasure", assurance_review: "Resolve evidence conflicts" }} />
@@ -106,14 +106,14 @@ export default function EvidenceRecord() {
                   ["Merkle root", <Hash key="m" value={e.checkpoint.merkle_root} />], ["Created", fmtDate(e.checkpoint.created_at, true)]]} />
               ) : <Notice tone="warn">Not checkpointed yet. <A href="/audit-reporting?tab=ledger">Create a checkpoint →</A></Notice>}
               <div className="mt-4 text-sm font-semibold text-navy-800">Bindings</div>
-              {e.bindings.length ? e.bindings.map((b: any) => <div key={b.binding_id} className="text-xs"><span className="mono">{b.target_type}</span> {b.target_id.slice(0, 12)}… {b.rationale && <span className="text-slate-500">— {b.rationale}</span>}</div>) : <p className="text-xs text-slate-500">None</p>}
+              {e.bindings.length ? e.bindings.map((b: any) => <div key={b.binding_id} className="text-xs"><span title={b.target_type}>{codeLabel(b.target_type)}</span> {b.target_id.slice(0, 12)}… {b.rationale && <span className="text-slate-500">— {b.rationale}</span>}</div>) : <p className="text-xs text-slate-500">None</p>}
               <div className="mt-4 text-sm font-semibold text-navy-800">Legal holds</div>
-              {e.holds.length ? e.holds.map((h: any) => <div key={h.hold_id} className="text-xs"><Badge code={h.status === "ACTIVE" ? "WARN" : "CLOSED"} label={h.status} /> {h.authority} — {h.reason}</div>) : <p className="text-xs text-slate-500">None</p>}
+              {e.holds.length ? e.holds.map((h: any) => <div key={h.hold_id} className="text-xs"><HoldStatusBadge status={h.status} /> {h.authority} — {h.reason}</div>) : <p className="text-xs text-slate-500">None</p>}
               <div className="mt-2"><HistoryButton text="Hold history" onClick={() => setHoldHistory(true)} /></div>
             </Card>
           </div>
 
-          <Card title="Evidence conflicts" subtitle="Conflicts that include this evidence (ZA-EVD-001 §13). The evidence itself is never altered."
+          <Card title="Evidence conflicts" subtitle="Conflicts that include this evidence. The evidence itself is never altered."
             actions={<A href={`/evidence?tab=conflicts&evidence=${id}`}>Open in Conflicts tab →</A>}>
             {conflictFlow.outcome}
             <ErrorBox error={conflicts.error} />
@@ -132,7 +132,7 @@ export default function EvidenceRecord() {
       {act && <ActionModal kind={act} id={id} evidenceTitle={e?.title} onClose={() => setAct(null)} onDone={() => { setAct(null); reload(); }} />}
       {holdHistory && (
         <GovernanceHistoryDrawer kind="hold" id={id} name={name} onClose={() => setHoldHistory(false)}
-          summary={e && <KV cols={2} items={[["Evidence", e.title], ["Legal hold now", e.legal_hold ? <Badge key="h" code="WARN" label="ACTIVE" /> : <span key="h" className="text-xs text-slate-500">None active</span>]]} />} />
+          summary={e && <KV cols={2} items={[["Evidence", e.title], ["Legal hold now", e.legal_hold ? <Badge key="h" tone="warn" label="ACTIVE" title="A legal hold is active. Erasure and retention expiry are blocked." /> : <span key="h" className="text-xs text-slate-500">None active</span>]]} />} />
       )}
       {conflictFlow.elements}
     </>

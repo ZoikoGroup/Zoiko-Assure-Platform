@@ -58,6 +58,7 @@ export type IssueRow = {
 /** GET /exceptions (backend/app/routers/assurance.py; read or audit_read). */
 export type ExceptionRow = {
   exception_id: string; target_type: string; target_id: string; reason: string; state: string; valid_from: string; valid_to: string;
+  requested_by?: string | null;
 };
 
 /** GET /compensations (backend/app/routers/assurance.py; read or audit_read). */
@@ -180,9 +181,5 @@ export function monthLabel(m: string) {
 export const PANEL = "rounded-xl border border-slate-200 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.06)]";
 /** A panel's heading. */
 export const PANEL_TITLE = "text-[18px] font-semibold leading-7 text-slate-900";
-/** Wraps a status pill (or the element holding one) so its code reads as the Overview's reference design shows codes:
- *  monospaced, medium weight, tight tracking. The face is inherited; weight and tracking override the pill's own on its
- *  outer span only. Applied here rather than in the shared kit, whose pills stay sans everywhere else. */
-export const CODE = "font-mono [&>span]:font-medium [&>span]:tracking-tight";
 /** An inline link in the Overview's accent, with the same hover and keyboard focus everywhere on the page. */
 export const LINK = "rounded font-semibold text-teal-700 underline-offset-2 transition-colors duration-150 hover:text-teal-800 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600";

@@ -5,6 +5,7 @@ import type { ComponentProps } from "react";
 import { SearchX } from "lucide-react";
 import { A, Badge, Button, DataTable, EmptyState } from "@/components/ui";
 import type { Column } from "@/components/ui";
+import { codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { ASSURANCE_MEANING, LIFECYCLE_MEANING, assessmentRank, keyOf, scheduleLabel, subjectNameOf, timeOf, titleOf } from "./model";
 import type { ObligationRecord } from "./types";
@@ -54,13 +55,13 @@ function ObligationCell({ o }: { o: ObligationRecord }) {
 
 function AssessmentCell({ o }: { o: ObligationRecord }) {
   const s = o.latest_snapshot;
-  if (!s) return <Badge code="NOT_EVALUATED" label="NOT ASSESSED" title="No period snapshot has been frozen for this obligation yet." />;
+  if (!s) return <Badge code="NOT_EVALUATED" label="Not assessed" title="No period snapshot has been frozen for this obligation yet." />;
   const meaning = ASSURANCE_MEANING[s.state];
   return (
     <>
       <Badge code={s.state} title={meaning ? `${s.state}: ${meaning}` : undefined} />
       <div className="mt-1 text-[11px] text-slate-600 sm:whitespace-nowrap">{fmtDate(s.period_from)} → {fmtDate(s.period_to)}</div>
-      <div className="mono text-[11px] text-slate-500">{s.perspective}</div>
+      {s.perspective && <div className="text-[11px] text-slate-500" title={`Recorded as ${s.perspective}`}>{codeLabel(s.perspective)}</div>}
     </>
   );
 }

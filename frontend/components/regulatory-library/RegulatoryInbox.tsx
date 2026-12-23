@@ -4,8 +4,9 @@ import { useId, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
-import { Badge, Card, Drawer, ErrorBox, Hash, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { Badge, Card, Drawer, ErrorBox, GuardedButton, Hash, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
 import { RequirementReview } from "@/components/RequirementViews";
+import { codeLabel } from "@/lib/codes";
 
 export function RegulatoryInbox() {
   return (
@@ -29,7 +30,7 @@ function Inbox() {
     <div className="space-y-4">
       <ErrorBox error={error} />
       <Card title="Regulatory sources" subtitle="Fingerprinted on ingest. REFERENCE_ONLY rights withhold text but retain locator and fingerprint."
-        actions={<button className="btn-primary" disabled={!can("content_author")} title={why("content_author")} onClick={() => setIngest(true)}>Ingest source</button>}>
+        actions={<GuardedButton className="btn-primary" blocked={why("content_author")} onClick={() => setIngest(true)}>Ingest source</GuardedButton>}>
         <Table head={["Title", "Authority / jurisdiction", "Rights", "Lifecycle", "Fingerprint", "Fetched", ""]} empty={data?.length === 0} loading={!data && !error}>
           {data?.map((s) => (
             <tr key={s.source_id}>
@@ -39,7 +40,7 @@ function Inbox() {
               <td className="td"><Badge code={s.lifecycle} /></td>
               <td className="td"><Hash value={s.fingerprint} /></td>
               <td className="td text-xs">{fmtDate(s.fetched_at, true)}</td>
-              <td className="td"><button className="btn-ghost" disabled={!can("content_author")} title={why("content_author")} onClick={() => setExtractFor(s)}>Propose extraction</button></td>
+              <td className="td"><GuardedButton className="btn-ghost" blocked={why("content_author")} onClick={() => setExtractFor(s)}>Propose extraction</GuardedButton></td>
             </tr>
           ))}
         </Table>
@@ -76,7 +77,7 @@ function IngestModal({ open, onClose, onDone }: { open: boolean; onClose: () => 
         ))}
         <div><label className="label" htmlFor={`${fid}-rights`}>Rights class</label>
           <select id={`${fid}-rights`} className="input" value={f.rights_class} onChange={set("rights_class")}>
-            {["OFFICIAL_REUSE_PERMITTED", "LICENSED_INTERNAL", "REFERENCE_ONLY"].map((x) => <option key={x}>{x}</option>)}
+            {["OFFICIAL_REUSE_PERMITTED", "LICENSED_INTERNAL", "REFERENCE_ONLY"].map((x) => <option key={x} value={x}>{codeLabel(x)}</option>)}
           </select></div>
         <div><label className="label" htmlFor={`${fid}-pub`}>Publication date</label><input id={`${fid}-pub`} type="date" className="input" value={f.publication_date} onChange={set("publication_date")} /></div>
         <div className="sm:col-span-2"><label className="label" htmlFor={`${fid}-eff`}>Effective date</label><input id={`${fid}-eff`} type="date" className="input" value={f.effective_date} onChange={set("effective_date")} /></div>

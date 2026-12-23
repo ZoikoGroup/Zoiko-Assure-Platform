@@ -36,7 +36,7 @@ export function SourcesAndProvisions() {
     <>
       <PageHeader spec="WF-DOM-01 · ZA-DOM-001 §4 · ZA-RUL-001" title="Sources & Provisions"
         subtitle="Requirement versions, their provisions, the obligation definitions linked to them, and catalog coverage."
-        help="Traceability runs source snapshot → requirement version → provisions → obligation definitions → rule releases. Extraction stays a non-binding proposal until a qualified legal reviewer encodes and verifies it; content binds organizations only through a signed release." />
+        help="Traceability runs source snapshot → requirement version → provisions → obligation definitions → rule releases. Extraction stays a non-binding proposal until a qualified legal reviewer encodes and verifies it; content binds organisations only through a signed release." />
       <Tabs id={tabsId} tabs={views.map((v) => LABEL[v])} value={LABEL[view]} onChange={(label) => setCtx({ ...ctx, view: views.find((v) => LABEL[v] === label) ?? "requirements" })} />
       <TabPanel id={tabsId} value={LABEL[view]}>
         {view === "requirements" && <RequirementList ctx={{ ...ctx, view }} setCtx={setCtx} />}

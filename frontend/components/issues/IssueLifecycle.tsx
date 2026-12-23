@@ -7,7 +7,8 @@ import {
   actorLabel, assignBody, closeBody, closureKind, eventTitle, issueActions, partitionVerification, remediationStartSeq,
   singleFlight, transitionBody, unavailableReason, type Issue, type IssueAction, type IssueEvent,
 } from "@/lib/issues";
-import { A, Badge, Drawer, EmptyState, ErrorBox, FieldError, KV, LoadingSkeleton, Modal, Notice, ReasonField, useAction } from "@/components/ui";
+import { A, Badge, Drawer, EmptyState, ErrorBox, FieldError, KV, LoadingSkeleton, Modal, Notice, ReasonField, toneOf, useAction } from "@/components/ui";
+import { codeLabel } from "@/lib/codes";
 
 /* The Findings & Actions issue lifecycle (WF-STA-04; ZA-STA-001 §17) against its backend routes:
    POST /issues/{id}/assign, /transition and /close, and GET /issues/{id}/events. What is offered comes from
@@ -24,11 +25,18 @@ export function severityCode(severity: string) {
   return severity === "CRITICAL" || severity === "HIGH" ? "FAIL" : "WARN";
 }
 
+/** An issue's severity as recorded ("HIGH"), in the colour of the status severityCode gives it: red for CRITICAL or HIGH,
+ *  amber otherwise. Only the colour comes from that status, so the tooltip names the severity, never FAIL or WARN.
+ *  `title` replaces the tooltip where the severity is not recorded yet (an issue about to be raised). */
+export function SeverityBadge({ severity, title }: { severity: string; title?: string }) {
+  return <Badge code={severity} tone={toneOf(severityCode(severity))} label={severity} title={title ?? `Severity recorded as ${severity}`} />;
+}
+
 /** What verifies closure of an issue of this type, in words. */
 export function closureRequirement(issueType: string): string {
   switch (closureKind(issueType)) {
-    case "SNAPSHOT": return "Closed only against a new PROVEN assurance snapshot of the same obligation, computed after remediation started and from a test run or evidence recorded after it (ZA-STA-001 §17).";
-    case "EVALUATION": return "Closed only against a new OPERATING evaluation of the same control, computed after remediation started and from a test run or evidence recorded after it (ZA-STA-001 §17).";
+    case "SNAPSHOT": return "Closed only against a new proven assurance snapshot of the same obligation, worked out after remediation started from a test run or evidence recorded after that.";
+    case "EVALUATION": return "Closed only against a new operating evaluation of the same control, worked out after remediation started from a test run or evidence recorded after that.";
     case "UNVERIFIED": return `Closed from Pending verification without a verification record here: the closure criteria of ${issueType} issues are owned outside this workflow.`;
     default: return `The server defines no closure for ${issueType} issues.`;
   }
@@ -70,11 +78,11 @@ export function IssueDrawer({ issue, listError, version, name, actions, onClose 
       ) : (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge code={issue.state} /><Badge code={severityCode(issue.severity)} label={issue.severity} />
+            <Badge code={issue.state} /><SeverityBadge severity={issue.severity} />
             <span className="mono text-xs text-slate-600">{issue.priority}</span>
           </div>
           <KV cols={2} items={[
-            ["Type", <span key="t" className="mono text-xs">{issue.issue_type}</span>],
+            ["Type", <span key="t" title={issue.issue_type}>{codeLabel(issue.issue_type)}</span>],
             ["Owner", issue.owner_actor_id ? name(issue.owner_actor_id) : <span key="o" className="text-slate-500">Not assigned</span>],
             ["Raised from", <span key="s" className="mono text-xs">{issue.source_ref_type} {issue.source_ref_id}</span>],
             ["Created", fmtDate(issue.created_at, true)],
@@ -168,7 +176,7 @@ function Footer({ busy, onClose, confirm, busyLabel, disabled, danger, onSubmit 
 }
 
 const Heading = ({ issue }: { issue: Issue }) => (
-  <p><span className="font-medium">{issue.title}</span> · <span className="mono text-xs">{issue.issue_type}</span> · currently <Badge code={issue.state} /></p>
+  <p><span className="font-medium">{issue.title}</span> · <span title={issue.issue_type}>{codeLabel(issue.issue_type)}</span> · currently <Badge code={issue.state} /></p>
 );
 
 type Person = { actor_id: string; display_name: string; email?: string | null; actor_type: string };
@@ -234,7 +242,7 @@ export function AssignOwnerDialog({ issue, name, onClose, onDone, onFailed }: Di
 }
 
 const MOVE_TEXT: Record<string, string> = {
-  TRIAGED: "Triage records that ownership, severity and treatment path are established (ZA-GLS-001 §07).",
+  TRIAGED: "Triage records that the owner, severity and treatment path are agreed.",
   PENDING_VERIFICATION: "Records that remediation is done and awaits verification.",
 };
 
@@ -363,7 +371,7 @@ export function VerifiedCloseDialog({ issue, version, name, onClose, onDone, onF
                       <span className="min-w-0">
                         <span className="flex flex-wrap items-center gap-1.5"><Badge code={r.state} /><span className="mono text-[11px] text-slate-600">{rid}</span></span>
                         <span className="mt-0.5 block text-xs text-slate-600">
-                          {"period_from" in r ? <>Period {fmtDate(r.period_from)} → {fmtDate(r.period_to)} · {r.perspective}</> : <>Window {fmtDate(r.window_from, true)} → {fmtDate(r.window_to, true)}</>}
+                          {"period_from" in r ? <>Period {fmtDate(r.period_from)} → {fmtDate(r.period_to)} · <span title={`Recorded as ${r.perspective}`}>{codeLabel(r.perspective)}</span></> : <>Window {fmtDate(r.window_from, true)} → {fmtDate(r.window_to, true)}</>}
                           {" "}· record cutoff #{r.record_cutoff_seq} · {"period_from" in r ? "frozen" : "evaluated"} {fmtDate(r.created_at, true)}
                         </span>
                       </span>

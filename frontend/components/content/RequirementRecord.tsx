@@ -64,10 +64,10 @@ export function RequirementRecord({ id, ctx, compact = false, read: given }: { i
           {d.provisions.map((p: any) => (
             <tr key={p.provision_id}>
               <td className="td mono text-xs">{p.locator}</td>
-              <td className="td text-xs">{p.duty_bearer === UNREVIEWED ? <Badge code="MISSING" label="TO REVIEW" /> : p.duty_bearer}</td>
+              <td className="td text-xs">{p.duty_bearer === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the duty bearer is not yet reviewed and encoded.`} /> : p.duty_bearer}</td>
               <td className="td mono text-xs">{p.modality}</td>
               <td className="td max-w-xs text-xs">{p.action}</td>
-              <td className="td text-xs">{p.regulated_object === UNREVIEWED ? <Badge code="MISSING" label="TO REVIEW" /> : p.regulated_object}</td>
+              <td className="td text-xs">{p.regulated_object === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the regulated object is not yet reviewed and encoded.`} /> : p.regulated_object}</td>
               <td className="td text-xs">{p.timing ?? "—"}</td>
               <td className="td"><Badge code={p.semantic_origin} /></td>
               <td className="td"><Badge code={p.lifecycle} /></td>
@@ -103,7 +103,7 @@ function SourceCard({ source, trace }: { source: any; trace: Read }) {
       <KV cols={4} items={[
         ["Title", source.title], ["Authority", source.authority], ["Jurisdiction", <span key="j" className="mono text-xs">{source.jurisdiction}</span>],
         ["Lifecycle", <Badge key="l" code={source.lifecycle} />], ["Locator", <span key="lc" className="break-all text-xs">{source.locator}</span>],
-        ["Fingerprint", <span key="f"><Hash value={source.fingerprint} n={10} />{ref && (ref.fingerprint_intact ? <span className="ml-1 text-[11px] text-slate-500">intact</span> : <Badge code="FAIL" label="TEXT CHANGED" />)}</span>],
+        ["Fingerprint", <span key="f"><Hash value={source.fingerprint} n={10} />{ref && (ref.fingerprint_intact ? <span className="ml-1 text-[11px] text-slate-500">intact</span> : <Badge tone="bad" label="TEXT CHANGED" title="The stored fingerprint no longer matches the stored text" />)}</span>],
         ["Rights", <span key="r" className="mono text-xs">{source.rights_class}</span>], ["Effective", source.effective_date ? fmtDate(source.effective_date) : "—"],
       ]} />
       {source.display_note && <div className="mt-3"><Notice tone="warn">{source.display_note}</Notice></div>}
@@ -136,7 +136,8 @@ function Downstream({ trace, total, ctx }: { trace: any; total: number; ctx: Lis
       {issues.length > 0 && (
         <div className="mt-3">
           <h3 className="mb-1 text-[13px] font-semibold text-slate-900">Link check findings</h3>
-          <ul className="space-y-1 text-xs">{issues.map((i, k) => <li key={k}><Badge code={i.severity === "ERROR" ? "FAIL" : "WARN"} label={i.severity} /> <span className="mono">{i.code}</span> — {i.message}</li>)}</ul>
+          {/* Each finding's own severity (ERROR or WARNING), in the colour of FAIL or WARN: the tooltip names the severity. */}
+          <ul className="space-y-1 text-xs">{issues.map((i, k) => <li key={k}><Badge code={i.severity} tone={i.severity === "ERROR" ? "bad" : "warn"} label={i.severity} title={`Link check severity: ${i.severity}`} /> <span className="mono">{i.code}</span> — {i.message}</li>)}</ul>
         </div>
       )}
     </>

@@ -20,7 +20,7 @@ export function StandingBadge({ standing, latest }: { standing: Standing; latest
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       {standing.kind === "in_force" ? <Badge code="OK" label="IN FORCE NOW" title="The version the evaluator uses for the present instant" />
-        : <Badge code="INFO" tone="info" label="NOT IN FORCE" />}
+        : <Badge tone="info" label="NOT IN FORCE" explain="Not the version the evaluator uses for the present instant." />}
       {latest && <Badge code="INFO" tone="info" label="LATEST" title="The highest version number recorded" />}
     </span>
   );
@@ -125,6 +125,10 @@ function Changes({ rows }: { rows: FieldChange[] }) {
 export function VersionComparison({ base, target }: { base: ExpressionVersion; target: ExpressionVersion }) {
   const c = compareVersions(base, target);
   const fmt = (v: string) => fmtDate(v, true);
+  // The marks (ADDED, RETIRED…) are worked out here from the two recorded versions; nothing records them. Each takes only
+  // its colour from a status, so its tooltip says how the two versions differ, never "Recorded as …".
+  const earlier = `v${base.version}`, later = `v${target.version}`;
+  const onlyLater = `In ${later}, not in ${earlier}`, onlyEarlier = `In ${earlier}, not in ${later}`;
   const metaRows = c.kind === "compared" ? c.metadata.map((m) => (m.field === "rationale" ? m : { ...m, before: m.before ? fmt(String(m.before)) : "open", after: m.after ? fmt(String(m.after)) : "open" })) : [];
   return (
     <div>
@@ -138,9 +142,9 @@ export function VersionComparison({ base, target }: { base: ExpressionVersion; t
           <Section title="Control mappings">
             {!c.mappings.added.length && !c.mappings.removed.length && !c.mappings.rebound.length ? <p className="text-xs text-slate-600">No control mapping was added, retired or rebound.</p> : (
               <ul className="space-y-1 text-xs">
-                {c.mappings.added.map((m, i) => <li key={`a${i}`}><Badge code="OK" label="ADDED" /> <span className="mono">{mappingText(m)}</span></li>)}
-                {c.mappings.removed.map((m, i) => <li key={`r${i}`}><Badge code="FAIL" label="RETIRED" /> <span className="mono">{mappingText(m)}</span></li>)}
-                {c.mappings.rebound.map((m) => <li key={m.controlKey}><Badge code="WARN" label="REBOUND" /> <span className="mono">{m.controlKey}</span>: {m.before.map(mappingText).join(", ")} → {m.after.map(mappingText).join(", ")}</li>)}
+                {c.mappings.added.map((m, i) => <li key={`a${i}`}><Badge tone="good" label="ADDED" title={onlyLater} /> <span className="mono">{mappingText(m)}</span></li>)}
+                {c.mappings.removed.map((m, i) => <li key={`r${i}`}><Badge tone="bad" label="RETIRED" title={onlyEarlier} /> <span className="mono">{mappingText(m)}</span></li>)}
+                {c.mappings.rebound.map((m) => <li key={m.controlKey}><Badge tone="warn" label="REBOUND" title={`Mapped differently in ${later} than in ${earlier}`} /> <span className="mono">{m.controlKey}</span>: {m.before.map(mappingText).join(", ")} → {m.after.map(mappingText).join(", ")}</li>)}
               </ul>
             )}
           </Section>
@@ -148,11 +152,11 @@ export function VersionComparison({ base, target }: { base: ExpressionVersion; t
             {!c.nodes.reliable ? <Notice tone="warn">Node-by-node differences are not shown: {c.nodes.reason}</Notice>
               : !c.nodes.added.length && !c.nodes.removed.length && !c.nodes.changed.length ? <p className="text-xs text-slate-600">No node was added, removed or changed.</p> : (
                 <ul className="space-y-1.5 text-xs">
-                  {c.nodes.added.map((n) => <li key={`a${n.nodeId}`}><Badge code="OK" label="ADDED" /> <span className="mono">{n.nodeType} #{n.nodeId}</span>{n.controlKey && <span className="mono"> {n.controlKey}</span>} <span className="text-slate-500">at {n.path}</span></li>)}
-                  {c.nodes.removed.map((n) => <li key={`r${n.nodeId}`}><Badge code="FAIL" label="REMOVED" /> <span className="mono">{n.nodeType} #{n.nodeId}</span>{n.controlKey && <span className="mono"> {n.controlKey}</span>} <span className="text-slate-500">from {n.path}</span></li>)}
+                  {c.nodes.added.map((n) => <li key={`a${n.nodeId}`}><Badge tone="good" label="ADDED" title={onlyLater} /> <span className="mono">{n.nodeType} #{n.nodeId}</span>{n.controlKey && <span className="mono"> {n.controlKey}</span>} <span className="text-slate-500">at {n.path}</span></li>)}
+                  {c.nodes.removed.map((n) => <li key={`r${n.nodeId}`}><Badge tone="bad" label="REMOVED" title={onlyEarlier} /> <span className="mono">{n.nodeType} #{n.nodeId}</span>{n.controlKey && <span className="mono"> {n.controlKey}</span>} <span className="text-slate-500">from {n.path}</span></li>)}
                   {c.nodes.changed.map((x) => (
                     <li key={`c${x.node.nodeId}`}>
-                      <Badge code="WARN" label="CHANGED" /> <span className="mono">{x.node.nodeType} #{x.node.nodeId}</span>
+                      <Badge tone="warn" label="CHANGED" title={`In both versions, changed between ${earlier} and ${later}`} /> <span className="mono">{x.node.nodeType} #{x.node.nodeId}</span>
                       {x.moved && <span className="text-slate-600"> moved from under {x.moved.from ? `#${x.moved.from}` : "the root"} to under {x.moved.to ? `#${x.moved.to}` : "the root"}</span>}
                       {x.fields.length > 0 && <div className="ml-2 mt-1"><Changes rows={x.fields} /></div>}
                     </li>

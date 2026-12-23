@@ -4,8 +4,10 @@ import { useState } from "react";
 import { FlaskConical } from "lucide-react";
 import { api, useApi } from "@/lib/api";
 import { useAuth } from "@/lib/actor";
-import { codeText, RULE_CHANGE_CLASSES } from "@/lib/codes";
-import { A, Badge, Card, EmptyState, ErrorBox, Field, KV, LoadingSkeleton, Modal, Notice, PageHeader, useAction } from "@/components/ui";
+import { codeLabel, codeText, RULE_CHANGE_CLASSES } from "@/lib/codes";
+import { fmtDate } from "@/lib/format";
+import { useCan } from "@/lib/roles";
+import { A, Badge, Card, EmptyState, ErrorBox, Field, GuardedButton, KV, LoadingSkeleton, Modal, Notice, PageHeader, useAction } from "@/components/ui";
 import { RuleSandbox, VectorReport, type FixtureVector } from "@/components/RuleTesting";
 
 const FROZEN = ["PUBLISHED", "RELEASE_READY"];
@@ -14,6 +16,7 @@ export default function RuleTestWorkbench() {
   const drafts = useApi<any[]>("/rules/drafts");
   // Running and changing golden vectors is content authoring (Zoiko content staff); the backend enforces it too.
   const canAuthor = !!useAuth().me?.permissions?.includes("content_author");
+  const { why } = useCan();
   const [sel, setSel] = useState("");
   const [pending, setPending] = useState<FixtureVector | null>(null);
   const a = useAction();
@@ -38,25 +41,25 @@ export default function RuleTestWorkbench() {
               <div>
                 <label className="label" htmlFor="wb-draft">Rule draft</label>
                 <select id="wb-draft" className="input" value={current.draft_id} onChange={(e) => setSel(e.target.value)}>
-                  {list.map((d) => <option key={d.draft_id} value={d.draft_id}>{d.obligation_definition} · r{d.revision} · {d.status}</option>)}
+                  {list.map((d) => <option key={d.draft_id} value={d.draft_id}>{d.obligation_definition} · r{d.revision} · {codeLabel(d.status)}</option>)}
                 </select>
               </div>
               <A href={`/rules/${current.draft_id}`}>Open in Rule Authoring</A>
             </div>
             <div className="mt-4">
-              <KV cols={4} items={[["Status", <Badge key="s" code={current.status} />], ["Mode", <span key="m" className="mono">{current.authoring_mode}</span>],
-                ["Validity", `${current.valid_from} → ${current.valid_to ?? "open"}`], ["Golden vectors defined", (current.golden_vectors ?? []).length]]} />
+              <KV cols={4} items={[["Status", <Badge key="s" code={current.status} />], ["Mode", <span key="m" title={current.authoring_mode ? `Recorded as ${current.authoring_mode}` : undefined}>{codeLabel(current.authoring_mode)}</span>],
+                ["Validity", `${fmtDate(current.valid_from)} → ${current.valid_to ? fmtDate(current.valid_to) : "open"}`], ["Golden vectors defined", (current.golden_vectors ?? []).length]]} />
             </div>
           </Card>
 
           <section aria-labelledby="wb-regression" className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 id="wb-regression" className="text-sm font-semibold text-slate-900">Regression view</h2>
-              <button className="btn-primary" disabled={a.busy || frozen || !canAuthor}
-                title={!canAuthor ? "Requires the content authoring permission" : frozen ? "Frozen artifact: create a new draft to change or re-test it" : undefined}
+              <GuardedButton className="btn-primary" disabled={a.busy}
+                blocked={!canAuthor ? (why("content_author") ?? "Requires the content authoring permission") : frozen ? "This draft is frozen: create a new draft to change or re-test it" : undefined}
                 onClick={() => a.run(async () => { await api(`/rules/drafts/${current.draft_id}/test`, { method: "POST" }); await drafts.reload(); })}>
                 Run golden vectors
-              </button>
+              </GuardedButton>
             </div>
             <VectorReport rep={current.vector_report} />
           </section>
@@ -68,7 +71,7 @@ export default function RuleTestWorkbench() {
           <Notice>
             {!canAuthor ? <>Running golden vectors and saving new ones require the content authoring permission held by Zoiko content staff. You can still run synthetic fixtures against any draft.</>
               : frozen ? <>This draft is frozen, so new golden vectors go on a new draft in <A href="/rules">Rule Authoring</A>.</>
-              : <>Saving a golden vector creates a new draft revision. Review approvals and test reports are reset, so the draft is re-validated and re-reviewed; legal review is required for interpretation boundaries, and changing an expected golden result is governed (RUL-REQ-016).</>}
+              : <>Saving a golden vector creates a new draft revision. Review approvals and test reports are reset, so the draft is re-validated and re-reviewed; legal review is required for interpretation boundaries, and changing an expected golden result is governed.</>}
           </Notice>
         </div>
       )}
@@ -100,7 +103,8 @@ function SaveVector({ draft, fixture, onClose, onSaved }: { draft: any; fixture:
     onSaved();
   });
   return (
-    <Modal open onClose={onClose} title="Save golden vector">
+    // Each send adds a vector as a new draft revision, so the dialog stays open while it is sent (as New rule draft does).
+    <Modal open onClose={onClose} title="Save golden vector" busy={a.busy}>
       <ErrorBox error={a.error} />
       <p className="mb-3 text-[13px] text-slate-600">
         Adds this fixture to <span className="mono">{draft.obligation_definition}</span> r{draft.revision} with expected result <Badge code={fixture.expected_outcome} /> at {fixture.effective_at}.
@@ -108,7 +112,7 @@ function SaveVector({ draft, fixture, onClose, onSaved }: { draft: any; fixture:
       </p>
       {!RULE_CHANGE_CLASSES.includes(draft.change_class) && (
         <div className="mb-3"><Notice tone="warn">
-          This draft&rsquo;s change class ({codeText(draft.change_class, RULE_CHANGE_CLASSES)}) is not a ZA-RUL-001 §14 class. Saving the vector keeps it as stored;
+          This draft&rsquo;s change class ({codeText(draft.change_class, RULE_CHANGE_CLASSES)}) is not one of the recognised change classes. Saving the vector keeps it as stored;
           choose a listed class in the draft editor.
         </Notice></div>
       )}
@@ -118,7 +122,7 @@ function SaveVector({ draft, fixture, onClose, onSaved }: { draft: any; fixture:
         </Field>
         <Field label="Vector class" htmlFor="gv-class">
           <select id="gv-class" className="input" value={vectorClass} onChange={(e) => setVectorClass(e.target.value)}>
-            {["POSITIVE", "NEGATIVE", "UNKNOWN"].map((c) => <option key={c}>{c}</option>)}
+            {["POSITIVE", "NEGATIVE", "UNKNOWN"].map((c) => <option key={c} value={c}>{codeLabel(c)}</option>)}
           </select>
         </Field>
         <div className="sm:col-span-2">
@@ -128,8 +132,8 @@ function SaveVector({ draft, fixture, onClose, onSaved }: { draft: any; fixture:
         </div>
       </div>
       <div className="mt-4 flex justify-end gap-2">
-        <button className="btn-ghost" onClick={onClose}>Cancel</button>
-        <button className="btn-primary" disabled={!id || duplicate || !rationale.trim() || a.busy} onClick={save}>Save vector</button>
+        <button className="btn-ghost" onClick={onClose} disabled={a.busy}>Cancel</button>
+        <button className="btn-primary" disabled={!id || duplicate || !rationale.trim() || a.busy} aria-busy={a.busy || undefined} onClick={save}>{a.busy ? "Saving…" : "Save vector"}</button>
       </div>
     </Modal>
   );

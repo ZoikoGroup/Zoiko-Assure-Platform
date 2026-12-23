@@ -66,7 +66,7 @@ function Workspace() {
         </p>
         <PlaneBanner plane="workspace">
           One organization&apos;s own records. The server scopes every request to your organization and checks your role; Zoiko staff and the
-          Super Admin have no standing access to any of it (INV-14). Registry administration lives in Super Admin Planes, never here.
+          Super Admin have no standing access to any of it. Registry administration is done by the Super Admin, never here.
         </PlaneBanner>
       </section>
 

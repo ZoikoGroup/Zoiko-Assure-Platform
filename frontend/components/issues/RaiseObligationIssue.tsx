@@ -9,7 +9,8 @@ import {
   raisableSnapshots, raiseIssueBody, raiseIssueFailure, raiseIssueProblems, type RaiseFailure, type RaisableSnapshot,
 } from "@/lib/obligationIssues";
 import { Badge, ErrorBox, FieldError, Modal, Notice, useAction } from "@/components/ui";
-import { severityCode } from "./IssueLifecycle";
+import { SeverityBadge } from "./IssueLifecycle";
+import { codeLabel } from "@/lib/codes";
 
 /* Raise issue from the Obligation Dossier (ZA-PRD-001 §13 WF-03 "request remediation", WF-05 "create issue"):
    POST /obligations/{lineage}/issues with the assurance snapshot, the obligation revision it was computed for and a
@@ -124,7 +125,7 @@ export function RaiseObligationIssueDialog({ lineage, dossier, preselect, onClos
             </select>
             <FieldError id={`${id}-snapshot`} message={snapshotError} />
             <p id={`${id}-snapshot-hint`} className="mt-1 text-[11px] text-slate-500">
-              Only FAILING, NOT_PROVEN and REQUIRES_REVIEW results raise an issue (ZA-STA-001 §17).{others > 0 ? ` ${others} other snapshot${others === 1 ? " is" : "s are"} not listed.` : ""}
+              Only failing, not proven and requires review results can raise an issue.{others > 0 ? ` ${others} other snapshot${others === 1 ? " is" : "s are"} not listed.` : ""}
             </p>
             {selected && rule && (
               <div className="mt-2 space-y-1.5 rounded-md border border-slate-200 px-3 py-2.5 text-[13px] text-slate-700">
@@ -136,7 +137,7 @@ export function RaiseObligationIssueDialog({ lineage, dossier, preselect, onClos
                 {covering ? (
                   <p>An open issue already covers this condition: <span className="font-medium">{covering.title}</span> <Badge code={covering.state} />. The server links your request to it and records your reason in its audit trail; it does not create a second issue.</p>
                 ) : (
-                  <p className="flex flex-wrap items-center gap-1.5">Raises a new <span className="mono text-xs">{rule.issue_type}</span> issue · severity <Badge code={severityCode(rule.severity)} label={rule.severity} /> · priority {rule.priority}.</p>
+                  <p className="flex flex-wrap items-center gap-1.5">Raises a new <span title={rule.issue_type}>{codeLabel(rule.issue_type).toLowerCase()}</span> issue · severity <SeverityBadge severity={rule.severity} title={`The issue is raised with severity ${rule.severity}`} /> · priority {rule.priority}.</p>
                 )}
               </div>
             )}

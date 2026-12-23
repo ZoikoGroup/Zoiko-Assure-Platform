@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, type ComponentType } from "react";
 import { Lock } from "lucide-react";
 import { personaOf, useAuth } from "@/lib/actor";
-import { rolesText } from "@/lib/roles";
+import { roleLabels, rolesSubject, toYourRoles } from "@/lib/roles";
 import { offeredTabs, openableScreens, orgEntry, orgTabOf, tabHref, type OrgNavItem, type OrgTab } from "./nav";
 import { EmptyState, PageHeader, PageSection, TAB_CLASS } from "./ui";
 
@@ -27,6 +27,9 @@ export function WorkspaceHub({ href, panels }: { href: string; panels: Record<st
   const tab = named ?? offered[0];
   const open = !!tab && offered.includes(tab);
   const Panel = open ? panels[tab.id] : undefined;
+  // Someone without an organisation-wide role may still hold entity-scoped roles: never "none". The roles follow a colon,
+  // with no brackets inside brackets (lib/roleWording.ts).
+  const labels = roleLabels(me);
   return (
     <>
       <PageHeader title={item.label} documentTitle={open ? `${tab.label} · ${item.label}` : item.label} />
@@ -35,8 +38,8 @@ export function WorkspaceHub({ href, panels }: { href: string; panels: Record<st
         <div className="za-fade-in" key={tab.id}><PageSection label={tab.label}><Panel /></PageSection></div>
       ) : (
         <div className="card">
-          <EmptyState icon={Lock} title={`${named && !open ? named.label : item.label} isn't available to your roles`}
-            description={<>Your roles ({rolesText(me) || "none"}) don&apos;t include reading it, so it was not loaded.
+          <EmptyState icon={Lock} title={`${named && !open ? named.label : item.label} isn't available to ${rolesSubject(labels)}`}
+            description={<>It was not loaded, because reading it isn&apos;t available to {toYourRoles(labels)}.
               {offered.length > 0 ? " The sections you can open are listed above." : " Ask an Organisation Admin if you need access."}</>} />
         </div>
       )}

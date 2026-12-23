@@ -5,10 +5,11 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import { fmtDate } from "@/lib/format";
+import { reasonLabel, reasonTitle } from "@/lib/codes";
 import { roleLabel } from "@/lib/roles";
 import { Badge, EmptyState, LoadingSkeleton, Notice } from "@/components/ui";
 import {
-  CODE, LINK, PANEL, PANEL_TITLE, codeWords, evidenceGaps, isPast, joinWords, list, plural, sentence, stateOf,
+  LINK, PANEL, PANEL_TITLE, codeWords, evidenceGaps, isPast, joinWords, list, plural, sentence, stateOf,
   type Open, type Read, type Reads,
 } from "./types";
 
@@ -19,9 +20,10 @@ import {
    exception and compensation awaits) is not repeated as a badge. */
 
 /** `due`: undefined when the kind of record has no due date, null when this record has none. `state`: a recorded state
- *  the row's words do not already give, shown as a badge. */
+ *  the row's words do not already give, shown as a badge. `title`: the row's tooltip when it says more than `what` (the
+ *  recorded code behind words). */
 type WorkItem = {
-  key: string; level: "high" | "medium"; what: string; detail: string;
+  key: string; level: "high" | "medium"; what: string; detail: string; title?: string;
   state?: string; due?: string | null; overdue?: boolean; href: string;
 };
 
@@ -72,7 +74,7 @@ function workItems(r: Reads, open: Open, now: number): WorkItem[] {
   }
   if (det && det.PROPOSED + det.IN_REVIEW) {
     items.push({ key: "det", level: "medium", what: `${plural(det.PROPOSED + det.IN_REVIEW, "decision")} awaiting attestation`,
-      detail: `Applicability determinations: ${det.PROPOSED} proposed · ${det.IN_REVIEW} in review · needs an authorised human`, href: "/applicability" });
+      detail: `Applicability determinations: ${det.PROPOSED} proposed · ${det.IN_REVIEW} in review · needs an authorised person`, href: "/applicability?state=awaiting" });
   }
   if (open.facts) {
     for (const f of open.facts) {
@@ -81,16 +83,19 @@ function workItems(r: Reads, open: Open, now: number): WorkItem[] {
     }
   } else if (d?.open_fact_requests) {  // not read for this role, or it failed: the recorded count stands in for it
     items.push({ key: "facts", level: "medium", what: `${plural(d.open_fact_requests, "fact request")} open`,
-      detail: "Missing facts keep applicability UNCERTAIN", href: "/fact-requests" });
+      detail: "Missing facts keep applicability uncertain", href: "/fact-requests" });
   }
   for (const a of open.anomalies ?? []) {
+    // The class is the failed check's reason code, or its check ID when it has none (engines/ipe.py): words only for a
+    // Controlled Dictionary reason code, any other value exactly as recorded, and the recorded value in the tooltip.
+    const what = `IPE anomaly: ${reasonLabel(a.anomaly_class)}`;
     items.push({ key: `ipe-${a.anomaly_id}`, level: HIGH_SEVERITY.includes(a.severity) ? "high" : "medium",
-      what: `IPE anomaly: ${codeWords(a.anomaly_class)}`, detail: `${codeWords(a.severity)} severity · awaiting disposition · raised ${fmtDate(a.created_at)}`,
+      what, title: `${what} · ${reasonTitle(a.anomaly_class)}`, detail: `${codeWords(a.severity)} severity · awaiting disposition · raised ${fmtDate(a.created_at)}`,
       href: "/ipe" });
   }
   for (const [k, v] of d ? evidenceGaps(d) : []) {
     items.push({ key: `ev-${k}`, level: k === "INVALID" ? "high" : "medium", what: `${plural(v, "evidence record")} ${codeWords(k)}`,
-      detail: "Cannot support current-period proof", href: "/evidence" });
+      detail: "Cannot support current-period proof", href: `/evidence?condition=${encodeURIComponent(k)}` });
   }
   return items;
 }
@@ -181,7 +186,7 @@ function Due({ due, overdue }: { due?: string | null; overdue: boolean }) {
 function WorkRow({ item, now, link }: { item: WorkItem; now: number; link: boolean }) {
   const overdue = !!item.overdue || isPast(item.due, now);
   const hasMeta = !!item.state || item.due !== undefined || overdue;
-  const meta: ReactNode = <>{item.state && <span className={CODE}><Badge code={item.state} /></span>}<Due due={item.due} overdue={overdue} /></>;
+  const meta: ReactNode = <>{item.state && <Badge code={item.state} />}<Due due={item.due} overdue={overdue} /></>;
   // The level, the record and the chevron share one centre line; a record's state and due date sit on one line before
   // the chevron from sm up (so every row keeps the same height) and under its description on phones.
   const body = (
@@ -201,11 +206,11 @@ function WorkRow({ item, now, link }: { item: WorkItem; now: number; link: boole
   return (
     <li>
       {link ? (
-        <Link href={item.href} title={item.what}
+        <Link href={item.href} title={item.title ?? item.what}
           className="group flex items-center gap-3 rounded py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600">
           {body}
         </Link>
-      ) : <div title={item.what} className="flex items-center gap-3 py-3">{body}</div>}
+      ) : <div title={item.title ?? item.what} className="flex items-center gap-3 py-3">{body}</div>}
     </li>
   );
 }

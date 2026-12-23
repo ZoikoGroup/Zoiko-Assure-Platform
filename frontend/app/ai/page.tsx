@@ -6,10 +6,12 @@ import { fmtDate } from "@/lib/format";
 import { AI_ASSET_KINDS } from "@/lib/codes";
 import { singleFlight } from "@/lib/issues";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ConfirmDialog, EmptyState, ErrorBox, FieldError, Hash, Json, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, useAction } from "@/components/ui";
+import { A, Badge, Card, ConfirmDialog, EmptyState, ErrorBox, GuardedButton, FieldError, Hash, Json, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, useAction } from "@/components/ui";
 
 const LEVELS = [["A0", "Observe"], ["A1", "Recommend"], ["A2", "Prepare"], ["A3", "Execute (reversible)"]];
 const LEVEL_NAME: Record<string, string> = { ...Object.fromEntries(LEVELS), A4: "Material (excluded)" };
+/** What an authority-level pill says: the level as recorded, with its name where this page knows one. */
+const levelMeaning = (level: string) => `Authority level recorded as ${level}${LEVEL_NAME[level] ? `: ${LEVEL_NAME[level]}` : ""}.`;
 /* ZA-ARCH-001 §12.1 asset registry kinds (lib/codes). Stored kinds outside this list are shown as received and marked, never rewritten. */
 const kindLabel = (k: string) => (AI_ASSET_KINDS.includes(k) ? k : `${k} (non-canonical kind)`);
 /* Column sizes behind POST /ai/assets; longer values fail when stored. */
@@ -46,7 +48,7 @@ export default function AI() {
           <p>Each asset carries an AgBOM (AI bill of materials). Agent actions are decided by a deterministic policy decision point using scoped authority grants; no model call sits on the decision path.</p>
           <p className="mt-2">Authority levels run A0 Observe → A1 Recommend → A2 Prepare → A3 Execute (reversible). A4 material autonomy is excluded from the initial production scope. Enforcement stays in the customer runtime; Assure returns a decision, its obligation context and a receipt.</p>
         </>}
-        actions={<button className="btn-primary" disabled={!can("manage_ai")} title={why("manage_ai")} onClick={() => setReg(true)}>Register asset</button>} />
+        actions={<GuardedButton className="btn-primary" blocked={why("manage_ai")} onClick={() => setReg(true)}>Register asset</GuardedButton>} />
       <PermissionNote perms={["manage_ai", "grant_authority"]} />
       <ErrorBox error={error} />
       <div className="space-y-4">
@@ -74,8 +76,8 @@ function AssetCard({ asset: s, reload, onVersion, onGrant, onBundle }: {
         {earlier > 0 && <span className="text-slate-400"> · {earlier} earlier version{earlier > 1 ? "s" : ""}</span>}</> : "No version"}
       actions={<>
         <button className="btn-ghost" onClick={onBundle}>Policy bundle</button>
-        <button className="btn-ghost" disabled={!can("manage_ai")} title={why("manage_ai")} onClick={onVersion}>New version</button>
-        <button className="btn-ghost" disabled={!can("grant_authority")} title={why("grant_authority")} onClick={onGrant}>Grant authority</button>
+        <GuardedButton className="btn-ghost" blocked={why("manage_ai")} onClick={onVersion}>New version</GuardedButton>
+        <GuardedButton className="btn-ghost" blocked={why("grant_authority")} onClick={onGrant}>Grant authority</GuardedButton>
         <A href={`/entities/${s.subject_id}`}>Facts →</A>
       </>}>
       <div className="space-y-5">
@@ -221,11 +223,13 @@ function Grants({ asset: s, reload }: { asset: any; reload: () => void }) {
             {s.grants.map((g: any) => (
               <tr key={g.grant_id} className={T.tr}>
                 <td className={`${T.td} text-slate-800 max-md:w-full max-md:font-medium`}>{g.action_class}</td>
-                <td className={`${T.td} whitespace-nowrap`}><Badge code="ACTIVE" tone="info" label={g.authority_level} title={LEVEL_NAME[g.authority_level]} />
+                <td className={`${T.td} whitespace-nowrap`}><Badge code={g.authority_level} tone="info" label={g.authority_level} explain={levelMeaning(g.authority_level)} />
                   {LEVEL_NAME[g.authority_level] && <span className="ml-1.5 text-[12px] text-slate-500">{LEVEL_NAME[g.authority_level]}</span>}</td>
                 <td className={`${T.td} max-md:w-full`}>{g.scope}<div className="text-[11px] text-slate-500">{g.reversibility} · {g.fail_mode}</div></td>
                 <td className={`${T.td} whitespace-nowrap`}><M>Expires</M>{fmtDate(g.expires_at)}</td>
-                <td className={T.td}><Badge code={expired(g) ? "EXPIRED" : g.status} /></td>
+                <td className={T.td}>{expired(g)
+                  ? <Badge code={g.status} tone="neutral" label="Expired" explain={`Recorded as ${g.status}, but its expiry (${fmtDate(g.expires_at)}) has passed.`} />
+                  : <Badge code={g.status} />}</td>
                 <td className={`${T.td} text-right max-md:ml-auto`}>{g.status === "ACTIVE" && <RevokeBtn grant={g} asset={s.display_name} onDone={reload} />}</td>
               </tr>
             ))}
@@ -241,7 +245,7 @@ function RevokeBtn({ grant, asset, onDone }: { grant: any; asset: string; onDone
   const { can, why } = useCan();
   return (
     <>
-      <button className="btn-ghost text-xs" title={why("grant_authority")} disabled={!can("grant_authority")} onClick={() => setOpen(true)}>Revoke</button>
+      <GuardedButton className="btn-ghost text-xs" blocked={why("grant_authority")} onClick={() => setOpen(true)}>Revoke</GuardedButton>
       {open && (
         <ConfirmDialog danger title="Revoke authority grant" confirm="Revoke grant" busyLabel="Revoking…"
           onConfirm={async () => { await api(`/ai/grants/${grant.grant_id}/revoke`, { method: "POST" }); onDone(); }} onClose={() => setOpen(false)}>
@@ -279,7 +283,7 @@ function PolicyBundle({ asset, onClose }: { asset: any; onClose: () => void }) {
               {bundle.grants.map((g: any) => (
                 <li key={g.grant_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
                   <span className="min-w-0">{g.action_class}<span className="text-slate-500"> · {g.scope}</span></span>
-                  <span className="flex items-center gap-2 text-[12px] text-slate-600"><Badge code="ACTIVE" tone="info" label={g.authority_level} />{g.fail_mode} · expires {fmtDate(g.expires_at)}</span>
+                  <span className="flex items-center gap-2 text-[12px] text-slate-600"><Badge code={g.authority_level} tone="info" label={g.authority_level} explain={levelMeaning(g.authority_level)} />{g.fail_mode} · expires {fmtDate(g.expires_at)}</span>
                 </li>
               ))}
             </ul>

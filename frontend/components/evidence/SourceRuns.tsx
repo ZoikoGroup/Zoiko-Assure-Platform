@@ -2,7 +2,7 @@
 
 import { useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
-import { A, Badge, Card, ErrorBox, PageHeader, Table } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, PageHeader, ReasonList, Table } from "@/components/ui";
 
 export function SourceRuns() {
   const runs = useApi<any[]>("/ipe/source-runs");
@@ -23,7 +23,7 @@ export function SourceRuns() {
               <td className="td"><Badge code={r.ipe?.completeness_result} /></td>
               <td className="td"><Badge code={r.ipe?.accuracy_result} /></td>
               <td className="td"><Badge code={r.ipe?.overall_result} /></td>
-              <td className="td mono text-[11px]">{r.ipe?.reason_codes?.join(", ") || "—"}</td>
+              <td className="td text-xs"><ReasonList codes={r.ipe?.reason_codes} /></td>
             </tr>
           ))}
         </Table>

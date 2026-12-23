@@ -18,9 +18,16 @@ import { A, Badge, Drawer, EmptyState, ErrorBox, LoadingSkeleton, Notice } from 
 
 type Name = (id?: string | null) => string;
 
-/** A recorded status. Hold statuses use the evidence page's tones (ACTIVE as a warning, RELEASED as closed). */
+/** A legal hold's status as recorded (ACTIVE, RELEASED), shown as recorded: amber while ACTIVE, the green of a closed
+ *  record otherwise. Only the colour comes from those statuses, so the tooltip names the hold's own status, never WARN or
+ *  CLOSED. Used here and for the holds on the evidence page. */
+export function HoldStatusBadge({ status }: { status: string }) {
+  return <Badge code={status} tone={status === "ACTIVE" ? "warn" : "good"} label={status} title={`Recorded as ${status}`} />;
+}
+
+/** A recorded status. Hold statuses use the evidence page's tones (HoldStatusBadge). */
 function StatusBadge({ kind, code }: { kind: HistoryKind; code: string }) {
-  if (kind === "hold" && (code === "ACTIVE" || code === "RELEASED")) return <Badge code={code === "ACTIVE" ? "WARN" : "CLOSED"} label={code} />;
+  if (kind === "hold" && (code === "ACTIVE" || code === "RELEASED")) return <HoldStatusBadge status={code} />;
   return <Badge code={code} />;
 }
 

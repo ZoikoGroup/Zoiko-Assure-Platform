@@ -1,36 +1,67 @@
 "use client";
 
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, PageHeader, PermissionNote, Table } from "@/components/ui";
+import { A, Badge, ErrorBox, GuardedButton, ListCard, PageHeader, PermissionNote, Table, ToolbarSelect, useRetrievedAt } from "@/components/ui";
 import { AttestModal } from "@/components/AttestModal";
+
+/* The state filter, in words. Its value is kept in the address (?state=, beside the page's ?tab=), so the Overview's
+   "Decisions to attest" opens this list already filtered, and refresh or Back keep the filter. "awaiting": proposed or
+   in review, as the Overview counts decisions awaiting attestation. */
+const FILTERS: { value: string; label: string; match: (d: any) => boolean }[] = [
+  { value: "", label: "All states", match: () => true },
+  { value: "awaiting", label: "Awaiting attestation", match: (d) => d.state === "PROPOSED" || d.state === "IN_REVIEW" },
+  { value: "PROPOSED", label: "Proposed", match: (d) => d.state === "PROPOSED" },
+  { value: "IN_REVIEW", label: "In review", match: (d) => d.state === "IN_REVIEW" },
+  { value: "ADOPTED", label: "Adopted", match: (d) => d.state === "ADOPTED" },
+  { value: "REJECTED", label: "Rejected", match: (d) => d.state === "REJECTED" },
+  { value: "FLAGGED", label: "Flagged for review", match: (d) => !!d.needs_review },
+];
 
 export function ApplicabilityReview() {
   const dets = useApi<any[]>("/applicability/determinations");
   const evals = useApi<any[]>("/applicability/evaluations");
+  // Refresh reads both: the determinations listed and the evaluations their attestation dialog shows.
+  const retrievedAt = useRetrievedAt(dets, evals);
   const [att, setAtt] = useState<any>(null);
-  const [filter, setFilter] = useState("ALL");
-  const { can, why } = useCan();
+  const params = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const active = FILTERS.find((f) => f.value === (params.get("state") ?? "")) ?? FILTERS[0];
+  const setFilter = (value: string) => {
+    const q = new URLSearchParams(window.location.search);
+    if (value) q.set("state", value); else q.delete("state");
+    const s = q.toString();
+    router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
+  };
+  const { why } = useCan();
   const evalById: Record<string, any> = Object.fromEntries((evals.data || []).map((e) => [e.evaluation_id, e]));
-  const queue = (dets.data || []).filter((d) => filter === "ALL" || d.state === filter || (filter === "FLAGGED" && d.needs_review));
+  const all = dets.data || [];
+  const queue = all.filter(active.match);
   return (
     <>
       <PageHeader spec="ZA-APP-001 · WF-APP-01" title="Applicability Review"
         subtitle="Applicability determinations waiting for a human decision."
-        help="Deterministic evaluations produce PROPOSED determinations. Only an authorised human can adopt them; adoption creates the obligation instance." />
+        help="Rule evaluations propose determinations automatically. Only an authorised person can adopt one, and adopting it creates the obligation for that subject." />
       <PermissionNote perms={["attest"]} />
       <ErrorBox error={dets.error || evals.error} />
-      <Card actions={
-        <select aria-label="Filter by state" className="input w-36 py-1 text-xs" value={filter} onChange={(e) => setFilter(e.target.value)}>
-          {["ALL", "PROPOSED", "IN_REVIEW", "ADOPTED", "REJECTED", "FLAGGED"].map((x) => <option key={x}>{x}</option>)}
-        </select>} title="Determinations (current revision)">
-        <Table head={["Subject", "Obligation", "Outcome", "State", "Valid from", "Flags", ""]} empty={!!dets.data && queue.length === 0} loading={!dets.data && !dets.error}>
+      <ListCard title="Determinations (current revision)" shown={queue.length} total={dets.data ? all.length : undefined}
+        toolbar={
+          <ToolbarSelect label="Filter by state" value={active.value} onChange={(e) => setFilter(e.target.value)}>
+            {FILTERS.map((f) => <option key={f.value} value={f.value}>{f.label}{dets.data ? ` (${all.filter(f.match).length})` : ""}</option>)}
+          </ToolbarSelect>}
+        refresh={{ loading: dets.loading || evals.loading, onRefresh: () => { dets.reload(); evals.reload(); }, at: retrievedAt }}>
+        <Table head={["Subject", "Obligation", "Outcome", "State", "Valid from", "Flags", ""]} empty={!!dets.data && queue.length === 0} loading={!dets.data && !dets.error}
+          emptyTitle={all.length ? `No determinations are ${active.label.toLowerCase()}` : "No determinations recorded yet"}
+          emptyDescription={all.length ? undefined : "Determinations appear here when applicability rules are evaluated for your subjects."}
+          emptyAction={all.length && active.value ? <button type="button" className="btn-ghost" onClick={() => setFilter("")}>Show all states</button> : undefined}>
           {queue.map((d) => (
             <tr key={d.lineage_id}>
               <td className="td font-medium">{d.subject}</td>
-              <td className="td"><div className="mono text-xs">{d.obligation_definition}</div><div className="text-[11px] text-slate-500">{d.obligation_title}</div></td>
+              <td className="td min-w-[14rem]"><div className="text-[13px] font-medium text-slate-900">{d.obligation_title || d.obligation_definition}</div>{d.obligation_title && <div className="mono text-[11px] text-slate-500">{d.obligation_definition}</div>}</td>
               <td className="td"><Badge code={d.outcome} /></td>
               <td className="td"><Badge code={d.state} /></td>
               <td className="td text-xs">{fmtDate(d.valid_from)}</td>
@@ -38,14 +69,14 @@ export function ApplicabilityReview() {
               <td className="td whitespace-nowrap">
                 <A href={`/applicability/${d.evaluation_id}`}>Trace</A>
                 {(["PROPOSED", "IN_REVIEW"].includes(d.state) || (d.state === "ADOPTED" && d.needs_review)) && d.outcome !== "UNCERTAIN" && (
-                  <button className="btn-ghost ml-2" disabled={!can("attest")} title={why("attest")} onClick={() => setAtt(d)}>Attest</button>
+                  <GuardedButton className="btn-ghost ml-2" blocked={why("attest")} onClick={() => setAtt(d)}>Attest</GuardedButton>
                 )}
                 {d.outcome === "UNCERTAIN" && <A href="/fact-requests"> · Resolve facts</A>}
               </td>
             </tr>
           ))}
         </Table>
-      </Card>
+      </ListCard>
       {/* Mounted only while open (as on the evaluation page), so each attestation starts empty: no decision, authority
           basis, acknowledgement or error carries over from another determination. */}
       {att && <AttestModal key={att.lineage_id} det={{ ...att, outcome: evalById[att.evaluation_id]?.outcome ?? att.outcome }} onClose={() => setAtt(null)} onDone={() => { setAtt(null); dets.reload(); evals.reload(); }} />}
