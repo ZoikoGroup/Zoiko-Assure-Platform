@@ -30,6 +30,9 @@ const STEP_UP_PY = src("../../backend/app/step_up.py");
 const COMPONENT = src("../components/StepUp.tsx");
 const SHELL = src("../components/Shell.tsx");
 const MODULE = src("./keyEnrolment.ts");
+/** The first key's own form. The panel also holds the lost-key form, which keyRecovery.test.mjs covers. */
+const FORM = COMPONENT.slice(COMPONENT.indexOf("<form "), COMPONENT.indexOf("</form>"));
+assert.ok(FORM.includes('label="Enrolment code"') && COMPONENT.split("<form ").length === 2, "the first key's form was found");
 
 /* The server's own words (app/step_up.py), so the fakes answer exactly as it does. */
 const CODE_INVALID_MESSAGE = STEP_UP_PY.match(/^CODE_INVALID_MESSAGE = "([^"]+)"/m)?.[1];
@@ -141,11 +144,13 @@ test("disabled and loading: the button waits for a whole code, shows each step, 
   assert.deepEqual(steps, ["checking", "waiting", "saving"], "each step is announced as it begins");
   // The screen: a submit button that is disabled without a whole code and while anything runs, with a spinner meanwhile.
   assert.match(COMPONENT, /<Button ref=\{registerButton\} type="submit" variant="primary" icon=\{KeyRound\} loading=\{phase === "registering"\}\n\s+disabled=\{phase !== "idle" \|\| !enrolment_code\}>\n\s+\{ENROLMENT_BUTTON\[step \?\? "idle"\]\}/);
-  assert.equal((COMPONENT.match(/disabled=\{phase !== "idle"\}/g) ?? []).length, 3, "both fields and the confirm button are locked while busy");
+  assert.equal((FORM.match(/<TextInput /g) ?? []).length, 2);
+  assert.equal((FORM.match(/disabled=\{phase !== "idle"\}/g) ?? []).length, 2, "both fields are locked while busy");
+  assert.match(COMPONENT, /<Button ref=\{confirmButton\}[^\n]* disabled=\{phase !== "idle"\}>/, "and so is the confirm button");
   assert.match(COMPONENT, /<p role="status" className="sr-only">\{step \? ENROLMENT_BUTTON\[step\] : ""\}<\/p>/, "progress is announced");
   // Duplicate submissions: one exchange at a time, whatever the clicks or Enter presses (a ref, as state lags a render).
   assert.match(COMPONENT, /const run = async \(next: Phase, [^\n]*\) => \{\n\s+if \(running\.current\) return;\n\s+running\.current = true;/);
-  assert.match(COMPONENT, /onSubmit=\{\(e\) => \{ e\.preventDefault\(\); void register\(\); \}\}/);
+  assert.match(COMPONENT, /onSubmit=\{\(e\) => \{ e\.preventDefault\(\); void register\(false\); \}\}/);
   // Sign out waits while a key prompt or request runs, and says when it is under way. Found in a real browser: starting
   // again clears the earlier error, the form moves up and Sign out lands under the pointer, so a double click on
   // Register signed the person out while busy was still reported from a passive effect. A layout effect disables it
@@ -198,9 +203,13 @@ test("success: the code is checked, the browser's own prompt creates the key, an
 
 test("success: the screen then asks for the new key to confirm the sign-in, as before", () => {
   // Registered: the form is cleared, the keys are read again (so the confirm step shows), and focus moves to it.
-  assert.match(COMPONENT, /await registerFirstKey\(\{ code, label \}, \{[\s\S]*?\}\);\n\s+enrolled\(\);\n\s+await load\(\);/);
-  assert.match(COMPONENT, /const enrolled = \(\) => \{\n\s+setRegistered\(true\);\n\s+setLabel\(""\);\n\s+setCode\(""\);\n\s+setCodeTouched\(false\);\n\s+focusAfter\.current = "confirm";/);
-  assert.match(COMPONENT, /\{registered && !problem && <Alert tone="verified" live="polite">Security key registered\. Now use it to confirm\.<\/Alert>\}/);
+  // enrolFirstKey answers true only once the exchange has finished (or the keys, read again, hold the key: below); on
+  // anything else register() stops there, before a word of success. The lost-key form shares what follows.
+  assert.match(COMPONENT, /await registerFirstKey\(\{ code, label \}, \{[\s\S]*?\n\s+\}\);\n\s+return true;\n\s+\} catch \(e\) \{/);
+  assert.match(COMPONENT, /\} else if \(!\(await enrolFirstKey\(\)\)\) return;\n(?:\s+\/\/[^\n]*\n)*\s+setRegistered\(recovery \? "recovery" : "first"\);\n\s+setRecovering\(false\);\n\s+setLabel\(""\);\n\s+setCode\(""\);\n\s+setCodeTouched\(false\);\n\s+focusAfter\.current = "confirm";\n\s+await load\(\);/);
+  assert.equal(COMPONENT.split("return true;").length - 1, 2, "no other way to be told the key is registered");
+  assert.equal((COMPONENT.match(/setRegistered\((?!null\))/g) ?? []).length, 1, "and success is said in that one place");
+  assert.match(COMPONENT, /\{registered && !problem && \(\n\s+<Alert tone="verified" live="polite">\n\s+\{registered === "recovery"\n\s+\? "[^"]*"\n\s+: "Security key registered\. Now use it to confirm\."\}\n\s+<\/Alert>\n\s+\)\}/);
   assert.match(COMPONENT, /<Button ref=\{confirmButton\} variant="primary" icon=\{KeyRound\} onClick=\{\(\) => void confirm\(\)\}/);
 });
 
@@ -214,7 +223,7 @@ test("cancellation: a closed or timed-out prompt registers nothing and reads as 
     assert.equal(step, "waiting");
     assert.ok(!calls.some((c) => c.path === "/auth/webauthn/registration"), "the registration is never sent");
     const f = enrolmentFailure(e, step);
-    assert.match(f.message, /closed or timed out before a key answered\. Nothing was changed; try again when your key is ready\./);
+    assert.match(f.message, /closed or timed out before your key was registered\. Nothing was registered; have your key ready, then try again\./);
     assert.deepEqual([f.field, f.recheck], [false, false]);
   }
 });
@@ -293,7 +302,7 @@ test("API errors: once the registration is sent, no error decides the outcome: t
   assert.match(STEP_UP_PY, /code_row\.used_at, code_row\.used_session_id, code_row\.used_credential_id = now, sid, row\.id/);
   // The screen: a key there now is this one (the account had none), and it says so; if the keys cannot be read, the
   // outcome is said to be unknown, whatever the error said.
-  assert.match(COMPONENT, /if \(f\.recheck\) \{\n\s+const s = await load\(\);\n\s+if \(s && s\.credentials\.length > 0\) \{ enrolled\(\); return; \}\n\s+if \(!s\) \{ setProblem\(ENROLMENT_OUTCOME_UNKNOWN\); return; \}\n\s+\}/);
+  assert.match(COMPONENT, /if \(f\.recheck\) \{\n\s+const s = await load\(\);\n\s+if \(s && s\.credentials\.length > 0\) return true;[^\n]*\n\s+if \(!s\) \{ setProblem\(ENROLMENT_OUTCOME_UNKNOWN\); return false; \}\n\s+\}/);
   assert.equal(ENROLMENT_OUTCOME_UNKNOWN, "It isn't known whether your security key was registered, because your keys could not be read again. Check them again before you register a key.");
 });
 
@@ -350,6 +359,9 @@ test("secrets: no message carries the code, the challenge or the credential, and
 });
 
 test("browser support: without WebAuthn the screen says so instead of offering a key prompt", () => {
-  assert.match(COMPONENT, /\{!supported \? \(\n\s+<Alert tone="critical" title="This browser cannot use security keys">/);
+  // Only the local-development pause comes before it, and that offers no key prompt either.
+  assert.match(COMPONENT, /\n\s+\{status\?\.paused \? \([\s\S]*?\n\s+\) : !supported \? \(\n\s+<Alert tone="critical" title="This browser cannot use security keys">/);
+  const paused = COMPONENT.slice(COMPONENT.indexOf("{status?.paused ? ("), COMPONENT.indexOf(") : !supported ? ("));
+  assert.doesNotMatch(paused, /<Button|<button|<form|onClick|onSubmit/);
   assert.match(COMPONENT, /useEffect\(\(\) => \{ setSupported\(webauthnAvailable\(typeof window === "undefined" \? undefined : window\)\); \}, \[\]\);/);
 });

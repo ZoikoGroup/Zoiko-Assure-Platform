@@ -79,7 +79,8 @@ test("the backend contract: the routes, bodies, answers and statuses are the one
   assert.match(STEP_UP, /@router\.get\("\/webauthn\/recovery-requests"\)\ndef recovery_requests\(ctx: Ctx = Depends\(SIGNED_IN\)\):/);
   assert.match(STEP_UP, /@router\.post\("\/webauthn\/recovery-requests\/\{request_id\}\/approval\/options"\)\ndef recovery_approval_options\(request_id: str, ctx: Ctx = Depends\(RECOVERY_APPROVER\)\):/);
   assert.match(STEP_UP, /@router\.post\("\/webauthn\/recovery-requests\/\{request_id\}\/approve"\)\ndef approve_recovery\(request_id: str, body: ReasonedAssertionIn, response: Response,/);
-  assert.match(STEP_UP, /@router\.post\("\/webauthn\/recovery-requests\/\{request_id\}\/reject"\)\ndef reject_recovery\(request_id: str, body: ReasonIn, ctx: Ctx = Depends\(RECOVERY_APPROVER\)\):/);
+  assert.match(STEP_UP, /@router\.post\("\/webauthn\/recovery-requests\/\{request_id\}\/reject"\)\ndef reject_recovery\(request_id: str, body: ReasonIn, ctx: Ctx = Depends\(RECOVERY_APPROVER\),\n\s+raw: bytes = Depends\(security\.request_body\)\):/,
+    "with the body as sent, which the approver's key confirms (T4-11; 7. rejecting)");
   // Each request ID is one path segment, whatever it holds.
   assert.equal(K.recoveryPath("r-1", "approval/options"), "/auth/webauthn/recovery-requests/r-1/approval/options");
   assert.equal(K.recoveryPath("a/b?c", "approve"), "/auth/webauthn/recovery-requests/a%2Fb%3Fc/approve");
@@ -229,8 +230,10 @@ test("5. self-approval: never offered by the list rule or the screen, refused by
   assert.match(block(STEP_UP, "def _decidable("), /if r\.actor_id == ctx\.actor\.actor_id:[^\n]*\n\s+raise ctx\.deny\("SELF_APPROVAL", [^\n]*\n\s+public=\{"error": "SELF_APPROVAL_FORBIDDEN",/);
   assert.match(MODELS, /CheckConstraint\("decided_by IS NULL OR decided_by <> actor_id", name="ck_auth_recovery_request_independent"\)/);
   assert.equal(K.recoveryErrorText(refusal(403, "SELF_APPROVAL_FORBIDDEN")), K.RECOVERY_ERRORS.SELF_APPROVAL_FORBIDDEN);
-  // Only a holder of manage_organisations, a human on the platform, decides.
-  assert.match(STEP_UP, /^RECOVERY_APPROVER = authorize\("manage_organisations", human=True, platform=True\)$/m);
+  // Only a holder of manage_organisations, a human on the platform, decides. The local-development MFA pause wraps that
+  // rule: it is applied first, and the pause can then only refuse (409 MFA_PAUSED).
+  assert.match(STEP_UP, /^RECOVERY_APPROVER = _unless_paused\(authorize\("manage_organisations", human=True, platform=True\)\)$/m);
+  assert.match(block(STEP_UP, "def _unless_paused("), /def paused_guard\(ctx: Ctx = Depends\(guard\)\) -> Ctx:\n\s+if mfa_pause\.paused\(\):\n\s+raise HTTPException\(409, mfa_pause\.MFA_PAUSED\)\n\s+return ctx\n/);
 });
 
 /* ------------------------------------------------------------------------------------------ 6. approving */
@@ -404,7 +407,7 @@ test("11. the replacement key: the first-key calls with the recovery code, succe
     "await load();",
   ], "register");
   assert.ok(panel.includes("onClick={() => void register(true)}"));
-  assert.ok(panel.includes("onClick={() => void register(false)}"), "the first-key registration is unchanged");
+  assert.ok(panel.includes("onSubmit={(e) => { e.preventDefault(); void register(false); }}"), "the first key has its own form (keyEnrolment.test.mjs)");
   assert.ok(panel.includes("Replacement security key registered. Your earlier keys no longer work and your other sessions have ended. Now use the new key to confirm."));
   // Entering or leaving recovery carries no code from one form to the other; nothing changes while a prompt is open.
   assert.match(panel, /const recover = \(on: boolean\) => \{\n\s+if \(phase !== "idle"\) return;\n\s+setRecovering\(on\);\n\s+setCode\(""\);/);

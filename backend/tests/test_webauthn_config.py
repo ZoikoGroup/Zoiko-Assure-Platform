@@ -17,13 +17,15 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app.webauthn_config import deployed, problems, relying_party, step_up_max_age_seconds
+from app.environment import deployed
+from app.webauthn_config import problems, relying_party, step_up_max_age_seconds
 
 BACKEND = Path(__file__).resolve().parent.parent
 REPO = BACKEND.parent
 VARS = ("ZA_WEBAUTHN_RP_ID", "ZA_WEBAUTHN_ORIGINS", "ZA_WEBAUTHN_RP_NAME", "ZA_STEP_UP_MAX_AGE_SECONDS")
 PRODUCTION = {"ZA_ENVIRONMENT": "production", "ZA_WEBAUTHN_RP_ID": "assure.example",
               "ZA_WEBAUTHN_ORIGINS": "https://app.assure.example"}
+LOCAL = {"ZA_ENVIRONMENT": "development"}
 
 
 def _before(env):
@@ -77,17 +79,18 @@ def test_the_api_reads_its_window_through_the_checked_reader():
 
 
 # ------------------------------------------------------------------------------------- development (unchanged)
-@pytest.mark.parametrize("env", [{}, {"ZA_CORS": "http://localhost:5173,http://localhost:5174"}, {"ZA_CORS": "*"},
-                                 {"ZA_ENVIRONMENT": "development"}, {"ZA_ENVIRONMENT": " Test "},
-                                 {"ZA_ENVIRONMENT": "", "ZA_CORS": "http://127.0.0.1:5173"}])
+@pytest.mark.parametrize("env", [LOCAL, {**LOCAL, "ZA_CORS": "http://localhost:5173,http://localhost:5174"},
+                                 {**LOCAL, "ZA_CORS": "*"}, {"ZA_ENVIRONMENT": "test"},
+                                 {"ZA_ENVIRONMENT": "test", "ZA_CORS": "*"},
+                                 {"ZA_ENVIRONMENT": "test", "ZA_CORS": "http://127.0.0.1:5173"}])
 def test_development_defaults_are_accepted_as_before(env):
     assert problems(env) == []
 
 
-@pytest.mark.parametrize("stage, is_deployed", [(None, False), ("", False), ("development", False), ("test", False),
-                                                (" TEST ", False), ("production", True), ("staging", True),
+@pytest.mark.parametrize("stage, is_deployed", [(None, True), ("", True), ("development", False), ("test", False),
+                                                (" TEST ", True), ("production", True), ("staging", True),
                                                 ("Production", True), ("uat", True), ("dev", True)])
-def test_only_unset_development_and_test_keep_the_development_defaults(stage, is_deployed):
+def test_only_development_and_test_keep_the_development_defaults(stage, is_deployed):
     assert deployed({} if stage is None else {"ZA_ENVIRONMENT": stage}) is is_deployed
 
 
@@ -109,7 +112,7 @@ def test_the_rp_id_must_be_a_lower_case_domain_name(rp_id):
     ("xn--bcher-kva.example", "https://app.xn--bcher-kva.example"),
 ])
 def test_consistent_relying_parties_are_accepted(rp_id, origins):
-    assert problems({"ZA_WEBAUTHN_RP_ID": rp_id, "ZA_WEBAUTHN_ORIGINS": origins}) == []
+    assert problems({**LOCAL, "ZA_WEBAUTHN_RP_ID": rp_id, "ZA_WEBAUTHN_ORIGINS": origins}) == []
 
 
 # ----------------------------------------------------------------------------------------------------- origins
@@ -130,19 +133,19 @@ def test_each_accepted_origin_must_be_an_origin_that_can_use_the_rp_id(origin, w
 
 
 def test_an_origin_list_with_no_origin_is_refused():
-    assert problems({"ZA_WEBAUTHN_ORIGINS": " , "}) == ["ZA_WEBAUTHN_ORIGINS lists no origin"]
+    assert problems({**LOCAL, "ZA_WEBAUTHN_ORIGINS": " , "}) == ["ZA_WEBAUTHN_ORIGINS lists no origin"]
 
 
 def test_an_rp_id_with_origins_from_za_cors_needs_one_that_can_use_it():
-    refused = problems({"ZA_WEBAUTHN_RP_ID": "assure.example", "ZA_CORS": "http://localhost:5173"})
+    refused = problems({**LOCAL, "ZA_WEBAUTHN_RP_ID": "assure.example", "ZA_CORS": "http://localhost:5173"})
     assert len(refused) == 1 and refused[0].startswith("no ZA_CORS origin can use ZA_WEBAUTHN_RP_ID 'assure.example'")
-    assert problems({"ZA_WEBAUTHN_RP_ID": "assure.example",
+    assert problems({**LOCAL, "ZA_WEBAUTHN_RP_ID": "assure.example",
                      "ZA_CORS": "http://localhost:5173,https://app.assure.example"}) == []
 
 
 @pytest.mark.parametrize("name, ok", [(None, True), ("Zoiko Assure (staging)", True), ("", False), ("   ", False)])
 def test_an_rp_name_that_is_set_is_not_blank(name, ok):
-    env = {} if name is None else {"ZA_WEBAUTHN_RP_NAME": name}
+    env = LOCAL if name is None else {**LOCAL, "ZA_WEBAUTHN_RP_NAME": name}
     assert (problems(env) == []) is ok
     if not ok:
         assert problems(env)[0].startswith("ZA_WEBAUTHN_RP_NAME is blank")
@@ -186,13 +189,13 @@ def _run(args, **extra):
 
 
 def test_the_api_refuses_to_start_on_a_refused_configuration():
-    for extra, message in (({"ZA_WEBAUTHN_RP_ID": "https://assure.example"},
+    for extra, message in (({**LOCAL, "ZA_WEBAUTHN_RP_ID": "https://assure.example"},
                             "Refusing to start: WebAuthn step-up configuration: ZA_WEBAUTHN_RP_ID must be"),
                            ({"ZA_ENVIRONMENT": "production"}, "ZA_WEBAUTHN_RP_ID is required when ZA_ENVIRONMENT"),
-                           ({"ZA_STEP_UP_MAX_AGE_SECONDS": "abc"}, "ZA_STEP_UP_MAX_AGE_SECONDS must be a whole number")):
+                           ({**LOCAL, "ZA_STEP_UP_MAX_AGE_SECONDS": "abc"}, "ZA_STEP_UP_MAX_AGE_SECONDS must be a whole number")):
         r = _run(["-c", "import app.main"], **extra)
         assert r.returncode != 0 and message in r.stderr, (extra, r.stderr[-500:])
-    for extra in ({}, PRODUCTION):
+    for extra in (LOCAL, {**PRODUCTION, "ZA_CORS": "https://app.assure.example"}):  # required there (app/cors.py)
         ok = _run(["-c", "import app.main"], **extra)
         assert ok.returncode == 0, (extra, ok.stderr[-500:])
 

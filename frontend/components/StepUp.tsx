@@ -1,9 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { api, errText, replaceSession } from "@/lib/api";
 import { useAuth } from "@/lib/actor";
+import {
+  ENROLMENT_BUTTON, ENROLMENT_CODE_MAX_INPUT, ENROLMENT_OUTCOME_UNKNOWN, KEY_NAME_MAX, enrolmentCodeProblem, enrolmentFailure, registerFirstKey,
+  type EnrolmentStep,
+} from "@/lib/keyEnrolment";
 import { recoveryErrorText } from "@/lib/keyRecovery";
 import {
   ENROLMENT_CODE_LENGTH, assertionJSON, browserKeyProblem, creationOptions, enrolmentCode, keyLabel, keysToUse, registrationJSON,
@@ -19,7 +23,10 @@ import { LostKeyRecovery } from "./KeyRecovery";
 
    - With no key registered, it offers to register one. The signed-in session alone is not enough (BE-01 F1): the first
      key also needs the single-use enrolment code a platform operator issued for this account and gave the person by
-     another channel (backend app/enrolment.py). A further key needs a confirmation with a key already registered: it is
+     another channel (backend app/enrolment.py). The exchange, and what each of its failures means, are
+     lib/keyEnrolment.ts: once the registration has been sent, the keys are read again before anything is said about
+     its outcome, as the answer can be lost after the server registered the key. A further key needs a confirmation
+     with a key already registered: it is
      added from Users & Roles › Your Access (components/SecurityKeys.tsx, T9), not here (the server enforces all of it).
    - With a key registered but lost, "Lost your key?" asks another Super Admin for recovery (components/KeyRecovery.tsx,
      T8) and registers the replacement key with the one-time recovery code they hand over: the same two calls as a first
@@ -46,22 +53,43 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
   const [label, setLabel] = useState("");
   const [code, setCode] = useState("");
   const enrolment_code = enrolmentCode(code);
+  // The first key's form: where its exchange is, whether the code field has been left, and the server's refusal of the code.
+  const [step, setStep] = useState<EnrolmentStep | null>(null);
+  const [codeTouched, setCodeTouched] = useState(false);
+  const [codeRefused, setCodeRefused] = useState<string | null>(null);
+  const codeMessage = codeRefused ?? (codeTouched ? enrolmentCodeProblem(code) : null);
   // One prompt at a time: a second click before the browser's prompt has answered is ignored (a ref: state lags a render).
   const running = useRef(false);
+  // Where focus goes once nothing runs any more: what held it was disabled meanwhile, or is no longer shown.
+  const focusAfter = useRef<"code" | "register" | "confirm" | null>(null);
+  const codeInput = useRef<HTMLInputElement>(null);
+  const registerButton = useRef<HTMLButtonElement>(null);
+  const confirmButton = useRef<HTMLButtonElement>(null);
   const [supported, setSupported] = useState(true);
   const titleId = useId();
   useEffect(() => { setSupported(webauthnAvailable(typeof window === "undefined" ? undefined : window)); }, []);
 
-  const load = useCallback(async () => {
+  /** Reads the account's keys again. Answers them, or null when they could not be read. */
+  const load = useCallback(async (): Promise<StepUpStatus | null> => {
     setStatusError(null);
     try {
-      setStatus(await api<StepUpStatus>("/auth/step-up", { fresh: true }));
+      const s = await api<StepUpStatus>("/auth/step-up", { fresh: true });
+      setStatus(s);
+      return s;
     } catch (e) {
       setStatusError(e);
+      return null;
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => { onBusy?.(phase !== "idle"); }, [phase, onBusy]);
+  // Before any further input is handled (a layout effect): the holder's own buttons must not act on a second click.
+  useLayoutEffect(() => { onBusy?.(phase !== "idle"); }, [phase, onBusy]);
+  useEffect(() => {
+    if (phase !== "idle" || !focusAfter.current) return;
+    const target = { code: codeInput, register: registerButton, confirm: confirmButton }[focusAfter.current];
+    focusAfter.current = null;
+    target.current?.focus();
+  }, [phase]);
 
   /** `refusal`: words for an API refusal this step knows better than the application's own (errText). */
   const run = async (next: Phase, work: () => Promise<void>, refusal?: (e: unknown) => string | null) => {
@@ -75,7 +103,38 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
       setProblem(browserKeyProblem(e, next === "registering") ?? refusal?.(e) ?? errText(e));
     } finally {
       running.current = false;
+      setStep(null);
       setPhase("idle");
+    }
+  };
+
+  /** The first key's exchange (lib/keyEnrolment.ts). Answers whether the key is registered; if not, says why: beside the
+   *  code when the server refused it, otherwise above the form. */
+  const enrolFirstKey = async (): Promise<boolean> => {
+    let at: EnrolmentStep | null = null;
+    setCodeRefused(null);
+    try {
+      await registerFirstKey({ code, label }, {
+        post: (path, json) => api(path, { method: "POST", json }),
+        create: (options) => navigator.credentials.create(options),
+        onStep: (s) => { at = s; setStep(s); },
+      });
+      return true;
+    } catch (e) {
+      const f = enrolmentFailure(e, at);
+      focusAfter.current = "register";
+      if (f.recheck) {
+        const s = await load();
+        if (s && s.credentials.length > 0) return true;  // the account had none, so the key there now is this one
+        if (!s) { setProblem(ENROLMENT_OUTCOME_UNKNOWN); return false; }
+      }
+      if (f.field) {
+        setCodeRefused(f.message);
+        focusAfter.current = "code";
+      } else {
+        setProblem(f.message);
+      }
+      return false;
     }
   };
 
@@ -84,21 +143,26 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
    *  either way; the server tells the codes apart and refuses one that does not apply. */
   const register = (recovery: boolean) => run("registering", async () => {
     if (!enrolment_code) return;  // the button waits for a whole code
-    const o = await api<Challenge<CreationOptionsJSON>>("/auth/webauthn/registration/options", { method: "POST", json: { enrolment_code } });
-    const created = await navigator.credentials.create({ publicKey: creationOptions(o.public_key) });
-    if (!created) throw new DOMException("No credential", "NotAllowedError");
-    await api("/auth/webauthn/registration", {
-      method: "POST",
-      json: {
-        challenge_id: o.challenge_id, credential: registrationJSON(created as unknown as Parameters<typeof registrationJSON>[0]),
-        label: label.trim() || null, enrolment_code,
-      },
-    });
-    // Said only now, after the server has answered 201: the key is registered (and, for a recovery, the lost ones revoked).
+    if (recovery) {
+      const o = await api<Challenge<CreationOptionsJSON>>("/auth/webauthn/registration/options", { method: "POST", json: { enrolment_code } });
+      const created = await navigator.credentials.create({ publicKey: creationOptions(o.public_key) });
+      if (!created) throw new DOMException("No credential", "NotAllowedError");
+      await api("/auth/webauthn/registration", {
+        method: "POST",
+        json: {
+          challenge_id: o.challenge_id, credential: registrationJSON(created as unknown as Parameters<typeof registrationJSON>[0]),
+          label: label.trim() || null, enrolment_code,
+        },
+      });
+    } else if (!(await enrolFirstKey())) return;
+    // Said only now, after the server has answered 201 or its list holds the key: the key is registered (and, for a
+    // recovery, the lost ones revoked).
     setRegistered(recovery ? "recovery" : "first");
     setRecovering(false);
     setLabel("");
     setCode("");
+    setCodeTouched(false);
+    focusAfter.current = "confirm";
     await load();
   }, recovery ? (e) => recoveryErrorText(e, true) : undefined);
 
@@ -107,6 +171,8 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
     if (phase !== "idle") return;
     setRecovering(on);
     setCode("");
+    setCodeTouched(false);
+    setCodeRefused(null);
     setLabel("");
     setProblem(null);
     setRegistered(null);
@@ -168,25 +234,28 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
       ) : !status.available ? (
         <Alert tone="warning">Security-key confirmation is available to Zoiko platform staff accounts only.</Alert>
       ) : status.credentials.length === 0 ? (
-        <div className="space-y-3">
+        <form className="space-y-3" noValidate onSubmit={(e) => { e.preventDefault(); void register(false); }}>
           <p className="type-caption text-fg-secondary">
             You have not registered a security key yet. Your first key needs the one-time enrolment code your platform
             operator gives you in person or by a channel other than this app; ask them for one if you have none. It works
             once, for your account only, and only for a short time. Registering is recorded in the platform audit trail.
           </p>
-          <Field label="Enrolment code" required hint={`${ENROLMENT_CODE_LENGTH} letters and digits, as your operator gave them. Spaces and hyphens don't matter.`}>
-            <TextInput value={code} maxLength={64} onChange={(e) => setCode(e.target.value)} disabled={phase !== "idle"}
-              autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
-              className="font-mono" />
+          <Field label="Enrolment code" required error={codeMessage ?? undefined}
+            hint={`${ENROLMENT_CODE_LENGTH} letters and digits, as your operator gave them. Spaces and hyphens don't matter.`}>
+            <TextInput ref={codeInput} value={code} maxLength={ENROLMENT_CODE_MAX_INPUT} disabled={phase !== "idle"}
+              onChange={(e) => { setCode(e.target.value); setCodeRefused(null); }} onBlur={() => setCodeTouched(true)}
+              autoComplete="one-time-code" autoCapitalize="characters" autoCorrect="off" spellCheck={false}
+              placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" className="font-mono" />
           </Field>
           <Field label="Key name" optional hint="Helps you tell your keys apart later, for example “YubiKey 5C”.">
-            <TextInput value={label} maxLength={100} onChange={(e) => setLabel(e.target.value)} disabled={phase !== "idle"} autoComplete="off" />
+            <TextInput value={label} maxLength={KEY_NAME_MAX} onChange={(e) => setLabel(e.target.value)} disabled={phase !== "idle"} autoComplete="off" />
           </Field>
-          <Button variant="primary" icon={KeyRound} onClick={() => void register(false)} loading={phase === "registering"}
+          <Button ref={registerButton} type="submit" variant="primary" icon={KeyRound} loading={phase === "registering"}
             disabled={phase !== "idle" || !enrolment_code}>
-            {phase === "registering" ? "Waiting for your security key…" : "Register a security key"}
+            {ENROLMENT_BUTTON[step ?? "idle"]}
           </Button>
-        </div>
+          <p role="status" className="sr-only">{step ? ENROLMENT_BUTTON[step] : ""}</p>
+        </form>
       ) : recovering ? (
         <div className="space-y-4">
           <LostKeyRecovery />
@@ -225,7 +294,7 @@ export function StepUpPanel({ onConfirmed, onBusy }: { onConfirmed: () => void; 
               : <><b className="text-fg">{keysToUse(status.credentials)}</b> can confirm it.</>}{" "}
             When you continue, your browser asks for the key; touch it or unlock it as it asks.
           </p>
-          <Button variant="primary" icon={KeyRound} onClick={() => void confirm()} loading={phase === "confirming"} disabled={phase !== "idle"}>
+          <Button ref={confirmButton} variant="primary" icon={KeyRound} onClick={() => void confirm()} loading={phase === "confirming"} disabled={phase !== "idle"}>
             {phase === "confirming" ? "Waiting for your security key…" : "Confirm with security key"}
           </Button>
           <p className="type-caption text-fg-secondary">

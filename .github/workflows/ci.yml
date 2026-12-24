@@ -66,25 +66,69 @@ jobs:
       - name: Type-check (tsc --noEmit)
         run: npx tsc --noEmit
 
-      - name: Evidox assistant tests (node:test)
-        run: node --test lib/evidox/evidox.test.mjs
+      # The gate below decides whether the frontend tests count, so its own rules are tested first.
+      - name: Frontend test gate's own tests
+        run: node --test ../.github/scripts/node_test_gate.test.mjs
 
-      - name: Assure Copilot tests (node:test)
-        run: node --test lib/copilot/copilot.test.mjs
+      # Every frontend test file, by name, with the number of tests it holds (CTO directive P12). The gate fails when a
+      # file is missing or not named here, and when any test fails or is skipped or todo. Node 22.18 and later strip the
+      # TypeScript types.
+      - name: Frontend tests (node:test, all files)
+        run: >-
+          node ../.github/scripts/node_test_gate.mjs
+          --summary-json "$RUNNER_TEMP/frontend-tests/summary.json"
+          --context "commit=$GITHUB_SHA" --context "node=$(node --version)"
+          lib/actionVisibility.test.mjs=16
+          lib/appointmentSafeguard.test.mjs=10
+          lib/assistantAdmin.test.mjs=6
+          lib/authFlow.test.mjs=20
+          lib/backendDependencies.test.mjs=7
+          lib/buildStamp.test.mjs=5
+          lib/codeLabels.test.mjs=12
+          lib/contentOps.test.mjs=9
+          lib/controlRecords.test.mjs=14
+          lib/controlShortcut.test.mjs=8
+          lib/copilot/copilot.test.mjs=12
+          lib/crossOrgAppointments.test.mjs=15
+          lib/errors.test.mjs=17
+          lib/evidenceConflicts.test.mjs=17
+          lib/evidox/evidox.test.mjs=21
+          lib/expressionVersions.test.mjs=16
+          lib/factImpact.test.mjs=17
+          lib/governanceHistory.test.mjs=12
+          lib/idleSession.test.mjs=10
+          lib/invitations.test.mjs=9
+          lib/issues.test.mjs=11
+          lib/keyConfirmation.test.mjs=10
+          lib/keyEnrolment.test.mjs=17
+          lib/keyRecovery.test.mjs=15
+          lib/listLayout.test.mjs=5
+          lib/obligationIssues.test.mjs=13
+          lib/platformAccess.test.mjs=13
+          lib/platformAdmin.test.mjs=39
+          lib/platformRequests.test.mjs=10
+          lib/reasonCodes.test.mjs=6
+          lib/registryFigures.test.mjs=13
+          lib/registryRetry.test.mjs=7
+          lib/registrySnapshot.test.mjs=14
+          lib/roleWording.test.mjs=7
+          lib/securityHeaders.test.mjs=7
+          lib/securityInformation.test.mjs=14
+          lib/securityKeys.test.mjs=14
+          lib/signInRedirect.test.mjs=11
+          lib/sourceIntegrity.test.mjs=16
+          lib/staffDesignAndSearch.test.mjs=7
+          lib/teamAccess.test.mjs=22
+          lib/webauthn.test.mjs=26
 
-      # Node's built-in runner; Node 22.18 and later strip the TypeScript types of lib/teamAccess.ts. node --test
-      # passes when a file defines no tests, so the TAP summary is checked: at least 22 passed, none failed or skipped.
-      - name: Team & Access unit tests (node --test lib/teamAccess.test.mjs)
-        run: |
-          tap="$RUNNER_TEMP/team-access.tap"
-          node --test --test-reporter=spec --test-reporter-destination=stdout \
-            --test-reporter=tap --test-reporter-destination="$tap" lib/teamAccess.test.mjs
-          passed="$(sed -n 's/^# pass //p' "$tap")"; failed="$(sed -n 's/^# fail //p' "$tap")"
-          skipped="$(sed -n 's/^# skipped //p' "$tap")"; todo="$(sed -n 's/^# todo //p' "$tap")"
-          if [ "${passed:-0}" -lt 22 ] || [ "${failed:-1}" != 0 ] || [ "${skipped:-1}" != 0 ] || [ "${todo:-1}" != 0 ]; then
-            echo "::error title=Team & Access tests::expected at least 22 passed and none failed, skipped or todo; got pass=${passed:-?} fail=${failed:-?} skipped=${skipped:-?} todo=${todo:-?}"
-            exit 1
-          fi
+      - name: Upload frontend test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-test-results
+          path: ${{ runner.temp }}/frontend-tests/
+          retention-days: 14
+          if-no-files-found: warn
 
       # `next lint` is not run: the project has no ESLint configuration yet and the command would prompt to set
       # one up. Add a lint step here once a lint configuration is committed.
@@ -126,6 +170,7 @@ jobs:
         working-directory: backend
     env:
       ZA_SKIP_DOTENV: "1"  # never read a backend/.env (none is committed; this makes it explicit)
+      ZA_ENVIRONMENT: test  # it has no default (backend/app/environment.py)
       ZA_DEMO_MODE: "0"
     steps:
       - name: Check out
@@ -203,6 +248,7 @@ jobs:
         working-directory: backend
     env:
       ZA_SKIP_DOTENV: "1"
+      ZA_ENVIRONMENT: test  # it has no default; `python -m app.migrate upgrade` below refuses without it
       # Platform setting for this job. tests/conftest.py opts its own pytest process into the synthetic Customer
       # Zero fixture, which is seeded only into the disposable databases created below.
       ZA_DEMO_MODE: "0"
@@ -354,9 +400,23 @@ jobs:
 
       - name: Full backend suite on PostgreSQL 17
         id: full
-        run: >-
-          python -m pytest tests -ra --tb=short -p no:cacheprovider
-          --junitxml="$RUNNER_TEMP/reports/backend-postgres.xml"
+        run: |
+          # What there is to run, and what it runs on: the gate below compares the first with what ran, and records both.
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$RUNNER_TEMP/reports/backend-collected.txt"
+          python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from sqlalchemy import create_engine, text
+          for name, url in (("OWNER", "ZA_TEST_DATABASE_ADMIN_URL"), ("RUNTIME", "ZA_TEST_DATABASE_URL")):
+              with create_engine(os.environ[url]).connect() as c:
+                  version, role, superuser, bypass = c.execute(text(
+                      "SELECT current_setting('server_version'), rolname, rolsuper, rolbypassrls FROM pg_roles "
+                      "WHERE rolname = current_user")).one()
+              print(f"GATE_{name}_ROLE={role} (superuser={superuser}, bypassrls={bypass})")
+          print(f"GATE_PG_VERSION={version}")
+          PY
+          # xfail_strict: an expected failure that passes fails; one that fails counts as skipped, which the gate refuses.
+          python -m pytest tests -ra --tb=short -p no:cacheprovider -o xfail_strict=true \
+            --junitxml="$RUNNER_TEMP/reports/backend-postgres.xml"
 
       - name: Full-suite gate (no skips; RLS, runtime-role, migration, immutability, snapshot-determinism, rule-integrity, tenant-security, session-security and role-registry/read-authorization proofs included)
         if: ${{ !cancelled() && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
@@ -365,6 +425,12 @@ jobs:
           --report "$RUNNER_TEMP/reports/backend-postgres.xml"
           --label "Backend suite on PostgreSQL 17"
           --no-skips
+          --collected "$RUNNER_TEMP/reports/backend-collected.txt"
+          --context "commit=$GITHUB_SHA"
+          --context "postgresql=$GATE_PG_VERSION"
+          --context "owner_role=$GATE_OWNER_ROLE"
+          --context "runtime_role=$GATE_RUNTIME_ROLE"
+          --context "fixtures=${{ hashFiles('backend/tests/conftest.py', 'backend/app/seed*.py') }}"
           --require test_rls=5
           --require test_pg_bootstrap=8
           --require test_migrations=16
@@ -513,6 +579,7 @@ jobs:
           --require test_rule_peer_approval_human=16
           --require test_non_human_governance_refusal=22
           --require test_core_invariant_regressions=22
+          --require test_publication_and_valid_time=10
           --require test_rule_draft_optimistic_revision=25
           --require test_rule_diff_deterministic_order=8
           --require test_ast_node_id_identity=33
@@ -534,7 +601,7 @@ jobs:
           --require test_lock_order_concurrency=169
           --require test_account_email_lock_order=66
           --require test_organisation_status_sign_in_lock_order=24
-          --require test_evidence_ledger_lock_order=15
+          --require test_evidence_ledger_lock_order=26
           --require test_organisation_suspension_sign_in_race=16
           --require test_account_deactivation_sign_in_race=25
           --require test_admin_enrolment_deactivation_race=9
@@ -555,11 +622,12 @@ jobs:
           --require test_deploy_healthcheck=11
           --require test_enrolment_cli=8
           --require test_federated_sign_in=17
-          --require test_package_verifier=26
+          --require test_package_verifier=31
           --require test_ipe_required_checks=12
           --require test_evidence_package_integrity=18
           --require test_rls_coverage=10
           --require test_connection_reset=9
+          --require test_operator_command_guards=65
           --require test_platform=6
           --require test_platform_admin_security=26
           --require test_self_registration=54
@@ -569,7 +637,9 @@ jobs:
           --require test_lock_order_registry=35
           --require test_federated_token_no_store=14
           --require test_audit_list_limit_cap=29
-          --require test_copilot=88
+          --require test_copilot=105
+          --require test_ledger_checkpoint_isolation=8
+          --require test_restricted_serialization=7
           --require test_admin_api=5
           --require test_groq_adapter=8
           --require test_policy_gaps=37

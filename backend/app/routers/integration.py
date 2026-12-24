@@ -9,10 +9,12 @@ from sqlalchemy import select
 
 from ..engines import connectors as registry
 from ..engines import ipe as ipe_engine
+from ..engines.evidence import EvidenceKeyUnavailable
 from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionContractVersion, IPEAnomaly, IPEEvaluation,
                       IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition)
 from ..platform import audit, ensure_utc, to_dict
 from ..security import DEV_HEADER, DOSSIER_READ, READ, Ctx, authorize, entity_of
+from .evidence import record_refused_capture
 
 router = APIRouter()
 SOURCE_RUN = entity_of(SourceRun, "run_id", "source run")  # Stage 4: entity-scoped roles reach their entity's runs
@@ -78,11 +80,17 @@ def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence"))):
     if not DEV_HEADER:
         raise HTTPException(403, "Client-posted source runs are disabled; use the certified connector path")
     inst = ctx.scoped(ctx.db.get(ConnectorInstallation, body.installation_id), "installation")
+    entity_id = inst.entity_id
     pol = ctx.db.get(IPEPolicyVersion, body.ipe_policy_version_id)
     if not pol:
         raise HTTPException(404, "IPE policy")
-    r = ipe_engine.execute_source_run(ctx.db, tenant_id=ctx.tenant, installation=inst, payload=body.payload,
-                                      actor_id=ctx.actor.actor_id, ipe_policy=pol, test_definition_id=body.test_definition_id)
+    try:
+        r = ipe_engine.execute_source_run(ctx.db, tenant_id=ctx.tenant, installation=inst, payload=body.payload,
+                                          actor_id=ctx.actor.actor_id, ipe_policy=pol,
+                                          test_definition_id=body.test_definition_id)
+    except EvidenceKeyUnavailable:
+        record_refused_capture(ctx, entity_id)
+        raise
     ctx.db.commit()
     return {"source_run": to_dict(r["source_run"]), "population_manifest": to_dict(r["population_manifest"]),
             "ipe_evaluation": to_dict(r["ipe_evaluation"]), "evidence_id": r["evidence"].evidence_id,

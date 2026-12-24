@@ -297,3 +297,62 @@ def test_a_token_on_an_otherwise_tampered_package_does_not_hide_the_failure(clie
     data = rebuild(package, replace={"timestamp/checkpoint.json": canonical_json({**ts, "tsa_token": "x"})})
     body = failed(upload(client, data), "3. Member digests")
     assert _step(body, "8. RFC 3161")["result"] == "WARN"
+
+
+# ---------------------------------------------------------------- signature, trust and timestamp outcomes stay separate (P2)
+def _signed_by_another_key(raw: bytes) -> bytes:
+    """`raw` signed throughout by a key that is not the cell's, with that key's public part inside the package: it is
+    consistent in itself, and only a verifier that pins the cell's key can tell."""
+    import hashlib
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.platform import canonical_json
+    key = Ed25519PrivateKey.generate()
+    pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    src = zipfile.ZipFile(io.BytesIO(raw))
+    ts = json.loads(src.read("timestamp/checkpoint.json"))
+    ts["cell_signature"] = key.sign(canonical_json(ts["manifest"])).hex()
+    changed = {"signer-public-key.pem": pem, "timestamp/checkpoint.json": canonical_json(ts)}
+    manifest = json.loads(src.read("package-manifest.json"))
+    manifest["members"].update({name: hashlib.sha256(data).hexdigest() for name, data in changed.items()})
+    mbytes = canonical_json(manifest)
+    return rebuild(raw, replace={**changed, "package-manifest.json": mbytes, "SIGNATURE": key.sign(mbytes).hex()})
+
+
+def test_a_signature_over_another_manifest_fails_the_signature_step_alone(client, package):
+    from app.engines import keys
+    for signature in (keys.sign(b"another manifest"), "00" * 64):
+        body = failed(upload(client, rebuild(package, replace={"SIGNATURE": signature})))
+        assert body["reason_codes"] == ["2. Package signature"], body
+        assert _step(body, "8. RFC 3161")["result"] == "WARN"  # the timestamp outcome is reported on its own
+
+
+def test_a_tampered_checkpoint_signature_fails_its_own_step_in_a_correctly_signed_package(client, package):
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))
+    data = _resigned(package, "timestamp/checkpoint.json", canonical_json({**ts, "cell_signature": "00" * 64}))
+    body = failed(upload(client, data))
+    assert body["reason_codes"] == ["7. Checkpoint signature"] and _step(body, "2. Package signature")["result"] == "PASS"
+
+
+def test_an_untrusted_signer_is_refused_by_a_pinned_key_and_never_passes_without_a_warning(package):
+    from app.engines import keys
+    from app.routers.evidence import _load_verifier
+    v, forged = _load_verifier(), _signed_by_another_key(package)
+    pinned = v.verify(forged, keys.public_key_pem().encode())
+    assert pinned["result"] == "FAIL"
+    assert pinned["reason_codes"] == ["2. Package signature", "7. Checkpoint signature"], pinned
+    unpinned = v.verify(forged)  # consistent in itself: only the trust warning says who signed it is not established
+    assert unpinned["result"] == "PASS_WITH_WARNINGS"
+    assert any(w.startswith("SIGNER_KEY_FROM_PACKAGE") for w in unpinned["warnings"])
+
+
+def test_a_pinned_key_settles_trust_but_not_the_timestamp(package):
+    from app.engines import keys
+    from app.routers.evidence import _load_verifier
+    body = _load_verifier().verify(_with_tsa_token(package, "not-a-token"), keys.public_key_pem().encode())
+    assert _step(body, "2. Package signature")["result"] == "PASS"
+    assert not any(w.startswith("SIGNER_KEY_FROM_PACKAGE") for w in body["warnings"])
+    assert _step(body, "8. RFC 3161")["result"] == "WARN" and body["result"] == "PASS_WITH_WARNINGS"

@@ -9,7 +9,7 @@ Pull request ──► CI ──► merge to main ──► CI on main ──►
                                                           ──► production: deploy + verify
 ```
 
-**Current state:** CI is complete. Deploy fails closed because there is no deployment target yet, and no versioned migration system ([blockers](#current-deployment-blockers)). It never deploys, migrates, resets or seeds anything.
+**Current state:** CI is complete. Deploy fails closed because there is no deployment target yet ([blockers](#current-deployment-blockers)). It never deploys, migrates, resets or seeds anything.
 
 ## Workflows
 
@@ -21,7 +21,8 @@ Pull request ──► CI ──► merge to main ──► CI on main ──►
 
 Helper scripts live in `.github/scripts/` and use only the Python standard library:
 
-- `junit_gate.py`: test-report gate.
+- `junit_gate.py`: test-report gate. Its rules are tested by `backend/tests/test_junit_gate.py`.
+- `node_test_gate.mjs`: runs and gates the frontend's node:test files. Its rules are tested by `node_test_gate.test.mjs`, which the `frontend` job runs first.
 - `repo_hygiene.py`: secret and private-file check.
 - `ci_postgres_bootstrap.sql`: disposable test databases.
 - `deploy_healthcheck.py`: post-deploy verification.
@@ -32,7 +33,7 @@ Older CI runs on the same PR or branch are cancelled when a new commit arrives. 
 
 | Job (check name) | Does | Fails on |
 |---|---|---|
-| `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `node --test lib/teamAccess.test.mjs` (Team & Access helpers and their backend drift checks) → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors; any Team & Access unit test failed or skipped, or fewer than 22 passed |
+| `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `node_test_gate.mjs` over every `lib/**/*.test.mjs` file, each named with its number of tests → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors; any frontend test failed, skipped or todo; a test file missing, unnamed in the gate or below its number of tests |
 | `backend-unit` | Python 3.12 in a fresh venv: `pip install -r backend/requirements.txt` → `pip check` → `pytest tests` on the throwaway SQLite database that `conftest.py` creates | install or dependency conflicts; any failure or error; any skip not marked `PostgreSQL-only` |
 | `backend-postgres` | PostgreSQL 17 → migration tool on a fresh database → RLS tests → full backend suite (details below) | the database is unavailable; any migration command fails; any RLS test skipped or failed; any failure, error or skip in the full suite |
 | `security` | repository hygiene; `npm audit` as a report only | committed secrets or private runtime files (npm advisories never fail it) |
@@ -54,7 +55,7 @@ CI references **no** repository or environment secrets. The frontend job sees on
 4. `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL`, the variables `tests/conftest.py` reads, are written to the job environment. A preflight step refuses to continue unless they are PostgreSQL URLs pointing at server version 17. Otherwise `conftest.py` would silently fall back to SQLite.
 5. **Migrations on a fresh database:** the migration tool runs on the empty `assure_test_rls` exactly as the deploy step does ([database-migrations.md](database-migrations.md)). `status` must report an empty database (exit 1), then `upgrade`, `upgrade` again (must change nothing), `status` and `check` (head revision, no drift between the models and the database, RLS and a policy on every table carrying `tenant_id`). Any non-zero exit fails the job.
 6. **RLS gate:** `tests/test_rls.py` runs on `assure_test_rls`, which the previous step migrated. pytest exits 0 when tests skip, so `junit_gate.py` requires **5 RLS tests executed and passed, none skipped**. If they skip, the job is red.
-7. **Full suite:** runs on `assure_test`; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, at least 3 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
+7. **Full suite:** the tests are first collected; the gate fails if a collected test did not run or any was deselected, and its summary records every test's result with the commit, PostgreSQL version, both database roles and a fingerprint of the fixtures. The suite runs on `assure_test`; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, at least 3 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
    - fresh install in order, and a repeat run that changes nothing
    - adoption of a database created before migrations existed
    - refusal of drifted, partial, unknown-revision and inconsistent databases
@@ -152,17 +153,19 @@ Never uploaded: `.env` files, keys, databases, `backend/var/`, credentials, loca
 3. Verify the release bundle checksums and commit.
 4. Build the frontend for this environment. `NEXT_PUBLIC_API_URL` is compiled into the bundle, so each environment builds its own frontend from the same commit and lockfile.
 5. Prepare the migration tool from the release bundle (`backend-src.tar.gz` and the dependency lock, in a fresh virtualenv).
-6. Validate the WebAuthn step-up configuration with the release's own check, `python -m app.webauthn_config` ([WebAuthn step-up configuration](#webauthn-step-up-configuration)). A refused configuration stops the deployment before anything is changed.
-7. Back up the database. Target-specific; currently **DEPLOYMENT TARGET REQUIRED**. Migrations never run without it.
-8. Apply approved migrations. Only this step receives `ZA_MIGRATION_DATABASE_URL`. It runs:
+6. Validate the environment and its key storage, then the CORS origins, then the WebAuthn step-up configuration, with the release's own checks: `python -m app.environment`, `python -m app.cors` and `python -m app.webauthn_config` ([Keys of an installation](#keys-of-an-installation), [WebAuthn step-up configuration](#webauthn-step-up-configuration)). A refused configuration stops the deployment before anything is changed.
+7. Check the database context key, read-only: `python -m app.migrate check-context-key` ([Database context key](#database-context-key)). If the database already holds another key, the deployment stops here, before the backup.
+8. Back up the database. Target-specific; currently **DEPLOYMENT TARGET REQUIRED**. Migrations never run without it.
+9. Apply approved migrations. Only this step and the two key checks (steps 7 and 10) receive `ZA_MIGRATION_DATABASE_URL`. It runs:
    - `python -m app.migrate status`: exit 2 (a refused state) stops the deployment, with nothing changed
    - `upgrade`: one transaction under the migration lock
    - `check`: read-only verification
-9. Deploy the backend. Currently **DEPLOYMENT TARGET REQUIRED**. The API refuses to start unless the schema is at the release's head revision, and never changes it.
-10. Verify the backend.
-11. Deploy the frontend. Currently **DEPLOYMENT TARGET REQUIRED**.
-12. Verify the frontend, and the frontend → backend path.
-13. Record the result: the job summary, the `deployment-record` artifact, and the environment's deployment history.
+10. Check that the evidence master key and the signing key are provisioned (`python -m app.migrate provision-evidence-key --check` and `provision-signing-key --check`), and that nothing so far has left a key on the runner. A missing key stops the deployment; the workflow never creates one.
+11. Deploy the backend. Currently **DEPLOYMENT TARGET REQUIRED**. The API refuses to start unless the schema is at the release's head revision, and never changes it.
+12. Verify the backend.
+13. Deploy the frontend. Currently **DEPLOYMENT TARGET REQUIRED**.
+14. Verify the frontend, and the frontend → backend path.
+15. Record the result: the job summary, the `deployment-record` artifact, and the environment's deployment history.
 
 **Production gating.** Production runs only after staging has deployed and verified, and only after a reviewer approves the `production` environment.
 
@@ -237,7 +240,8 @@ These are names only. Set values per environment, never in the repository, in wo
 | Name | Purpose |
 |---|---|
 | `ZA_DATABASE_URL` | Runtime role (`assure_app`, NOSUPERUSER, NOBYPASSRLS). Given to the running backend as `DATABASE_URL`, and to the migration step, which provisions the role with this password. |
-| `ZA_MIGRATION_DATABASE_URL` | Owner/migration role. Given to the migration step only, as `DATABASE_ADMIN_URL`. |
+| `ZA_MIGRATION_DATABASE_URL` | Owner/migration role. Given to the migration step and the two key checks only, as `DATABASE_ADMIN_URL`. |
+| `ZA_DB_CONTEXT_KEY` | The key the API signs its database context with: 32 to 64 random bytes in hexadecimal. Given to the running backend and, with the same value, to the migration step and the key checks. Never change it on its own ([Database context key](#database-context-key)). |
 | Deployment-target credentials | Named when the target is chosen. Prefer OIDC federation over long-lived keys. |
 
 **Environment variables** (non-secret):
@@ -247,15 +251,69 @@ These are names only. Set values per environment, never in the repository, in wo
 | `ZA_DEPLOY_TARGET` | The chosen target. Deployment fails closed while it is empty. |
 | `ZA_FRONTEND_URL` | https origin of the frontend |
 | `NEXT_PUBLIC_API_URL` | https API base ending in `/api`, compiled into that environment's frontend |
-| `ZA_CORS` | allowed browser origins; must include `ZA_FRONTEND_URL` |
+| `ZA_CORS` | allowed browser origins: comma-separated `https://host[:port]`, lower case, no path, trailing slash or default port, no wildcard; must include `ZA_FRONTEND_URL`. Checked by `backend/app/cors.py` in the deploy step **Validate CORS origins** and again when the API starts |
 | `ZA_CELL_ID` | cell identifier |
-| `ZA_DEMO_MODE` | must be `0` |
+| `ZA_DEMO_MODE` | must be `0`: the workflow refuses anything else, and `upgrade` refuses `1` in staging and production |
+| `ZA_KEY_PROVIDER` | the managed key provider ([Keys of an installation](#keys-of-an-installation)). None is chosen or built yet, so every value is refused |
 | `ZA_WEBAUTHN_RP_ID` | the domain security keys are registered to ([WebAuthn step-up configuration](#webauthn-step-up-configuration)) |
 | `ZA_WEBAUTHN_ORIGINS` | origins whose security-key answers the API accepts; must include `ZA_FRONTEND_URL` |
 
 Optional backend runtime settings: `ZA_TSA_URL`, `ZA_SESSION_HOURS`, `ZA_WEBAUTHN_RP_NAME`, `ZA_STEP_UP_MAX_AGE_SECONDS`, and `ZA_DATA_DIR` on persistent storage (it holds encrypted evidence objects and keys).
 
 **Never set in staging or production:** `ZA_DEV_IDENTITY_HEADER`, `ZA_DEMO_PASSWORD`, or `ZA_DEMO_MODE=1`. The post-deploy checks fail if the dev identity header or demo mode is active.
+
+### Environment name
+
+`ZA_ENVIRONMENT` is exactly `development`, `test`, `staging` or `production`. It has no default (`backend/app/environment.py`).
+- The workflow sets it from the GitHub Environment and deploys only `staging` and `production`. Give the running backend the same value.
+- Unset, misspelt, capitalised or with a space, the API refuses to start and `python -m app.migrate upgrade` changes nothing.
+- On a local machine, set it to `development` in `backend/.env`. The tests set `test` themselves.
+
+### Keys of an installation
+
+An installation has two keys of its own. An operator creates each of them once:
+
+| Key | Command | Without it |
+|---|---|---|
+| Evidence master key | `python -m app.migrate provision-evidence-key --operator NAME` | no evidence can be captured or read |
+| Signing key | `python -m app.migrate provision-signing-key --operator NAME` | no checkpoint, evidence package or content release can be signed |
+
+**Where they are kept**
+
+| Environment | `ZA_KEY_PROVIDER` | Keys |
+|---|---|---|
+| `development`, `test` | unset, or `file` | local files in `ZA_DATA_DIR/keys` |
+| `staging`, `production` | a managed provider, required | none until a provider is chosen and built. The API, both commands and the deployment refuse; they never use local files instead |
+
+**A new installation**, in this order:
+1. Set `ZA_ENVIRONMENT`, and `ZA_KEY_PROVIDER` where one is required.
+2. Run `python -m app.migrate upgrade`, then `check`.
+3. Run both commands with the API's own settings and `ZA_DATA_DIR`. They print which installation they work on before they change anything.
+4. Back up both keys.
+5. Run both with `--check` in place of `--operator NAME`. Exit 0 means provisioned.
+
+With `ZA_DEMO_MODE=1` in development or test, `upgrade` provisions both keys itself, for the demo organisation's own evidence and releases. No other environment accepts demo mode.
+
+**What the commands never do**
+- Replace a key. When a key was lost, they refuse and say so: restore it from the backup.
+- Run by themselves. The API, `upgrade` outside demo mode and the deployment never create either key.
+- Set up a managed provider. A successful run in development says nothing about staging or production.
+
+### Database context key
+
+The API signs every database transaction with this key (`ZA_DB_CONTEXT_KEY`), and the database verifies it. It protects no stored data. If the database is given another key than the running API's, every signed-in user and every sign-in is refused at once, while `/health` still answers 200.
+
+What `python -m app.migrate upgrade` does with the key it is given:
+
+| The database holds | `staging`, `production` | `development`, `test` |
+|---|---|---|
+| no key yet (a new installation) | stores it. Without one it refuses: it never makes a key there | stores it, or makes one |
+| the same key | continues | continues |
+| another key | **refuses** before anything is changed (exit 2) | replaces it, with a warning |
+
+`python -m app.migrate check-context-key` answers the same question without changing anything. The deployment runs it before the backup. Exit 0: the same key, or none yet. Exit 2: another key. Exit 1: it could not be checked.
+
+**There is no procedure for changing this key in staging or production.** Whether and how to rotate it is a decision for Security. Do not work around the refusal by editing the database.
 
 ### WebAuthn step-up configuration
 
@@ -284,12 +342,12 @@ A refused configuration stops the start-up or the deployment, and the message na
 **Development (localhost)**
 - Leave all four variables unset. The RP ID is then `localhost` and the accepted origins are the API's `ZA_CORS` (default `http://localhost:5173`), as before.
 - Open the frontend at `http://localhost:<port>`, not `http://127.0.0.1:<port>`: a page on an IP address cannot use the `localhost` RP ID.
-- While `ZA_ENVIRONMENT` is unset, `development` or `test`, these defaults are not checked. Any WebAuthn variable you do set is checked.
+- While `ZA_ENVIRONMENT` is `development` or `test`, these defaults are not checked. Any WebAuthn variable you do set is checked.
 
 **Staging and production**
 - Set `ZA_WEBAUTHN_RP_ID` and `ZA_WEBAUTHN_ORIGINS` as Environment variables. Where `ZA_ENVIRONMENT` names any other environment, nothing is derived from `ZA_CORS`. Without both variables, or with a `localhost` RP ID, the API refuses to start and the deploy step fails.
 - `ZA_WEBAUTHN_ORIGINS` must list `ZA_FRONTEND_URL`; the deploy step checks this. Normally it is exactly `ZA_FRONTEND_URL`.
-- Pass `ZA_ENVIRONMENT` to the running backend as well. The API applies these staging and production rules at start-up only when `ZA_ENVIRONMENT` is set; the deploy step always applies them.
+- Pass `ZA_ENVIRONMENT` to the running backend as well: without it the API does not start ([Environment name](#environment-name)).
 - `ZA_WEBAUTHN_RP_NAME` and `ZA_STEP_UP_MAX_AGE_SECONDS` are optional. An Environment variable that isn't defined is treated as unset.
 
 For example:
@@ -360,10 +418,14 @@ The two operators must be different people. The audit trail records both names a
 
 1. **DEPLOYMENT TARGET REQUIRED.** The repository defines no hosting target: no Dockerfile, infrastructure code or platform config (G-10). Choose one, then:
    - implement the two deploy steps and the pre-migration backup step in `deploy-environment.yml`
-   - provide persistent, backed-up storage (and key management) for `ZA_DATA_DIR`
+   - provide persistent, backed-up storage for `ZA_DATA_DIR`
    - set the variables and secrets above
-2. **Resolved by Stage 1 (M-01): versioned migrations.** The schema is now versioned Alembic revisions, applied by `python -m app.migrate` in the deploy's own migration step ([database-migrations.md](database-migrations.md)). The step is implemented, and runs once the backup step before it exists.
-3. **Partly resolved: the API and the owner credential.**
+2. **KEY PROVIDER REQUIRED.** Staging and production need a managed key provider, and none is chosen (ZA-ADR-001 OPEN-01: CTO, Security, Privacy/Legal). Until one is built, the step **Validate environment and key storage** stops every deployment, and the API refuses to start there. Then:
+   - build its operations in `backend/app/engines/keys.py`, and name it in `MANAGED_PROVIDERS` in `backend/app/environment.py`
+   - give the workflow access to it, for the step **Check that the installation's keys are provisioned**
+   - have an operator provision both keys, once per environment
+3. **Resolved by Stage 1 (M-01): versioned migrations.** The schema is now versioned Alembic revisions, applied by `python -m app.migrate` in the deploy's own migration step ([database-migrations.md](database-migrations.md)). The step is implemented, and runs once the backup step before it exists.
+4. **Partly resolved: the API and the owner credential.**
    - **Resolved:** API start-up no longer performs DDL. It only checks, read-only, that the schema is at its head revision and that the runtime role is least-privilege.
    - **Still open:** API start-up no longer needs `DATABASE_ADMIN_URL`: its checks run as the runtime role, and `python -m app.migrate upgrade` runs the one-time account bootstrap and the demo seed. The API skips the variable in `backend/.env`, but one set in its process environment is still used for the start-up role check, so a deployment must give the API `DATABASE_URL` only.
    - **Next:** before the first production deployment, a backend change should let the API serve with the runtime role only. This depends on the system-job design in Stage 2 of [backend-architecture-roadmap.md](backend-architecture-roadmap.md).
@@ -431,6 +493,24 @@ python ../.github/scripts/junit_gate.py --report report.xml --no-skips --require
 
 **Configuration errors**
 - Each missing or invalid setting is listed by name.
+
+**Environment or key storage refused** (step **Validate environment and key storage**)
+- The message names the variable: `ZA_ENVIRONMENT` or `ZA_KEY_PROVIDER`. Nothing was changed.
+- Expected for every value of `ZA_KEY_PROVIDER` until a managed provider is built.
+
+**Database context key refused** (step **Check the database context key**)
+- `the database already holds a context key, and it is not the one given here`: the secret `ZA_DB_CONTEXT_KEY` is not the key this installation's API uses. Nothing was backed up, migrated or deployed, and the running API is unaffected. Put the right key back in the secret.
+- Any other message: the key is missing or malformed, or the database could not be reached.
+
+**Keys not ready** (step **Check that the installation's keys are provisioned**)
+- `NOT_PROVISIONED`: a new installation. An operator provisions both keys, then the deployment is run again.
+- `KEY_LOST`: restore the key. Never work around this with a new one.
+- `KEY_CONFLICT` or `KEY_UNUSABLE`: the stored key is another installation's, or damaged. Restore the right one.
+- The migrations are already applied by then. The earlier release keeps running, and running the deployment again applies nothing twice.
+
+**CORS configuration refused** (step **Validate CORS origins**)
+- The message gives the position of each refused `ZA_CORS` entry, not its value.
+- The API applies the same rules at start-up, apart from the check that `ZA_FRONTEND_URL` is listed. To run the check yourself, run `python -m app.cors --frontend-url <ZA_FRONTEND_URL>` from `backend/` with `ZA_ENVIRONMENT` and `ZA_CORS` in the environment.
 
 **WebAuthn configuration refused** (step **Validate WebAuthn step-up configuration**)
 - Each problem is listed with the variable it concerns. See [WebAuthn step-up configuration](#webauthn-step-up-configuration).

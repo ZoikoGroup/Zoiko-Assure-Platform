@@ -109,12 +109,15 @@ test("the backend contract: the key routes, their guards, bodies and answers are
   // The list: any signed-in principal, about itself; only its own keys that still work; nothing about anyone else's.
   assert.match(block(STEP_UP, ROUTE.list), /def step_up_status\(ctx: Ctx = Depends\(SIGNED_IN\)\):/);
   assert.match(block(STEP_UP, ROUTE.list), /keys = \[\{"id": c\.id, "label": c\.label, "created_at": c\.created_at, "last_used_at": c\.last_used_at\}\n\s+for c in _credentials\(ctx\)\]/);
-  assert.match(block(STEP_UP, ROUTE.list), /"available": ctx\.actor\.tenant_id is None and ctx\.actor\.actor_type == "HUMAN"/);
+  assert.match(block(STEP_UP, ROUTE.list), /\n    available = ctx\.actor\.tenant_id is None and ctx\.actor\.actor_type == "HUMAN"\n/);
+  assert.match(block(STEP_UP, ROUTE.list), /return utc_instants\(\{"credentials": keys, \*\*out, "available": available\}\)/);
   assert.match(block(STEP_UP, "def _credentials("), /AuthWebauthnCredential\.actor_id == ctx\.actor\.actor_id, AuthWebauthnCredential\.revoked_at\.is_\(None\)\)/);
   assert.ok(MATRIX.SUPER_ADMIN.includes("step_up.step_up_status"), "the Super Admin is served the list");
   // The writes: the platform's own human principals, acting on themselves; each takes its own key confirmation, so no
   // per-action confirmation (X-Step-Up) is asked on top (authorize(step_up=...) is not used).
-  assert.match(STEP_UP, /^PLATFORM_SELF = authenticated\(human=True, platform=True\)/m);
+  // The local-development MFA pause wraps the guard: the guard is applied first, and the pause can then only refuse.
+  assert.match(STEP_UP, /^PLATFORM_SELF = _unless_paused\(authenticated\(human=True, platform=True\)\)$/m);
+  assert.match(block(STEP_UP, "def _unless_paused("), /def paused_guard\(ctx: Ctx = Depends\(guard\)\) -> Ctx:\n\s+if mfa_pause\.paused\(\):\n\s+raise HTTPException\(409, mfa_pause\.MFA_PAUSED\)\n\s+return ctx\n/);
   assert.match(block(STEP_UP, ROUTE.options), /ctx: Ctx = Depends\(PLATFORM_SELF\)\):/);
   assert.match(block(STEP_UP, ROUTE.register), /def register\(body: RegistrationIn, ctx: Ctx = Depends\(PLATFORM_SELF\)\):/);
   assert.match(block(STEP_UP, ROUTE.revocationOptions), /def key_revocation_options\(key_id: str, ctx: Ctx = Depends\(PLATFORM_SELF\)\):/);
@@ -471,7 +474,7 @@ test("11. no false success: nothing is said to have worked before the server say
 /* ------------------------------------------------------------------------------- 12. T8 is unchanged */
 test("12. T8 and the sign-in panel are unchanged: lost-key recovery, the replacement key and the first key", () => {
   // The sign-in panel still offers recovery and the replacement key, and still adds no further key and revokes none.
-  for (const s of ["<LostKeyRecovery />", "onClick={() => void register(true)}", "onClick={() => void register(false)}", ">Lost your key?</button>",
+  for (const s of ["<LostKeyRecovery />", "onClick={() => void register(true)}", "onSubmit={(e) => { e.preventDefault(); void register(false); }}", ">Lost your key?</button>",
     "}, recovery ? (e) => recoveryErrorText(e, true) : undefined);"]) assert.ok(STEP_UP_TSX.includes(s), s);
   assert.doesNotMatch(STEP_UP_TSX, /authorisation/);
   assert.doesNotMatch(code(STEP_UP_TSX), /\/credentials\/|SecurityKeys/);

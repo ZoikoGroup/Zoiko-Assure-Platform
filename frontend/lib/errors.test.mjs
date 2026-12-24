@@ -2,12 +2,16 @@
 // frontend, so this uses Node's built-in runner, which strips the TypeScript types (Node 22.18 or later). From frontend/:
 //     node --test lib/errors.test.mjs
 // The backend source is only read: its permission refusals (security.py, iam.py), its ValueError handler (main.py) and
-// its binary responses (routers/evidence.py) are compared with what the wording assumes, and the frontend's own source
-// is read to check that lib/api.ts is wired to these rules.
+// its binary responses (routers/) are compared with what the wording assumes, and the frontend's own source is read to
+// check that lib/api.ts is wired to these rules. lib/api.ts itself is run against a stand-in fetch for the two ways of
+// reading an answer: api() for JSON and download() for files. What the two download endpoints really answer, served and
+// refused, is tested on the backend: tests/test_evidence_package_integrity.py.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   ApiError, CHECK_BEFORE_RETRY, ERROR_TITLE, PERMISSION_REFUSALS, describeDetail, errText, errorKind, isAccessDenied, isNotFound,
   isWriteMethod, noAnswerError, retryHelps, temporaryFailure,
@@ -17,8 +21,19 @@ const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8").replace(/\
 const SECURITY = read("../../backend/app/security.py");
 const IAM = read("../../backend/app/iam.py");
 const MAIN = read("../../backend/app/main.py");
-const EVIDENCE = read("../../backend/app/routers/evidence.py");
 const API_TS = read("./api.ts");
+
+// lib/api.ts imports without extensions, and lib/actor.tsx (React context, JSX) only for its hook, which is not used here.
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "./actor") return { url: "data:text/javascript,export const useActor = () => ({});", shortCircuit: true };
+    if (/^\.\.?\//.test(specifier) && !/\.(?:[cm]?[jt]sx?|json)$/.test(specifier)) {
+      try { return next(`${specifier}.ts`, context); } catch { /* not a .ts module: resolved as written */ }
+    }
+    return next(specifier, context);
+  },
+});
+const { api, download } = await import("./api.ts");
 
 const err = (status, detail = null, method = "GET", extra = {}) => Object.assign(new ApiError(status, detail, extra.reference, method, extra.noAnswer));
 const KINDS = Object.keys(ERROR_TITLE);
@@ -161,14 +176,69 @@ test("the backend's ValueError answer is a 422 with a sentence, which errText sh
   assert.match(MAIN, /@app\.exception_handler\(ValueError\)[\s\S]*?status_code=422, content=\{"detail": str\(exc\)\}/);
 });
 
-test("non-JSON success answers exist only for downloads, which never go through api()", () => {
-  assert.match(EVIDENCE, /return Response\(content=data, media_type=a\.content_type/);
-  assert.match(EVIDENCE, /return FileResponse\(/);
+/** Every file under `dir` (relative to lib/) whose name matches. */
+function filesUnder(dir, name) {
   const files = [];
-  const walk = (dir) => { for (const n of readdirSync(dir)) { const p = join(dir, n); if (statSync(p).isDirectory()) walk(p); else if (/\.tsx?$/.test(n)) files.push(p); } };
-  for (const d of ["../app", "../components", "../lib"]) walk(new URL(d, import.meta.url).pathname.replace(/^\/([A-Z]:)/, "$1"));
-  const offenders = files.filter((f) => /\bapi(?:<[^>]*>)?\(\s*`[^`]*\/download/.test(readFileSync(f, "utf8")));
-  assert.deepEqual(offenders, [], "a download address read with api() would now be reported as an unreadable answer");
+  const walk = (at) => { for (const n of readdirSync(at)) { const p = join(at, n); if (statSync(p).isDirectory()) walk(p); else if (name.test(n)) files.push(p); } };
+  walk(fileURLToPath(new URL(dir, import.meta.url)));
+  return files;
+}
+
+test("non-JSON success answers exist only for downloads, which never go through api()", () => {
+  // Whatever class builds it, a route that returns a response object of its own answers something other than JSON. Only
+  // the downloads do, always as an attachment; a redirect (organisation sign-in) carries no body and is followed.
+  const binary = [];
+  for (const file of filesUnder("../../backend/app/routers", /\.py$/)) {
+    for (const route of readFileSync(file, "utf8").replace(/\r\n/g, "\n").split(/^(?=@router\.)/m).slice(1)) {
+      const answers = [...route.matchAll(/\breturn (\w*Response)\(/g)].map((m) => m[1]).filter((c) => c !== "JSONResponse" && c !== "RedirectResponse");
+      if (!answers.length) continue;
+      binary.push(route.match(/^@router\.(\w+)\("([^"]+)"/).slice(1).join(" "));
+      assert.match(route, /Content-Disposition["']: f?["']attachment; filename=|\bfilename=/, `${binary.at(-1)} is an attachment`);
+    }
+  }
+  assert.deepEqual(binary.sort(), ["get /evidence/{evidence_id}/download", "get /packages/{package_id}/download"]);
+  const pages = ["../app", "../components", "../lib"].flatMap((d) => filesUnder(d, /\.tsx?$/)).map((f) => [f, readFileSync(f, "utf8")]);
+  const reads = (fn) => pages.filter(([, src]) => new RegExp(`\\b${fn}(?:<[^>]*>)?\\(\\s*\`[^\`]*/download`).test(src)).map(([f]) => f);
+  assert.deepEqual(reads("(?:api|useApi)"), [], "a download address read with api() would now be reported as an unreadable answer");
+  assert.equal(reads("download").length, 2, "both downloads are read with download()");
+});
+
+/** Runs `fn` with fetch answering `answer`, in a page that records what was saved to disk: [file name, bytes]. */
+async function saving(answer, fn) {
+  const saved = [], blobs = new Map(), before = { fetch: globalThis.fetch, document: globalThis.document, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  globalThis.fetch = async () => answer();
+  URL.createObjectURL = (b) => { const u = `blob:${blobs.size}`; blobs.set(u, b); return u; };
+  URL.revokeObjectURL = () => {};
+  globalThis.document = { createElement: () => ({ click() { saved.push([this.download, blobs.get(this.href)]); } }) };
+  try { await fn(); } finally {
+    globalThis.fetch = before.fetch; URL.createObjectURL = before.create; URL.revokeObjectURL = before.revoke;
+    if (before.document === undefined) delete globalThis.document; else globalThis.document = before.document;
+  }
+  return Promise.all(saved.map(async ([name, blob]) => [name, [...new Uint8Array(await blob.arrayBuffer())]]));
+}
+const ZIP = [0x50, 0x4b, 3, 4, 0, 255];
+const zip = () => new Response(new Uint8Array(ZIP), { status: 200, headers: { "content-type": "application/zip" } });
+
+test("download() saves the bytes the server sent, unchanged", async () => {
+  assert.deepEqual(await saving(zip, () => download("/packages/p/download", "p.zip")), [["p.zip", ZIP]]);
+});
+
+test("a refused download saves nothing and is raised with the server's words", async () => {
+  const refusals = [[401, "Session has expired"], [403, "Your role cannot read this"], [404, "Not found"],
+    [409, "The stored package does not match the package that was signed and recorded; it is not served (integrity incident)"]];
+  for (const [status, detail] of refusals) {
+    let raised;
+    const saved = await saving(() => new Response(JSON.stringify({ detail }), { status, headers: { "content-type": "application/json" } }),
+      () => download("/packages/p/download", "p.zip").catch((e) => { raised = e; }));
+    assert.deepEqual(saved, [], `${status}: nothing is saved`);
+    assert.ok(raised instanceof ApiError && raised.status === status, String(status));
+    assert.deepEqual(raised.detail, detail);
+  }
+});
+
+test("api() answers JSON only: a file read through it is an unreadable answer, never data", async () => {
+  await saving(() => new Response('{"a":1}', { status: 200 }), async () => assert.deepEqual(await api("/packages"), { a: 1 }));
+  await saving(zip, () => assert.rejects(api("/packages/p/download"), (e) => e instanceof ApiError && e.noAnswer === "malformed"));
 });
 
 /* --------------------------------------------------------------------------------------------- lib/api.ts wiring */

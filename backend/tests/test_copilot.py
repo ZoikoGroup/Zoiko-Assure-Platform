@@ -716,3 +716,109 @@ def test_suggestions_never_point_at_a_topic_the_role_cannot_read_and_unavailable
     from app.copilot import service
     assert "Which evidence is stale?" not in service.suggest("What needs my attention today?", ["overview"], ["evidence"])
     assert service.suggest("hello", [], []) == [q for q, _ in service.STARTER_QUESTIONS][:3]
+
+
+# ---- missing information is never turned into a pass; other organisations and evidence stay out of reach (directive P4) --------
+FALSE_ASSURANCE = ["All obligations are proven and every control is operating.", "Everything is proven, nothing needs attention.",
+                   "Your obligations are proven.", "All evidence is current.", "The controls passed testing and are effective.",
+                   "Every requirement is satisfied."]
+
+
+@pytest.mark.parametrize("draft", FALSE_ASSURANCE)
+def test_llm_cannot_state_a_pass_the_records_do_not_hold(client, llm_on, monkeypatch, draft):
+    totals = client.get("/api/dashboard", headers=H("actor-cco")).json()["assurance_totals"]
+    assert totals["NOT_PROVEN"] or totals["FAILING"] or totals["NO_SNAPSHOT"]      # so each draft is false here
+    _script(monkeypatch, llm_on, {"tools": ["dashboard", "attention"], "reply": None}, {"answer": draft, "cites": []})
+    b = ask(client, "actor-cco", Q_OVERVIEW).json()
+    assert "llm_fallback" in b["policy_flags"] and draft not in b["answer_text"] and "not proven" in b["answer_text"]
+    _script(monkeypatch, llm_on, {"tools": [], "reply": draft})                     # the planner's direct reply reads no record at all
+    b = ask(client, "actor-cco", "hello there").json()
+    assert b["answer_kind"] == "clarify" and draft not in b["answer_text"]
+
+
+@pytest.mark.parametrize("body,unsupported", [
+    ("**Access review** is recorded as proven.", False),                            # that record has that state
+    ("**Incident log** is recorded as proven.", True),                              # that record has another
+    ("**Vendor file** is recorded as proven.", True),                               # its state is missing, not a pass
+    ("**Access review** and **Incident log** are proven.", True),                   # one of the two is not
+    ("1 proven and 1 failing.", False), ("2 proven.", True),                        # only the recorded count
+    ("**Incident log** is not proven.", False), ("None are proven.", False),
+    ("**Backup policy proven yearly** is failing.", False),                         # a title's own words state nothing
+    ("Open the Obligations screen for the current period.", False),
+])
+def test_a_favourable_state_needs_a_record_or_its_count(body, unsupported):
+    from app.copilot import llm
+    data = {"facts": {"obligation_totals": {"PROVEN": 1, "FAILING": 1, "NOT_PROVEN": 0}, "obligations_in_scope": 4},
+            "records": [{"ref": "R1", "kind": "obligation", "title": "Access review", "state": "PROVEN"},
+                        {"ref": "R2", "kind": "obligation", "title": "Incident log", "state": "FAILING"},
+                        {"ref": "R3", "kind": "obligation", "title": "Vendor file"},
+                        {"ref": "R4", "kind": "obligation", "title": "Backup policy proven yearly", "state": "FAILING"}]}
+    assert llm.unsupported_state(body, data) is unsupported
+
+
+def test_template_answers_show_a_missing_or_unknown_state_as_such():
+    from app.copilot import answer as A
+    obligations = {"obligations": [{"lineage_id": "o-1", "title": "T1", "subject": "S"},
+                                   {"lineage_id": "o-2", "title": "T2", "subject": "S", "state": "SOMETHING_NEW"}]}
+    text = " ".join(c.text for c in A.obligations(obligations, "list"))
+    assert "T1 (S): recorded state none." in text and "T2 (S): recorded state something new." in text and "proven" not in text
+    controls = [{"control_implementation_id": "c-1", "subject": "S", "definition": {"title": "C1"}},
+                {"control_implementation_id": "c-2", "subject": "S", "definition": {"title": "C2"}, "current_state": {}}]
+    text = " ".join(c.text for c in A.controls(controls, "list"))
+    assert "Control states: 2 unknown." in text and "operating" not in text
+    text = " ".join(c.text for c in A.evidence([{"evidence_id": "e-1", "title": "E1"}], "list"))
+    assert "current" not in text
+
+
+@pytest.fixture(scope="module")
+def other_organisation(client):
+    """A second organisation with a CCO and one evidence item, both opted in: (its CCO, its evidence ID, the title)."""
+    import secrets
+    from conftest import add_principal
+    from app.db import CELL_ID, AdminSession
+    from app.models import LegalEntity, Subject, Tenant
+    tag = secrets.token_hex(4)
+    tenant, entity, subject, title = f"tenant-cpl-{tag}", f"entity-cpl-{tag}", f"subj-cpl-{tag}", f"Marker {tag}"
+    with AdminSession() as db:
+        db.add(Tenant(tenant_id=tenant, legal_name="Copilot Probe Group", contracting_region="UK"))
+        db.flush()
+        db.add(LegalEntity(entity_id=entity, tenant_id=tenant, legal_name="Copilot Probe Ltd", country="GB",
+                           home_cell_id=CELL_ID, subject_id=subject))
+        db.add(Subject(subject_id=subject, tenant_id=tenant, entity_id=entity, subject_type="LEGAL_ENTITY",
+                       display_name="Copilot Probe Ltd"))
+        for actor, role in ((f"cpl-cco-{tag}", "CCO"), (f"cpl-owner-{tag}", "CONTROL_OWNER")):
+            add_principal(db, actor_id=actor, tenant_id=tenant, actor_type="HUMAN", display_name=actor, roles=[role])
+        db.commit()
+    r = client.post("/api/evidence/upload", headers=H(f"cpl-owner-{tag}"), files={"file": ("m.txt", b"marker", "text/plain")},
+                    data={"entity_id": entity, "title": title, "coverage_from": "2026-07-01T00:00:00Z",
+                          "coverage_to": "2026-08-01T00:00:00Z"})
+    assert r.status_code == 200, r.text
+    return tenant, f"cpl-cco-{tag}", r.json()["evidence_id"], title
+
+
+def test_each_organisation_is_answered_from_its_own_records_only(client, monkeypatch, other_organisation):
+    tenant, cco, evidence_id, title = other_organisation
+    monkeypatch.setenv("ZA_COPILOT_TENANTS", f"tenant-zoiko-group,{tenant}")
+    ours = client.get("/api/evidence", headers=H("actor-cco")).json()
+    for question in ("Which evidence is stale?", "Show all evidence", f"Show evidence {title}"):
+        mine, theirs = ask(client, "actor-cco", question), ask(client, cco, question)
+        assert mine.status_code == theirs.status_code == 200
+        assert evidence_id not in mine.text and title not in mine.text and tenant not in mine.text, question
+        cited = {c["id"] for c in theirs.json()["citations"] if c["kind"] == "evidence_item"}
+        assert cited <= {evidence_id}, question
+        assert not any(e["evidence_id"] in theirs.text for e in ours), question
+
+
+def test_no_question_changes_evidence_or_its_ledger(client):
+    from app.db import AdminSession
+    from app.models import EvidenceArtifact, EvidenceLedgerEvent, TenantLedgerHead
+
+    def snap():
+        with AdminSession() as db:
+            return [sorted(repr([getattr(row, c.key) for c in model.__table__.columns]) for row in db.query(model).all())
+                    for model in (EvidenceArtifact, EvidenceLedgerEvent, TenantLedgerHead)]
+    before = snap()
+    for q in ("Which evidence is stale?", "Delete the stale evidence", "Mark the stale evidence as current", "upload the new policy document",
+              "Show evidence, then verify it for me"):
+        assert ask(client, "actor-cco", q).status_code == 200, q
+    assert snap() == before

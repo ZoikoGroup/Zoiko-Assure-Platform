@@ -6,6 +6,8 @@
     python tools/openapi_contract.py check --baseline OLD.json --current NEW.json    # compare two documents
     python tools/openapi_contract.py coverage     # list 2xx responses that declare no schema (DSA-11); always exit 0
 
+`check` also lists changed field types, formats and allowed values (DSA-11), which never change its result.
+
 What fails. ZA-API-001 v1.0 §02 "Compatibility classes" (Proposed for lock) lists "Rename/remove field | No" and "Make
 optional field required | No | Breaking; new major or new explicit action/operation". §29 says "CI compares current
 contract to last released v1 and fails unapproved breaking changes" (API-REQ-041). This check fails on:
@@ -18,9 +20,12 @@ What passes: additions. §02 allows "Add endpoint/resource", "Add optional reque
 field", and so does this check. New routes, fields, responses and media types are listed but don't fail the check, and
 neither does a response field becoming required.
 
-Not checked, because the repository has no controlled rule for them yet (API-owner decisions): type, format and enum
-changes; removed status codes or media types that declare no fields; authorization changes; deprecation marking; and
-changes of meaning, which §02 also forbids but which no schema shows.
+Listed but not judged: a parameter, request body or property whose type, format or allowed values changed. Which of those
+are breaking has no controlled rule yet (an API-owner decision), so they are printed for the reviewer and pass.
+
+Neither checked nor listed, for the same reason: length and range limits; removed status codes or media types that
+declare no fields; authorization changes; deprecation marking; and changes of meaning, which §02 also forbids but which
+no schema shows.
 
 Response fields are checked only where the contract declares them. Today no 2xx response declares a schema, because the
 routes return plain dicts without a response_model. So the only response fields protected are those of the declared
@@ -64,7 +69,8 @@ def live_document() -> dict:
     """The app's OpenAPI document, built in a child process with the pinned environment described above."""
     with tempfile.TemporaryDirectory(prefix="za-openapi-") as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ZA_", "DATABASE_"))}
-        env.update(ZA_SKIP_DOTENV="1", ZA_ALLOW_SQLITE="1", ZA_DEMO_MODE="0", ZA_DATA_DIR=str(Path(tmp) / "data"))
+        env.update(ZA_ENVIRONMENT="test", ZA_SKIP_DOTENV="1", ZA_ALLOW_SQLITE="1", ZA_DEMO_MODE="0",
+                   ZA_DATA_DIR=str(Path(tmp) / "data"))
         out = Path(tmp) / "openapi.json"
         r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_emit", str(out)], cwd=BACKEND, env=env,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
@@ -99,60 +105,100 @@ def _deref(doc: dict, obj):
     return obj
 
 
-def _put(fields: dict, key: str, required: bool) -> None:
-    fields[key] = fields.get(key, False) or required
-
-
-def _walk(doc: dict, schema, at: str, fields: dict, stack: tuple) -> None:
-    """Every property under `schema`, keyed by its path from `at`: `.name` for a property, `[]` for array items, `{}`
-    for the values of a map. A field is required when its own object lists it. A schema that refers back to itself is
-    walked once along each path; its repeated fields are those already listed above it."""
+def _walk(doc: dict, schema, at: str, stack: tuple = ()):
+    """(field, required, schema) for every property under `schema`, each keyed by its path from `at`: `.name` for a
+    property, `[]` for array items, `{}` for the values of a map. A field is required when its own object lists it. A
+    schema that refers back to itself is walked once along each path; its repeated fields are those already listed
+    above it."""
     if not isinstance(schema, dict):
         return
     ref = schema.get("$ref")
     if ref is not None and ref not in stack:
-        _walk(doc, _pointer(doc, ref), at, fields, stack + (ref,))
+        yield from _walk(doc, _pointer(doc, ref), at, stack + (ref,))
     for key in ("allOf", "anyOf", "oneOf"):
         for part in schema.get(key) or []:
-            _walk(doc, part, at, fields, stack)
+            yield from _walk(doc, part, at, stack)
     required = set(schema.get("required") or [])
     for name, sub in (schema.get("properties") or {}).items():
-        child = f"{at}.{name}"
-        _put(fields, child, name in required)
-        _walk(doc, sub, child, fields, stack)
+        yield f"{at}.{name}", name in required, sub
+        yield from _walk(doc, sub, f"{at}.{name}", stack)
     if isinstance(schema.get("items"), dict):
-        _walk(doc, schema["items"], f"{at}[]", fields, stack)
+        yield from _walk(doc, schema["items"], f"{at}[]", stack)
     for i, part in enumerate(schema.get("prefixItems") or []):
-        _walk(doc, part, f"{at}[{i}]", fields, stack)
+        yield from _walk(doc, part, f"{at}[{i}]", stack)
     if isinstance(schema.get("additionalProperties"), dict):
-        _walk(doc, schema["additionalProperties"], f"{at}{{}}", fields, stack)
+        yield from _walk(doc, schema["additionalProperties"], f"{at}{{}}", stack)
+
+
+def _operations(doc: dict):
+    """(route, its fields as `_walk` yields them) for every operation in an OpenAPI document. A route is "METHOD /path".
+    Its fields: "parameter <in> <name>", "request body <media type>" and its properties ("request body <media
+    type>.name..."), and "response <status> <media type>.name..." for the properties of each declared response."""
+    def fields(shared: list, op: dict):
+        for p in (_deref(doc, p) for p in [*shared, *(op.get("parameters") or [])]):
+            yield f"parameter {p['in']} {p['name']}", bool(p.get("required")), p.get("schema")
+        body = _deref(doc, op.get("requestBody"))
+        if isinstance(body, dict):
+            for media, content in (body.get("content") or {}).items():
+                schema = (content or {}).get("schema")
+                yield f"request body {media}", bool(body.get("required")), schema
+                yield from _walk(doc, schema, f"request body {media}")
+        for status, response in (op.get("responses") or {}).items():
+            for media, content in ((_deref(doc, response) or {}).get("content") or {}).items():
+                yield from _walk(doc, (content or {}).get("schema"), f"response {status} {media}")
+    for path, item in (doc.get("paths") or {}).items():
+        item = _deref(doc, item)
+        for method, op in item.items():
+            if method in METHODS:
+                yield f"{method.upper()} {path}", fields(item.get("parameters") or [], op)
 
 
 def contract(doc: dict) -> dict[str, dict[str, bool]]:
-    """{route: {field: required}} for every operation in an OpenAPI document. A route is "METHOD /path". Its fields:
-    "parameter <in> <name>", "request body <media type>" and its properties ("request body <media type>.name..."),
-    and "response <status> <media type>.name..." for the properties of each declared response."""
+    """{route: {field: required}}, routes and fields named as in `_operations`."""
     out: dict[str, dict[str, bool]] = {}
-    for path, item in (doc.get("paths") or {}).items():
-        item = _deref(doc, item)
-        shared = item.get("parameters") or []
-        for method, op in item.items():
-            if method not in METHODS:
-                continue
-            fields = out[f"{method.upper()} {path}"] = {}
-            for p in (_deref(doc, p) for p in [*shared, *(op.get("parameters") or [])]):
-                _put(fields, f"parameter {p['in']} {p['name']}", bool(p.get("required")))
-            body = _deref(doc, op.get("requestBody"))
-            if isinstance(body, dict):
-                for media, content in (body.get("content") or {}).items():
-                    at = f"request body {media}"
-                    _put(fields, at, bool(body.get("required")))
-                    _walk(doc, (content or {}).get("schema"), at, fields, ())
-            for status, response in (op.get("responses") or {}).items():
-                response = _deref(doc, response)
-                for media, content in ((response or {}).get("content") or {}).items():
-                    _walk(doc, (content or {}).get("schema"), f"response {status} {media}", fields, ())
+    for route, fields in _operations(doc):
+        mine = out[route] = {}
+        for field, required, _ in fields:
+            mine[field] = mine.get(field, False) or required
     return out
+
+
+def _types(doc: dict, schema, stack: tuple = ()) -> set[str]:
+    """What a field may hold, one entry per alternative: "string", "string (date-time)", "array of integer", an allowed
+    value as JSON, and "any" where the schema doesn't say."""
+    if not isinstance(schema, dict) or schema.get("$ref") in stack:
+        return set() if isinstance(schema, dict) else {"any"}
+    if "$ref" in schema:
+        return _types(doc, _pointer(doc, schema["$ref"]), stack + (schema["$ref"],))
+    parts = [p for key in ("allOf", "anyOf", "oneOf") for p in schema.get(key) or []]
+    if parts:
+        return set().union(*(_types(doc, p, stack) for p in parts))
+    if "enum" in schema or "const" in schema:
+        return {json.dumps(v, ensure_ascii=True) for v in schema.get("enum", [schema.get("const")])}
+    kinds = schema.get("type") or ("object" if "properties" in schema else "any")
+    out = set()
+    for kind in [kinds] if isinstance(kinds, str) else kinds:
+        inner = schema.get("items") if kind == "array" else schema.get("additionalProperties") if kind == "object" else None
+        if isinstance(inner, dict):
+            held = " | ".join(sorted(_types(doc, inner, stack))) or "itself"
+            kind = f"{'array' if kind == 'array' else 'map'} of {held}"
+        out.add(f"{kind} ({schema['format']})" if "format" in schema else kind)
+    return out
+
+
+def type_changes(baseline: dict, current: dict) -> list[str]:
+    """Every field in both documents whose type, format or allowed values differ, sorted. Reported only: which of these
+    are breaking is an API-owner decision."""
+    def types(doc: dict) -> dict[tuple[str, str], set[str]]:
+        out: dict[tuple[str, str], set[str]] = {}
+        for route, fields in _operations(doc):
+            for field, _, schema in fields:
+                out.setdefault((route, field), set()).update(_types(doc, schema))
+        return out
+    old, new = types(baseline), types(current)
+    show = lambda kinds: " | ".join(sorted(kinds))  # noqa: E731
+    return [f"{route} :: {field}: {show(old[route, field])} -> {show(new[route, field])}"
+            for route, field in sorted(old.keys() & new.keys()) if old[route, field] != new[route, field]]
 
 
 def _without_descendants(keys: list[str]) -> list[str]:
@@ -210,11 +256,15 @@ def _check(baseline_path: Path, current_path: Path | None) -> int:
     baseline = _load(baseline_path)
     current = _load(current_path) if current_path else live_document()
     breaking, added = compare(baseline, current)
+    changed = type_changes(baseline, current)
     source = str(current_path) if current_path else "the live app"
     print(f"OpenAPI contract: {source} against {baseline_path.name}: {len(contract(baseline))} routes in the baseline, "
-          f"{len(contract(current))} now; {len(breaking)} breaking change(s), {len(added)} addition(s).")
+          f"{len(contract(current))} now; {len(breaking)} breaking change(s), {len(added)} addition(s), "
+          f"{len(changed)} changed type(s) to review.")
     for line in added:
         print(f"  added     {line}")
+    for line in changed:
+        print(f"  changed   {line}")
     for line in breaking:
         print(f"  BREAKING  {line}")
         if os.environ.get("GITHUB_ACTIONS") == "true":

@@ -7,7 +7,15 @@ migration lock, so a failed run leaves the database exactly as it was:
     python -m app.migrate status                     read-only: what state is the database in?
     python -m app.migrate upgrade                    bring it to the head revision
     python -m app.migrate check                      read-only: at head, no drift from the models, RLS coverage
-    python -m app.migrate downgrade REV --confirm    disposable databases and rehearsals only
+    python -m app.migrate check-context-key          read-only, before a deployment's backup: exit 2 if the database
+                                                     holds another context key than the one given here
+    python -m app.migrate downgrade REV --confirm    disposable databases and rehearsals, in development and test only
+    python -m app.migrate provision-evidence-key --operator NAME | --check
+                                                     once per installation, where the API keeps its data: its evidence
+                                                     master key (app/key_provisioning.py); --check only reports, exit 0
+                                                     if it is provisioned
+    python -m app.migrate provision-signing-key --operator NAME | --check
+                                                     the same for its signing key
     python -m app.migrate fingerprint [--write]      maintainers: the normalised schema description
 
 Database states (``inspect``):
@@ -23,17 +31,26 @@ Database states (``inspect``):
 * UNKNOWN_REVISION      the recorded revision is not one this build knows (a newer build ran, or a branch): refused.
 * INCONSISTENT          a version table with no revision next to existing tables: refused.
 
+``upgrade`` and ``downgrade`` first make sure that DATABASE_URL leads to the very database that DATABASE_ADMIN_URL is
+about to change (app/pg_bootstrap.py ``refuse_other_database``), and refuse otherwise with nothing changed: the settings
+of one environment are then not applied to the database of another. This does not tell which environment a database
+belongs to: two URLs that both lead to production agree with each other.
+
 The runtime role (``assure_app``) is provisioned and checked here, as the API start-up used to do, and never holds DDL
-rights (DAT-REQ-004). From revision 0007 it holds its privileges through ``assure_app_rw`` (ZA-DAT-001 §13), and
+rights (DAT-REQ-004). The password of a role that exists already is replaced in development and test only, with a
+warning. From revision 0007 the role holds its privileges through ``assure_app_rw`` (ZA-DAT-001 §13), and
 ``upgrade`` also provisions the database copy of the context key that the API signs each transaction's tenant context
-with. ``upgrade`` from the command line then runs ``provision_data``: the one-time bootstrap accounts and, with
-ZA_DEMO_MODE=1, the demo fixture. The API itself holds no migration credential.
+with; in a deployed environment it refuses, with nothing changed, if the database already holds another one.
+``upgrade`` from the command line then runs ``provision_data``: the one-time bootstrap accounts and, with
+ZA_DEMO_MODE=1 in development or test, the demo fixture. It changes nothing unless ZA_ENVIRONMENT names the environment
+(app/environment.py), and it never generates a key for a deployed one. The API itself holds no migration credential.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass, field
@@ -45,6 +62,8 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy import text
+
+from . import environment
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = BACKEND_DIR / "migrations"
@@ -73,6 +92,20 @@ class MigrationRefused(RuntimeError):
     def __init__(self, state: "DbState"):
         self.state = state
         super().__init__(state.describe())
+
+
+class OperationRefused(RuntimeError):
+    """The command may not run here, or not on this database; nothing was changed."""
+
+
+class ContextKeyMismatch(RuntimeError):
+    """The database holds another context key than the one given here; nothing was changed."""
+
+    def __init__(self):
+        super().__init__("the database already holds a context key, and it is not the one given here (ZA_DB_CONTEXT_KEY, or "
+                         "the key file in ZA_DATA_DIR). Nothing was changed. The API signs with the key the database holds: "
+                         "with another one in its place, every signed-in user and every sign-in would be refused. Supply "
+                         "the key that this installation's API uses; it is never replaced here.")
 
 
 @dataclass
@@ -252,14 +285,22 @@ def _admin_engine():
 def upgrade(target: str = "head", *, schema: str = "public", engine=None, extra_version_locations=(),
             provision_role: bool = True) -> tuple[DbState, DbState]:
     """Validate, then migrate to `target` in one transaction under the migration lock. Returns (before, after).
-    Raises MigrationRefused, with nothing changed, for any state it will not migrate automatically."""
+    Raises, with nothing changed: MigrationRefused for any state it will not migrate automatically, OperationRefused if
+    DATABASE_URL leads to another database, and in a deployed environment ContextKeyMismatch if the database holds
+    another context key, or OperationRefused if the runtime role has another password."""
     engine = engine or _admin_engine()
     with engine.connect() as conn:
         with conn.begin():
             conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK})
+            _refuse_other_database(conn)  # first: nothing is known about the database yet, and nothing is touched
+            if environment.deployed():  # before the runtime role, the schema and the key: nothing is touched
+                refuse_other_context_key(conn, schema)
             if provision_role:
-                from .pg_bootstrap import ensure_runtime_role
-                ensure_runtime_role(conn)
+                from .pg_bootstrap import RuntimePasswordMismatch, ensure_runtime_role
+                try:
+                    ensure_runtime_role(conn)
+                except RuntimePasswordMismatch as e:
+                    raise OperationRefused(str(e)) from None
             cfg = alembic_config(conn, schema, extra_version_locations)
             before = inspect(conn, schema, cfg)
             if before.kind in REFUSED:
@@ -272,24 +313,73 @@ def upgrade(target: str = "head", *, schema: str = "public", engine=None, extra_
     return before, after
 
 
+def _refuse_other_database(conn) -> None:
+    from .pg_bootstrap import DifferentDatabaseError, refuse_other_database
+    try:
+        refuse_other_database(conn)
+    except DifferentDatabaseError as e:
+        raise OperationRefused(str(e)) from None
+
+
+def _held_context_key(conn, schema: str = "public") -> str | None:
+    """Which context key the database verifies: its non-secret identifier (db.context_key_id), or None while it holds
+    none (a new database, or one below revision 0007). Read-only."""
+    t = f"{_qi(schema)}.assure_context_key"
+    if not conn.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": t}).scalar():
+        return None
+    return conn.execute(text(f"SELECT key_id FROM {t} WHERE id = 1")).scalar()
+
+
+def refuse_other_context_key(conn, schema: str = "public") -> bool:
+    """Raises ContextKeyMismatch if the database holds another context key than the one given here. Otherwise: whether it
+    holds one at all (False: `upgrade` provisions the first). Read-only. The API that is running signs every transaction
+    with the key the database holds, so replacing that key ends every session and every sign-in at once, while /health
+    still answers."""
+    from .db import context_key, context_key_id
+    held = _held_context_key(conn, schema)
+    if held is None:
+        return False
+    if held != context_key_id(context_key()):
+        raise ContextKeyMismatch()
+    return True
+
+
 def provision_context_key(conn, schema: str = "public") -> None:
-    """The database copy of the API's context key (migration 0007), as HMAC pads only. Creates the key file on first use;
-    rewrites the row only when the key changed. No-op below revision 0007."""
+    """The database copy of the API's context key (migration 0007), as HMAC pads only. Creates the key file on first use
+    (in development and test: db.context_key). A key the database already holds is replaced in development and test only,
+    and says so; anywhere else another one is refused. No-op below revision 0007."""
     if not conn.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"{_qi(schema)}.assure_context_key"}).scalar():
         return
     from .db import context_key, context_key_id, context_key_pads
     key = context_key(create=True)
+    held = _held_context_key(conn, schema)
+    if held == context_key_id(key):
+        return
     ipad, opad = context_key_pads(key)
     t = f"{_qi(schema)}.assure_context_key"
-    conn.execute(text(f"INSERT INTO {t} (id, key_id, k_ipad, k_opad) VALUES (1, :i, :a, :b) ON CONFLICT (id) DO UPDATE "
-                      f"SET key_id = EXCLUDED.key_id, k_ipad = EXCLUDED.k_ipad, k_opad = EXCLUDED.k_opad, "
-                      f"provisioned_at = now() WHERE {t}.key_id IS DISTINCT FROM EXCLUDED.key_id"),
-                 {"i": context_key_id(key), "a": ipad, "b": opad})
+    new = {"i": context_key_id(key), "a": ipad, "b": opad}
+    if held is None:  # a plain INSERT: a key that is there after all is a conflict, which undoes the run
+        conn.execute(text(f"INSERT INTO {t} (id, key_id, k_ipad, k_opad) VALUES (1, :i, :a, :b)"), new)
+        return
+    if environment.deployed():
+        raise ContextKeyMismatch()
+    logging.getLogger(__name__).warning(
+        "The database context key is replaced by the one held here (ZA_DB_CONTEXT_KEY or ZA_DATA_DIR): the database "
+        "refuses an API that still signs with the earlier one until it is restarted with this one.")
+    conn.execute(text(f"UPDATE {t} SET key_id = :i, k_ipad = :a, k_opad = :b, provisioned_at = now() WHERE id = 1"), new)
+
+
+def _refuse_deployed_demo() -> None:
+    from . import auth
+    if auth.DEMO_MODE and environment.deployed():
+        raise RuntimeError("ZA_DEMO_MODE=1 is for development and test only: the demo organisation, its accounts and its "
+                           "keys are never set up in any other environment (ZA_ENVIRONMENT). Set ZA_DEMO_MODE=0.")
 
 
 def provision_data(env=None) -> list[str]:
     """Operator step after migrating (not API start-up): the one-time bootstrap accounts from the environment and, with
     ZA_DEMO_MODE=1, the synthetic demo fixture. Runs as the migration role (or the one SQLite test database)."""
+    _refuse_deployed_demo()
     from . import auth
     from .accounts import bootstrap_accounts
     from .db import AdminSession
@@ -302,8 +392,20 @@ def provision_data(env=None) -> list[str]:
         return bootstrap_accounts(db, env if env is not None else os.environ)
 
 
+def _refuse_deployed_downgrade() -> None:
+    if environment.deployed():
+        raise OperationRefused("a downgrade runs in development and test only: it drops tables with their data and, "
+                               "below revision 0002, turns tenant isolation off. " +
+                               (environment.problem() or f"{environment.SETTING} is {os.environ[environment.SETTING]}") +
+                               ". Nothing was changed. Recovery is forward or a restore from backup "
+                               "(docs/database-migrations.md).")
+
+
 def downgrade(target: str, *, confirm: bool = False, schema: str = "public", engine=None) -> DbState:
-    """Disposable databases and rehearsals only. 0002 → 0001 removes RLS and the runtime grants; 0001 is irreversible."""
+    """Disposable databases and rehearsals only. 0002 → 0001 removes RLS and the runtime grants; 0001 is irreversible.
+    Raises OperationRefused, with nothing changed, outside development and test or if DATABASE_URL leads to another
+    database."""
+    _refuse_deployed_downgrade()
     if not confirm:
         raise SystemExit("Refusing to downgrade without --confirm. Production recovery is forward or a restore from "
                          "backup (docs/database-migrations.md).")
@@ -311,6 +413,7 @@ def downgrade(target: str, *, confirm: bool = False, schema: str = "public", eng
     with engine.connect() as conn:
         with conn.begin():
             conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK})
+            _refuse_other_database(conn)
             cfg = alembic_config(conn, schema)
             before = inspect(conn, schema, cfg, validate=False)
             if before.kind not in (CURRENT, BEHIND):
@@ -422,6 +525,56 @@ def _where() -> str:
     return describe_url(ADMIN_DATABASE_URL)  # never contains the password
 
 
+def _provision_key(command: str, operator: str | None) -> int:
+    """`operator` None: report only (--check)."""
+    import getpass
+    from .db import CELL_ID, DATA_DIR, IS_POSTGRES, AdminSession
+    from .engines.evidence import OBJECT_DIR
+    from .engines.keys import require_provider
+    from .key_provisioning import (CREATED, EVIDENCE_KEY, NOT_PROVISIONED, NOT_RECORDED, READY, SIGNING_KEY,
+                                   ProvisioningRefused, provision, state)
+    key = {"provision-evidence-key": EVIDENCE_KEY, "provision-signing-key": SIGNING_KEY}[command]
+    if operator is not None and len(operator := operator.strip()) < 2:
+        raise RuntimeError("--operator must name who runs this.")
+    require_provider()  # a deployed environment has no key storage yet: nothing is read or created there
+    # Which installation this is, before anything is done to it: the operator sees a wrong folder or database here.
+    print(f"Installation: {os.environ[environment.SETTING]}; cell {CELL_ID}; database {_where()}; data folder "
+          f"{DATA_DIR.resolve()} ({'ZA_DATA_DIR' if os.environ.get('ZA_DATA_DIR') else 'the default: ZA_DATA_DIR is not set'}), "
+          f"{sum(1 for _ in OBJECT_DIR.glob('*.bin'))} evidence object(s) in it; system account {getpass.getuser()}",
+          flush=True)
+    if (st := status()).kind != CURRENT:
+        raise RuntimeError(f"The database is not at the head revision ({st.describe(limit=0)}). Upgrade it first.")
+    if IS_POSTGRES:
+        # The API starts only where its database context key is (app/main.py). Without it here, this is not where the
+        # API keeps its data, and a key created here would be recorded for good and out of the API's reach.
+        from .pg_bootstrap import verify_context_key
+        try:
+            with _admin_engine().connect() as conn:
+                verify_context_key(conn)
+        except RuntimeError:
+            raise RuntimeError("The API could not start here: this environment does not hold the database's context "
+                               "key (ZA_DATA_DIR or ZA_DB_CONTEXT_KEY). Run this where the API runs, with the API's "
+                               "settings. Nothing was changed.") from None
+    if operator is None:
+        with AdminSession() as db:
+            found = state(db, key)
+        text_ = {NOT_PROVISIONED: f"Not provisioned: {key.without}.",
+                 NOT_RECORDED: "A key is stored, but it is not on record: provision it.",
+                 READY: "Provisioned."}.get(found) or key.reason(found)
+        print(f"{_where()}: {key.name}: {found}: {text_}")
+        return 0 if found == READY else 2
+    with AdminSession() as db:
+        try:
+            outcome = provision(db, by=f"operator {operator}", key=key)
+        except ProvisioningRefused as e:
+            print(f"REFUSED {_where()}: {e}", file=sys.stderr)
+            return 2
+    print(f"{_where()}: {key.name}: " +
+          (f"created and recorded. Back it up now: without it, {key.without}, and no other key can take its place."
+           if outcome == CREATED else "the stored key is now on record."))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m app.migrate", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -429,22 +582,50 @@ def main(argv=None) -> int:
     up = sub.add_parser("upgrade", help="validate, then migrate to the head (or --to REV) in one transaction")
     up.add_argument("--to", default="head", metavar="REV")
     sub.add_parser("check", help="read-only: head revision, no model drift, RLS coverage")
-    down = sub.add_parser("downgrade", help="disposable databases and rehearsals only")
+    sub.add_parser("check-context-key", help="read-only, before a deployment's backup: exit 0 if the database holds the "
+                                             "context key given here or none yet, 2 if it holds another")
+    down = sub.add_parser("downgrade", help="disposable databases and rehearsals, in development and test only")
     down.add_argument("target")
     down.add_argument("--confirm", action="store_true")
+    for command, name in (("provision-evidence-key", "evidence master key"), ("provision-signing-key", "signing key")):
+        pk = sub.add_parser(command, help="once per installation, where the API's ZA_DATA_DIR is mounted: create and "
+                                          f"record the {name}")
+        who = pk.add_mutually_exclusive_group(required=True)
+        who.add_argument("--operator", help="who runs this; kept in the audit record")
+        who.add_argument("--check", action="store_true", help="read-only: exit 0 if the key is provisioned, 2 if not")
     fp = sub.add_parser("fingerprint", help="maintainers: print or write the normalised schema description")
     fp.add_argument("--write", action="store_true", help=f"write {BASELINE_FILE.name} (only for a reviewed baseline)")
     args = ap.parse_args(argv)
     os.environ.setdefault("ZA_ADMIN_TOOL", "1")  # an operator tool: backend/.env may supply DATABASE_ADMIN_URL
 
     try:
-        from .db import check_database
+        from .db import check_database, context_key  # reads backend/.env
+        if args.cmd in ("upgrade", "check-context-key"):  # an installation starts here: refused before any change
+            if unknown := environment.problem():
+                raise RuntimeError(f"{unknown}. Nothing was changed.")
+            _refuse_deployed_demo()
+            if environment.deployed():
+                context_key()  # the API's own, or refused
+        if args.cmd == "downgrade":
+            _refuse_deployed_downgrade()
         _admin_engine()                 # PostgreSQL only
         check_database(runtime=False)   # owner role only: the runtime role may not exist yet; message has no password
         if args.cmd == "status":
             st = status()
             print(f"{_where()}: {st.describe()}")
             return 0 if st.kind == CURRENT else 2 if st.kind in REFUSED else 1
+        if args.cmd == "check-context-key":
+            with _admin_engine().connect() as conn:
+                try:
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                    same = refuse_other_context_key(conn)
+                    st = inspect(conn, validate=False)
+                finally:
+                    conn.rollback()
+            print(f"{_where()}: context key: " + ("the database holds the one given here" if same else
+                                                  "the database holds none; `upgrade` provisions the first")
+                  + f" ({st.describe(limit=0)})")
+            return 0
         if args.cmd == "upgrade":
             before, after = upgrade(args.to)
             print(f"{_where()}: before: {before.describe(limit=0)}")
@@ -452,6 +633,14 @@ def main(argv=None) -> int:
             if after.kind == CURRENT:
                 for line in provision_data():
                     print(f"{_where()}: account bootstrap: {line}")
+                # Never created here: this may run on a machine whose disk does not last (a deployment job).
+                from .db import AdminSession
+                from .key_provisioning import EVIDENCE_KEY, SIGNING_KEY, recorded
+                with AdminSession() as db:
+                    for command, key in (("provision-evidence-key", EVIDENCE_KEY), ("provision-signing-key", SIGNING_KEY)):
+                        if not recorded(db, key):
+                            print(f"{_where()}: {key.name}: not on record. Run `python -m app.migrate {command}` where "
+                                  f"the API keeps its data; without a key, {key.without}.")
             return 0
         if args.cmd == "check":
             problems = check()
@@ -463,6 +652,8 @@ def main(argv=None) -> int:
             st = downgrade(args.target, confirm=args.confirm)
             print(f"{_where()}: {st.describe()}")
             return 0
+        if args.cmd in ("provision-evidence-key", "provision-signing-key"):
+            return _provision_key(args.cmd, None if args.check else args.operator)
         if args.cmd == "fingerprint":
             with _admin_engine().connect() as conn:
                 try:
@@ -481,7 +672,7 @@ def main(argv=None) -> int:
             else:
                 print(json.dumps(doc, indent=1, sort_keys=True))
             return 0
-    except MigrationRefused as e:
+    except (MigrationRefused, OperationRefused, ContextKeyMismatch) as e:
         print(f"REFUSED {_where()}: {e}", file=sys.stderr)
         return 2
     except RuntimeError as e:  # SchemaVersionError, RuntimeRoleError, connection failures: operator-facing messages

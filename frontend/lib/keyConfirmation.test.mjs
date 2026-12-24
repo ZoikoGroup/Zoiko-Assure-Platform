@@ -102,7 +102,7 @@ test("no raw credential ID or record ID is shown: not the key's, not the target'
   assert.equal(targetText(target, "Acme Ltd"), "Acme Ltd");
   // Every kind of target the server names (app/step_up.py TARGET_KIND) has a phrase of its own; none shows the ID.
   const kinds = [...STEP_UP_PY.match(/^TARGET_KIND = \{([\s\S]*?)\}/m)[1].matchAll(/: "([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(kinds, ["Organisation", "Organisation Admin", "Account", "Appointment request"]);
+  assert.deepEqual(kinds, ["Organisation", "Organisation Admin", "Account", "Appointment request", "Recovery request"]);
   for (const kind of kinds) {
     const text = targetText({ kind, id: target.id }, null);
     assert.ok(!text.includes(target.id) && text !== "The record you selected", `${kind}: ${text}`);

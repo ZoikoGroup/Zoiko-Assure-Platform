@@ -240,6 +240,9 @@ In `backend\.env`:
 
 Both point at `127.0.0.1:5433/assure`. Real environment variables override `backend\.env`.
 
+`ZA_ENVIRONMENT=development` comes with the template. It has no default: without it, the API does not start and
+`app.migrate upgrade` changes nothing.
+
 The frontend needs no configuration for local use. To change the API address, copy `frontend\.env.example` to
 `frontend\.env.local`.
 
@@ -255,6 +258,19 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m app.migrate check     # expect "check passed"
 Set-Location ..
 ```
+
+**Create the two keys, once per installation.** With `ZA_DEMO_MODE=1`, `upgrade` has already done this for an empty
+database. Otherwise, put your name in place of `<you>`:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.migrate provision-evidence-key --operator "<you>"   # without it, no evidence can be captured
+.\.venv\Scripts\python.exe -m app.migrate provision-signing-key --operator "<you>"    # without it, nothing can be signed
+Set-Location ..
+```
+
+A second run changes nothing. A lost key is never replaced: restore it from your backup of `backend\var`
+([runbook](docs/ci-cd.md#keys-of-an-installation)).
 
 ### 5. Start the backend and frontend (two terminals)
 
@@ -330,6 +346,8 @@ The full list is in `backend/.env.example` and `frontend/.env.example`.
 |---|---|---|
 | `DATABASE_URL` | *(required)* | Runtime role (`assure_app`). Without it the API refuses to start |
 | `DATABASE_ADMIN_URL` | = `DATABASE_URL` | Owner role, for `python -m app.migrate`: migrations, account bootstrap and demo seed (never at API start-up) |
+| `ZA_ENVIRONMENT` | *(required)* | `development`, `test`, `staging` or `production`, exactly. Without it the API refuses to start |
+| `ZA_KEY_PROVIDER` | *(unset)* | Where the evidence master key and the signing key are kept. Unset or `file`: local files, in development and test only. Staging and production need a managed provider, and there is none yet, so the API refuses to start there |
 | `ZA_DB_CONNECT_TIMEOUT` | `10` | Seconds to wait for a PostgreSQL connection |
 | `ZA_DATA_DIR` | `backend/var` | Evidence store, packages, checkpoints, development keys |
 | `ZA_CORS` | `http://localhost:5173` | Allowed browser origins (exact origins only) |
@@ -442,6 +460,7 @@ production database is provisioned:
 - Use PostgreSQL 17 with the same two roles: an owner for schema changes (`NOSUPERUSER CREATEROLE`) and a non-owner runtime role (`NOBYPASSRLS`). The API refuses to start if the runtime role is over-privileged.
 - Supply both database URLs from the deployment's secret store, as `ZA_DATABASE_URL` and `ZA_MIGRATION_DATABASE_URL`. Never put them in a committed file. Use TLS (`?sslmode=verify-full`) and credentials separate from local ones.
 - Schema changes run in the deploy workflow's migration step, after a pre-migration backup. The backup step is not implemented yet.
-- Keep `ZA_DEMO_MODE=0` and set `ZA_CORS` to the real origin. Never run the SQLite import tool against a production database.
+- Set `ZA_ENVIRONMENT`. Staging and production also need a managed key provider, which is not chosen or built yet, and never use local key files.
+- Keep `ZA_DEMO_MODE=0` (`app.migrate upgrade` refuses demo mode there) and set `ZA_CORS` to the real origin. Never run the SQLite import tool against a production database.
 
 See [docs/ci-cd.md](docs/ci-cd.md).

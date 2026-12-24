@@ -136,6 +136,8 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
               ("routers/catalog.py:ingest_source",)),
     LockClass("content.verify", ADVISORY, "Release verification records, per release and principal.",
               ("engines/release_verification.py:record",)),
+    LockClass("evidence-key", ADVISORY, "One provisioning of an installation key at a time (either key).",
+              ("key_provisioning.py:provision",)),
     # Raw advisory locks on fixed keys, outside the namespace. Recorded as they are; neither is moved here.
     LockClass("migration", ADVISORY_INT, "Schema migration and downgrade (app/migrate.py MIGRATION_LOCK).",
               ("migrate.py:upgrade", "migrate.py:downgrade"), key=724501),
@@ -228,6 +230,7 @@ _FIRST = {
     "idempotency": "engines/idempotency.py replay, engines/test_results.py record_test_run: taken before the action "
                    "reads anything, so a duplicate waits for the first (ZA-API-001 §08)",
     "migration": "app/migrate.py upgrade/downgrade: the first statement of the migration transaction",
+    "evidence-key": "app/key_provisioning.py provision: taken before the key, its record or what it protects is read",
     "account-bootstrap": "app/accounts.py bootstrap_accounts: taken before any account is read",
 }
 _ADMINS = ("routers/platform.py _lock_admins: 'takes this first, before any row lock' (a step-up guard's rows aside: "

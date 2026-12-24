@@ -3,9 +3,9 @@
 #   push to main -> CI succeeds -> verify-ci -> build-release -> staging (deploy + verify)
 #                -> production (manual approval on the `production` environment) -> deploy + verify
 #
-# CURRENT STATE: fails closed. No deployment target is defined in this repository ("DEPLOYMENT TARGET REQUIRED") and
-# there is no versioned migration system yet ("BLOCKED — VERSIONED MIGRATION SYSTEM REQUIRED"), so the environment
-# jobs stop at their first deployment step and nothing is deployed. See .github/workflows/deploy-environment.yml.
+# CURRENT STATE: fails closed. No deployment target is defined in this repository ("DEPLOYMENT TARGET REQUIRED"), so the
+# environment jobs stop at their first deployment step and nothing is deployed. See
+# .github/workflows/deploy-environment.yml.
 name: Deploy
 
 on:

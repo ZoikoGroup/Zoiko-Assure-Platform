@@ -251,6 +251,60 @@ def test_the_coverage_command_reports_the_snapshot_and_always_exits_zero(tmp_pat
     assert oc.SNAPSHOT.read_bytes() == raw, "the coverage report must never rewrite the snapshot"
 
 
+# ------------------------------------------------------------------------------------------------ changed types (DSA-11)
+def _changes(change) -> list[str]:
+    base = _doc()
+    new = copy.deepcopy(base)
+    change(new)
+    assert oc.compare(base, new) == ([], []), "a type change alone is neither breaking nor an addition"
+    return oc.type_changes(base, new)
+
+
+def _limit(d) -> dict:
+    return d["paths"]["/api/things"]["get"]["parameters"][0]
+
+
+@pytest.mark.parametrize("change, line", [
+    pytest.param(lambda d: _limit(d).update(schema={"type": "string"}),
+                 f"{GET} :: parameter query limit: integer -> string", id="parameter-type"),
+    pytest.param(lambda d: _limit(d).update(schema={"anyOf": [{"type": "integer"}, {"type": "null"}]}),
+                 f"{GET} :: parameter query limit: integer -> integer | null", id="made-nullable"),
+    pytest.param(lambda d: _limit(d).update(schema={}), f"{GET} :: parameter query limit: integer -> any", id="undeclared"),
+    pytest.param(lambda d: S(d, "ThingIn")["properties"].update(name={"type": "string", "format": "date-time"}),
+                 f"{POST} :: {BODY}.name: string -> string (date-time)", id="format"),
+    pytest.param(lambda d: S(d, "ThingIn")["properties"].update(name={"type": "string", "enum": ["B", "A"]}),
+                 f'{POST} :: {BODY}.name: string -> "A" | "B"', id="allowed-values"),
+    pytest.param(lambda d: S(d, "ThingIn")["properties"]["tags"]["items"]["properties"].update(label={"type": "integer"}),
+                 f"{POST} :: {BODY}.tags[].label: string -> integer", id="nested"),
+    pytest.param(lambda d: S(d, "ThingIn")["properties"].update(tags={"type": "array", "items": {
+        "type": "object", "properties": {"label": {"type": "string"}}, "additionalProperties": {"type": "integer"}}}),
+                 f"{POST} :: {BODY}.tags: array of object -> array of map of integer", id="array-items"),
+])
+def test_a_changed_type_is_listed_with_both_sides_and_judged_by_no_rule(change, line):
+    assert _changes(change) == [line]
+
+
+def test_the_same_types_written_another_way_are_not_a_change():
+    """A renamed model, an inlined one, and reordered alternatives and allowed values say the same thing."""
+    def rewrite(d):
+        d["components"]["schemas"]["Person"] = S(d, "Owner")
+        S(d, "ThingIn")["properties"]["owner"] = {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/Person"}]}
+        _limit(d)["schema"] = {"type": ["integer"]}
+    assert _changes(rewrite) == []
+
+
+def test_the_check_command_lists_type_changes_and_still_passes(tmp_path):
+    new = _doc()
+    _limit(new)["schema"] = {"type": "string"}
+    for name, doc in (("old.json", _doc()), ("new.json", new)):
+        (tmp_path / name).write_bytes(oc.render(doc))
+    run = subprocess.run([sys.executable, str(TOOL), "check", "--baseline", str(tmp_path / "old.json"), "--current",
+                          str(tmp_path / "new.json")], cwd=BACKEND, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert run.returncode == 0 and run.stdout.isascii(), run.stdout + run.stderr
+    assert "1 changed type(s) to review" in run.stdout and "PASS" in run.stdout
+    assert f"  changed   {GET} :: parameter query limit: integer -> string" in run.stdout
+
+
 # ------------------------------------------------------------------------------------------------ the real app
 @pytest.fixture(scope="module")
 def live() -> list[dict]:

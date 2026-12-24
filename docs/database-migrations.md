@@ -88,12 +88,17 @@ SQLite exists only for isolated test runs (`ZA_ALLOW_SQLITE=1`). There, start-up
 
 Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_ADMIN_URL` and `DATABASE_URL` from the environment or `backend/.env`. Output names `user@host:port/database` and never a password.
 
+`upgrade` needs `ZA_ENVIRONMENT` (`development`, `test`, `staging` or `production`) and changes nothing without it. In staging and production it also refuses `ZA_DEMO_MODE=1`, and a missing `ZA_DB_CONTEXT_KEY` or key file: it never generates a key there. If the database already holds another context key, it refuses before anything is changed ([Database context key](ci-cd.md#database-context-key)).
+
 | Command | Changes the database? | Purpose |
 |---|---|---|
 | `python -m app.migrate status` | No | Report the state. Exit 0 current, 1 work due, 2 refused |
 | `python -m app.migrate upgrade` | Yes | Validate, then migrate to head (or `--to REV`), in one transaction |
 | `python -m app.migrate check` | No | At head; no drift between `app/models.py` and the database (an autogenerate comparison); row-level security and a policy on every table carrying `tenant_id` (except `org_actor`, by design) |
+| `python -m app.migrate check-context-key` | No | Before a deployment's backup. Exit 0: the database holds the context key given here, or none yet; 2: another one; 1: could not be checked |
 | `python -m app.migrate downgrade REV --confirm` | Yes | **Disposable databases and rehearsals only.** 0002 → 0001 turns tenant isolation off. 0001 cannot be downgraded |
+| `python -m app.migrate provision-evidence-key --operator NAME`, `provision-signing-key --operator NAME` | Yes (one audit record) | Once per installation: create its evidence master key and its signing key. They never replace a key ([Keys of an installation](ci-cd.md#keys-of-an-installation)) |
+| the same two with `--check` | No | Report only. Exit 0: provisioned; 2: not; 1: could not be checked |
 | `python -m app.migrate fingerprint` | No | Print the normalised schema description (maintainers) |
 
 The plain `alembic` command remains available for authoring and read-only commands: `revision --autogenerate`, `check`, `history`, `heads`, `current`.
@@ -217,7 +222,7 @@ Never stamp the database, skip a revision or downgrade to get past a failure. A 
 
 ### A new, empty database
 
-Create the owner role and the database as in the README (step 2), then run `upgrade` and `check`. `upgrade` also creates the runtime role `assure_app` with the password in `DATABASE_URL`. Roles belong to the whole PostgreSQL server, so use the same `assure_app` password everywhere on one server.
+Create the owner role and the database as in the README (step 2), then run `upgrade` and `check`, and provision the two keys ([README](../README.md), step 4). `upgrade` also creates the runtime role `assure_app` with the password in `DATABASE_URL`. Roles belong to the whole PostgreSQL server, so use the same `assure_app` password everywhere on one server.
 
 ### Deployment
 
@@ -227,12 +232,15 @@ Create the owner role and the database as in the README (step 2), then run `upgr
 2. **Verify the release bundle** (checksums and commit).
 3. **Build the frontend.**
 4. **Prepare the migration tool** from the release bundle's own `backend-src.tar.gz` and dependency lock, never a fresh dependency resolution.
-5. **Back up the database before migrating.** Target-specific; fails closed until a hosting target exists (G-10). It must produce a restorable backup and record its identifier.
-6. **Apply approved database migrations.** Only this step receives the migration credential (`ZA_MIGRATION_DATABASE_URL` as `DATABASE_ADMIN_URL`). It also receives `ZA_DATABASE_URL`, so that it can provision and verify the runtime role. It runs:
+5. **Validate the environment and its key storage**, the CORS origins and the WebAuthn configuration, with the release's own checks.
+6. **Check the database context key**, read-only. If the database already holds another key, the deployment stops here.
+7. **Back up the database before migrating.** Target-specific; fails closed until a hosting target exists (G-10). It must produce a restorable backup and record its identifier.
+8. **Apply approved database migrations.** Only this step and the two key checks receive the migration credential (`ZA_MIGRATION_DATABASE_URL` as `DATABASE_ADMIN_URL`). It also receives `ZA_DATABASE_URL`, so that it can provision and verify the runtime role, and `ZA_DB_CONTEXT_KEY`, the API's own context key. It runs:
    - `status`: exit 2 stops the deployment, with nothing changed.
-   - `upgrade`: one transaction; a failure stops the deployment.
+   - `upgrade`: one transaction; a failure stops the deployment. It checks the context key again, under its lock.
    - `check`: read-only verification.
-7. **Deploy the backend**, then verify it. The API refuses to start unless the schema is at the release's head revision.
+9. **Check that the installation's keys are provisioned**, read-only. A missing key stops the deployment.
+10. **Deploy the backend**, then verify it. The API refuses to start unless the schema is at the release's head revision.
 
 There is no reset, `DROP`, test seed or Customer Zero seed anywhere in this path.
 
