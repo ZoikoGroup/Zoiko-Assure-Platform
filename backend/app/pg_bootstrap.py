@@ -10,11 +10,15 @@ credential cannot reach the owner, the migrator or any administrative role.
 """
 from __future__ import annotations
 
+import logging
+from contextlib import contextmanager
+
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
-from .db import ADMIN_DATABASE_URL, DATABASE_URL
+from . import environment
+from .db import ADMIN_DATABASE_URL, DATABASE_URL, _make_engine, describe_url
 
 RUNTIME_ROLE = "assure_app"  # the runtime login (DATABASE_URL); its privileges come from APP_RW_ROLE since 0007
 APP_RW_ROLE = "assure_app_rw"  # ZA-DAT-001 §13 "Approved DML under RLS; no BYPASSRLS; no DDL" (migration 0007)
@@ -28,11 +32,80 @@ class RuntimeRoleError(RuntimeError):
     """The runtime role cannot be put into, or is not in, its least-privilege state; start-up must stop."""
 
 
+class RuntimePasswordMismatch(RuntimeRoleError):
+    """DATABASE_URL does not sign in as the runtime role that is there; the role was left as it is."""
+
+
+class DifferentDatabaseError(RuntimeError):
+    """DATABASE_URL does not lead to the database that DATABASE_ADMIN_URL is about to change; nothing was changed."""
+
+
+# ---------------------------------------------------------------- which database DATABASE_URL leads to
+@contextmanager
+def _signed_in(url):
+    """A connection of its own, never one from a pool: whether `url` signs in now, configured as the API's are."""
+    engine = _make_engine(url.render_as_string(hide_password=False))
+    try:
+        with engine.connect() as conn:
+            yield conn
+    finally:
+        engine.dispose()
+
+
+def _reason(e: DBAPIError) -> str:
+    """The server's or the driver's own first line. Neither repeats a password."""
+    return (str(e.orig).strip().splitlines() or [type(e.orig).__name__])[0]
+
+
+def _identity(conn) -> tuple:
+    """Which database of which running server this is. Names, addresses and ports do not tell: one database has several,
+    and a restored copy keeps its name, its OID and even its server's system identifier. But a copy is served by a server
+    of its own, started at another time, and while a connection is open its server has not restarted."""
+    return tuple(conn.execute(text("SELECT pg_postmaster_start_time(), oid FROM pg_database "
+                                   "WHERE datname = current_database()")).one())
+
+
+def _address(url) -> tuple:
+    """Where the driver would connect, a `?host=` or `?port=` in the URL included."""
+    args = url.get_dialect()().create_connect_args(url)[1]
+    return str(args.get("host") or "").lower(), args.get("hostaddr"), str(args.get("port") or 5432)
+
+
+def refuse_other_database(conn) -> None:
+    """Raises DifferentDatabaseError unless DATABASE_URL leads to the very database `conn` (the migration role's
+    connection) is about to change. Read-only.
+
+    The runtime role signs in and the two answers are compared. Where it cannot (a new installation has no such role
+    yet, or it has another password), the migration role asks in its place, but only at the address it signs in to
+    anyway: its password goes nowhere else. If neither can tell, that is a refusal too."""
+    runtime, owner = make_url(DATABASE_URL), conn.engine.url
+    names = f"DATABASE_ADMIN_URL ({describe_url(owner)}) and DATABASE_URL ({describe_url(runtime)})"
+    urls = [runtime]
+    if _address(runtime) == _address(owner):
+        urls.append(runtime.set(username=owner.username, password=owner.password))
+    reasons = []
+    for url in urls:
+        try:
+            with _signed_in(url) as other:
+                same = _identity(other) == _identity(conn)
+        except DBAPIError as e:
+            reasons.append(_reason(e))
+            continue
+        if not same:
+            raise DifferentDatabaseError(f"{names} lead to different databases. Nothing was changed. Both must lead to "
+                                         "the one database this command is meant for.")
+        return
+    raise DifferentDatabaseError(f"whether {names} lead to the same database could not be established "
+                                 f"({'; '.join(reasons)}). Nothing was changed. Correct DATABASE_URL; before the runtime "
+                                 "role exists, write the same host and port in both.")
+
+
+# ---------------------------------------------------------------- the runtime role
 def _role_ddl(conn, statement: str, role: str) -> None:
     # The statement carries the password literal: run it without SQLAlchemy parameter parsing and never let the SQL
-    # text reach an exception message or traceback.
+    # text reach an exception message or traceback. The driver still reads % as a parameter: 100%s became 100$1.
     try:
-        conn.exec_driver_sql(statement)
+        conn.exec_driver_sql(statement.replace("%", "%%"))
     except DBAPIError as e:
         diag = getattr(e.orig, "diag", None)
         msg = diag.message_primary if diag else type(e.orig).__name__
@@ -73,15 +146,38 @@ def _assert_least_privilege(conn, role: str) -> None:
                                "Correct the role as a superuser; start-up never grants or tolerates these.")
 
 
+def _sign_in_problem(role: str, password: str) -> str | None:
+    """Why DATABASE_URL does not sign in as `role` with `password`, or None if it does. PostgreSQL shows nobody but a
+    superuser what a password is, so the only way to know is to use it."""
+    try:
+        with _signed_in(make_url(DATABASE_URL).set(username=role, password=password)):
+            return None
+    except DBAPIError as e:
+        return _reason(e)
+
+
 def _provision_runtime_role(conn, role: str, password: str) -> None:
+    """Create `role`, or make sure DATABASE_URL signs in as the one that is there. A role that it does sign in as is left
+    as it is. Otherwise development and test replace its password, with a warning, and any other environment refuses."""
     q = conn.dialect.identifier_preparer.quote(role)
     lit = "'" + password.replace("'", "''") + "'"
     if conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).scalar():
-        # Existing role: inspect first, then touch only LOGIN and PASSWORD, which a CREATEROLE owner holding ADMIN OPTION
-        # may change. Never re-state SUPERUSER/BYPASSRLS/REPLICATION/CREATEDB here: on PostgreSQL 16+ a non-superuser may
-        # not even mention an attribute it does not itself hold, even to switch it off.
+        # Existing role: inspect first, then touch at most LOGIN and PASSWORD, which a CREATEROLE owner holding ADMIN
+        # OPTION may change. Never re-state SUPERUSER/BYPASSRLS/REPLICATION/CREATEDB here: on PostgreSQL 16+ a
+        # non-superuser may not even mention an attribute it does not itself hold, even to switch it off.
         _assert_least_privilege(conn, role)
-        _role_ddl(conn, f"ALTER ROLE {q} WITH LOGIN PASSWORD {lit}", role)
+        if (problem := _sign_in_problem(role, password)) is not None:
+            if environment.deployed():
+                raise RuntimePasswordMismatch(
+                    f"DATABASE_URL does not sign in as the runtime role {role!r}, which exists already ({problem}). Nothing "
+                    "was changed. The role belongs to the whole PostgreSQL server: with another password, every API that "
+                    "uses the present one would be locked out, also one on another database of that server. Supply the "
+                    "password the role has; it is never replaced here.")
+            logging.getLogger(__name__).warning(
+                "The password of the runtime role %r will be replaced by the one in DATABASE_URL, which does not sign in "
+                "(%s). The role belongs to the whole PostgreSQL server: an API on any of its databases that still uses the "
+                "earlier password is locked out until it is given this one.", role, problem)
+            _role_ddl(conn, f"ALTER ROLE {q} WITH LOGIN PASSWORD {lit}", role)
     else:
         # Switching privileges OFF is permitted at CREATE time for any CREATEROLE role; only switching them on is not.
         _role_ddl(conn, f"CREATE ROLE {q} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "

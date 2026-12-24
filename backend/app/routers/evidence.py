@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
@@ -21,6 +22,7 @@ from ..models import (ApplicabilityEvaluation, AssuranceSnapshot, EvidenceArtifa
 from ..platform import audit, current_watermark, emit, ensure_utc, next_record_seq, to_dict
 from ..security import DOSSIER_READ, Ctx, authorize, entity_of
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 # Stage 4: how evidence and packages resolve to their legal entity, so entity-scoped roles reach their entity only.
 EVIDENCE = entity_of(EvidenceArtifact, "evidence_id", "evidence")
@@ -59,6 +61,19 @@ def list_evidence(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     return [_view(ctx.db, a, lcs[a.evidence_id], a.evidence_id in held, ipe_results) for a in arts]
 
 
+def record_refused_capture(ctx: Ctx, entity_id: str) -> None:
+    """Evidence refused because its key is unavailable (EvidenceKeyUnavailable), for the organisation's audit trail. The
+    refused request is rolled back first, so nothing it wrote is kept. If it cannot be recorded, the refusal stands."""
+    try:
+        ctx.db.rollback()
+        audit(ctx.db, action="evidence.capture_refused", object_type="LegalEntity", object_id=entity_id,
+              actor=ctx.actor, tenant_id=ctx.tenant, new="REFUSED", reason="EVIDENCE_KEY_UNAVAILABLE")
+        ctx.db.commit()
+    except Exception:  # noqa: BLE001 - recording must never turn a refusal into anything else
+        log.exception("could not record the refused evidence capture for entity %s", entity_id)
+        ctx.db.rollback()
+
+
 @router.post("/evidence/upload")
 async def upload(file: UploadFile = File(...), entity_id: str = Form(...), title: str = Form(...),
                  coverage_from: datetime = Form(...), coverage_to: datetime = Form(...), validity_days: int = Form(90),
@@ -69,13 +84,19 @@ async def upload(file: UploadFile = File(...), entity_id: str = Form(...), title
     content = await file.read()
     if len(content) > 25 * 1024 * 1024:
         raise HTTPException(413, "Payload too large")
-    art = evd.capture_evidence(ctx.db, tenant_id=ctx.tenant, entity_id=entity_id, content=content, title=title,
-                               content_type=file.content_type or "application/octet-stream", origin_class="HUMAN_UPLOAD",
-                               acquisition_method="FILE_UPLOAD", provenance_class="P4_MANUAL_UNATTESTED",
-                               coverage_from=coverage_from, coverage_to=coverage_to,
-                               valid_until=ensure_utc(coverage_to) + timedelta(days=validity_days), actor_id=ctx.actor.actor_id,
-                               data_classification=data_classification, source_system=f"upload:{file.filename}",
-                               idempotency_key=idempotency_key)
+    try:
+        art = evd.capture_evidence(ctx.db, tenant_id=ctx.tenant, entity_id=entity_id, content=content, title=title,
+                                   content_type=file.content_type or "application/octet-stream",
+                                   origin_class="HUMAN_UPLOAD",
+                                   acquisition_method="FILE_UPLOAD", provenance_class="P4_MANUAL_UNATTESTED",
+                                   coverage_from=coverage_from, coverage_to=coverage_to,
+                                   valid_until=ensure_utc(coverage_to) + timedelta(days=validity_days),
+                                   actor_id=ctx.actor.actor_id,
+                                   data_classification=data_classification, source_system=f"upload:{file.filename}",
+                                   idempotency_key=idempotency_key)
+    except evd.EvidenceKeyUnavailable:
+        record_refused_capture(ctx, entity_id)
+        raise
     ctx.db.commit()  # acknowledgement only after manifest + ledger commit (EVD-REQ-001)
     return {"evidence_id": art.evidence_id, "ledger_seq": art.ledger_seq, "acknowledged": True}
 
@@ -107,10 +128,28 @@ def get_evidence(evidence_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, e
     return d
 
 
+def _record_refused_download(ctx: Ctx, evidence_id: str, why: str) -> None:
+    """A download refused because the evidence could not be read intact, under a name of its own: `evidence.download`
+    records served downloads only (EVD-REQ-035, SEC-REQ-048). In the audit trail, not the evidence ledger, which does
+    not record reads (ZA-EVD-001 §15). If it cannot be recorded, the refusal still stands."""
+    try:
+        audit(ctx.db, action="evidence.download_refused", object_type="EvidenceArtifact", object_id=evidence_id,
+              actor=ctx.actor, tenant_id=ctx.tenant, new="REFUSED", reason=why)
+        ctx.db.commit()
+    except Exception:  # noqa: BLE001 - recording must never turn a refusal into anything else
+        log.exception("could not record the refused download of evidence %s", evidence_id)
+        ctx.db.rollback()
+
+
 @router.get("/evidence/{evidence_id}/download")
 def download(evidence_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, entity=EVIDENCE))):
     a = ctx.scoped(ctx.db.get(EvidenceArtifact, evidence_id), "evidence")  # authorised by the route guard
-    data = evd.read_payload(a)
+    try:
+        data = evd.read_payload(a)
+    except Exception as e:
+        if not (isinstance(e, HTTPException) and e.status_code == 410):  # lawfully erased: no integrity failure
+            _record_refused_download(ctx, evidence_id, evd.read_refusal(e))
+        raise
     from ..platform import audit
     audit(ctx.db, action="evidence.download", object_type="EvidenceArtifact", object_id=evidence_id, actor=ctx.actor,
           tenant_id=ctx.tenant)
@@ -330,7 +369,7 @@ def ledger(limit: int = 200, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     # The organisation's own 20 latest checkpoints only: not the cell's checkpoint history (security review L1).
     cps = [cp for cp, _ in evd.tenant_checkpoints(ctx.db, ctx.tenant)[:20]]
     return {"head": to_dict(head) if head else None, "events": [to_dict(e) for e in events],
-            "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.signer_key_id()}
+            "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.key_id_of(keys.held_public_key())}
 
 
 @router.post("/ledger/verify")
@@ -430,10 +469,15 @@ def download_package(package_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ
                     headers={"Content-Disposition": f'attachment; filename="zoiko-assure-package-{package_id}.zip"'})
 
 
+def _verification_key() -> bytes:
+    """The cell's public key as the verifier takes it. A missing key is an error: verifying never creates one."""
+    return keys.public_pem_of(keys.held_public_key()).encode()
+
+
 @router.post("/packages/{package_id}/verify")
 def verify_stored_package(package_id: str, ctx: Ctx = Depends(authorize("read", "verify", entity=PACKAGE))):  # read-only verification
     p = ctx.scoped(ctx.db.get(EvidencePackage, package_id), "package")
-    return _load_verifier().verify((evd.PACKAGE_DIR / p.file_ref).read_bytes(), keys.public_key_pem().encode())
+    return _load_verifier().verify((evd.PACKAGE_DIR / p.file_ref).read_bytes(), _verification_key())
 
 
 MULTIPART_OVERHEAD = 64 * 1024  # boundaries and part headers around the uploaded file
@@ -460,9 +504,10 @@ async def verify_upload(file: UploadFile = File(...)):
     finally:
         await file.close()
     # Hashing and decompression are CPU-bound: run them off the event loop so one upload cannot stall the API.
-    return await run_in_threadpool(verifier.verify, bytes(data), keys.public_key_pem().encode())
+    return await run_in_threadpool(verifier.verify, bytes(data), _verification_key())
 
 
 @router.get("/trust/public-key")
 def public_key():
-    return {"signer_key_id": keys.signer_key_id(), "public_key_pem": keys.public_key_pem()}
+    key = keys.held_public_key()
+    return {"signer_key_id": keys.key_id_of(key), "public_key_pem": keys.public_pem_of(key)}

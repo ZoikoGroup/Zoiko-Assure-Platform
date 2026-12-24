@@ -212,7 +212,7 @@ STABLE = {
     ("platform-accounts", "advisory", None), ("account-email", "advisory", None),
     ("webauthn-enrolment", "advisory", None), ("rule-scope", "advisory", None), ("obligation", "advisory", None),
     ("satisfaction-expression", "advisory", None), ("control-issue", "advisory", None),
-    ("source-snapshot", "advisory", None), ("content.verify", "advisory", None),
+    ("source-snapshot", "advisory", None), ("content.verify", "advisory", None), ("evidence-key", "advisory", None),
     ("migration", "advisory-int", 724501), ("account-bootstrap", "advisory-int", 724502),
     *((t, "row", None) for t in (
         "platform_record_sequence", "org_tenant", "org_actor", "auth_credential", "auth_webauthn_challenge",
@@ -291,6 +291,8 @@ def test_the_documented_orders_are_registered():
         ("auth_enrolment_code", "platform_record_sequence"),
         # app/engines/applicability.py lock_decisions
         ("rule-scope", "obligation", "platform_record_sequence"),
+        # app/key_provisioning.py provision
+        ("evidence-key", "platform_record_sequence"),
         # app/engines/catalog.py lock_release_content, verify, revise_provision, lock_source
         ("catalog_rule_draft", "catalog_obligation_definition", "catalog_requirement_version", "catalog_provision",
          "rule-scope"),

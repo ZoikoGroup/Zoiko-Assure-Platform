@@ -20,6 +20,8 @@ from .engines import evidence as evd
 from .engines import ipe as ipe_engine
 from .engines import keys, rules
 from .engines.facts import assert_fact
+from .key_provisioning import ensure as ensure_evidence_key
+from .key_provisioning import ensure_signing_key
 from .models import (Actor, AuthorityGrant, AIAssetVersion, Cell, Compensation, ConnectorDefinition,
                      ConnectorInstallation, ContentRelease, ControlDefinition, ControlImplementation, ControlTestPolicy,
                      ExceptionEvent, ExceptionRecord, ExtractionContractVersion, FactDefinition, FrameworkMapping,
@@ -104,6 +106,8 @@ class _Ctx:  # minimal ctx for engine attestation calls during seeding
 def seed_if_empty(db: Session) -> None:
     if db.execute(select(Tenant)).scalars().first():
         return
+    ensure_evidence_key(db, by="the demo fixture")  # the fixture captures evidence, and a capture never creates its key
+    ensure_signing_key(db, by="the demo fixture")  # nor does a signature: the fixture signs releases and a checkpoint
     seed(db)
 
 

@@ -18,6 +18,7 @@ const REGISTRATION = read("../../backend/app/registration.py");
 const STEP_UP = read("../../backend/app/step_up.py");
 const ENROLMENT = read("../../backend/app/enrolment.py");
 const PLATFORM = read("../../backend/app/routers/platform.py");
+const MFA_PAUSE = read("../../backend/app/mfa_pause.py");
 const IAM = read("../../backend/app/iam.py");
 const IDENTITY = read("../components/PlatformIdentity.tsx");
 const USERS = read("../components/PlatformUsers.tsx");
@@ -141,9 +142,13 @@ test("SAML and SCIM: no backend code implements either, and the page lists both 
 /* ------------------------------------------------------------------------------------------- MFA, security keys */
 test("MFA (backend): a security key at every sign-in, required of Super Admins only, with no password-only path", () => {
   assert.match(AUTH, /^MFA_PERMISSIONS = frozenset\(\{"manage_organisations"\}\)$/m);
-  const required = pyCode(pyFn(AUTH, "mfa_required"));
-  assert.match(required, /if actor\.tenant_id is not None or actor\.actor_type != "HUMAN":\n\s+return False/);
-  assert.match(required, /return any\(role_permissions\(a\.role_code\) & MFA_PERMISSIONS for a in active_assignments\(db, actor\)\)/);
+  // Whom it applies to (mfa_applies), and that nothing but the local-development pause (the next test) lifts it.
+  const applies = pyCode(pyFn(AUTH, "mfa_applies"));
+  assert.match(applies, /if actor\.tenant_id is not None or actor\.actor_type != "HUMAN":\n\s+return False/);
+  assert.match(applies, /return any\(role_permissions\(a\.role_code\) & MFA_PERMISSIONS for a in active_assignments\(db, actor\)\)/);
+  assert.equal(applies.match(/\breturn\b/g).length, 2, "no other way out");
+  assert.match(pyCode(pyFn(AUTH, "mfa_required")),
+    /-> bool:\n\s+if actor\.tenant_id is not None or actor\.actor_type != "HUMAN" or mfa_pause\.paused\(\):\n\s+return False\n\s+return mfa_applies\(db, actor\)\s*$/);
   // The only role conferring manage_organisations is SUPER_ADMIN: other Zoiko staff roles are not asked for a key.
   const from = SECURITY.indexOf("ROLE_PERMISSIONS: dict[str, set[str]] = {");
   assert.ok(from >= 0, "ROLE_PERMISSIONS is defined");
@@ -156,6 +161,24 @@ test("MFA (backend): a security key at every sign-in, required of Super Admins o
   }
   // Until confirmed with a key, a password-only session reaches nothing but the routes that set that up.
   assert.match(pyCode(SECURITY), /if sess\.step_up_at is None and route not in MFA_SETUP_ROUTES and mfa_required\(db, actor\):\n\s+raise HTTPException\(403, MFA_REQUIRED if active_key_count\(db, actor\.actor_id\)\n\s+else MFA_ENROLMENT_REQUIRED\)/);
+});
+
+test("MFA (backend): its pause is for one developer's own machine: the API refuses to start with it anywhere else", () => {
+  assert.match(MFA_PAUSE, /^FLAG = "ZA_DEV_PAUSE_SUPER_ADMIN_MFA"$/m);
+  assert.match(MFA_PAUSE, /^ENVIRONMENT = "development"/m);
+  const violation = pyCode(pyFn(MFA_PAUSE, "violation"));
+  ordered(violation, [
+    'if value in ("", "0"):\n        return None',  // off unless asked for
+    'if value != "1":\n        return f"Refusing to start:',
+    'stage = (env.get("ZA_ENVIRONMENT") or "").strip().lower()\n    if stage != ENVIRONMENT:\n        return (f"Refusing to start:',
+    'if not (rp_id == "localhost" or rp_id.endswith(".localhost")):\n        return (f"Refusing to start:',
+    "return None",
+  ], "violation");
+  assert.equal(violation.match(/return None/g).length, 2, "no other setting is accepted");
+  assert.match(pyCode(pyFn(MFA_PAUSE, "paused")), /return \(env\.get\(FLAG\) or ""\)\.strip\(\) == "1" and violation\(env\) is None\s*$/);
+  assert.match(pyCode(read("../../backend/app/main.py")), /^if _mfa_pause := mfa_pause\.violation\(\):\n\s+raise RuntimeError\(_mfa_pause\)$/m);
+  // It wraps the key routes' guards: the guard is applied first, and the pause can then only refuse.
+  assert.match(pyCode(pyFn(STEP_UP, "_unless_paused")), /def paused_guard\(ctx: Ctx = Depends\(guard\)\) -> Ctx:\n\s+if mfa_pause\.paused\(\):\n\s+raise HTTPException\(409, mfa_pause\.MFA_PAUSED\)\n\s+return ctx\n/);
 });
 
 test("MFA (backend): every Super Admin registry write needs its own security-key confirmation", () => {
@@ -175,12 +198,14 @@ test("MFA (backend): every Super Admin registry write needs its own security-key
 });
 
 test("security keys (backend): platform accounts only; the first key needs an operator's code; recovery is approved independently", () => {
-  assert.match(STEP_UP, /^PLATFORM_SELF = authenticated\(human=True, platform=True\)/m);
+  assert.match(STEP_UP, /^PLATFORM_SELF = _unless_paused\(authenticated\(human=True, platform=True\)\)$/m);
   for (const fn of ["registration_options", "register", "step_up_options", "step_up", "action_options", "key_revocation_options",
     "revoke_key", "request_recovery"]) {
     assert.match(STEP_UP, new RegExp(`^def ${fn}\\([^\\n]*ctx: Ctx = Depends\\(PLATFORM_SELF\\)\\)`, "m"), fn);
   }
-  assert.match(STEP_UP, /"available": ctx\.actor\.tenant_id is None and ctx\.actor\.actor_type == "HUMAN"/);
+  const status = pyCode(pyFn(STEP_UP, "step_up_status"));
+  assert.match(status, /\n    available = ctx\.actor\.tenant_id is None and ctx\.actor\.actor_type == "HUMAN"\n/);
+  assert.match(status, /return utc_instants\(\{"credentials": keys, \*\*out, "available": available\}\)/);
   // The first key: a code, and nothing else, authorises it.
   assert.match(pyFn(STEP_UP, "register"), /elif not existing:\n\s+raise _failed\(ctx, failed, "ENROLMENT_CODE_REQUIRED"/);
   const issuers = [...pyCode(STEP_UP).matchAll(/issue_code\([\s\S]*?purpose=(\w+)/g)].map((m) => m[1]);
@@ -188,7 +213,7 @@ test("security keys (backend): platform accounts only; the first key needs an op
   assert.deepEqual(callers("issue_code").sort(), ["enrolment.py", "step_up.py"], "no other module issues a code");
   assert.match(pyCode(ENROLMENT), /code, row = issue_code\(db, actor=actor, purpose=RECOVERY if a\.recovery else FIRST_KEY,/);
   // A recovery is decided by another Super Admin, never its requester (or by two operators in an emergency).
-  assert.match(STEP_UP, /^RECOVERY_APPROVER = authorize\("manage_organisations", human=True, platform=True\)/m);
+  assert.match(STEP_UP, /^RECOVERY_APPROVER = _unless_paused\(authorize\("manage_organisations", human=True, platform=True\)\)$/m);
   assert.match(STEP_UP, /raise ctx\.deny\("SELF_APPROVAL", "A recovery request is decided by someone other than its requester\."/);
   assert.match(ENROLMENT, /if len\(second\) < 2 or second\.casefold\(\) == issued_by\.casefold\(\) or len\(incident\) < 2:/);
 });
@@ -268,8 +293,12 @@ test("TENANT_OWNER removal (backend): Super Admin only, key-confirmed, with a re
   const revoke = pyCode(pyFn(PLATFORM, "revoke_org_admin"));
   assert.match(revoke, /ctx\.check\(REVOKE_ORG_ADMIN, params=\{"actor_id": principal_id\}\)/);
   assert.match(revoke, /if not 3 <= len\(reason\) <= 500:\n\s+raise HTTPException\(422, "A reason of 3 to 500 characters is required"\)/);
-  ordered(revoke, ["_keep_an_admin(db, t, p.actor_id)", "close_assignment(db, a, actor=ctx.actor, reason=reason",
-    "revoked = end_sessions(db, p.actor_id)"], "revoke_org_admin");
+  // The sessions end before the assignments close: the lock order of that person's own requests in flight (the backend's
+  // comment there). It is one transaction, committed by the route once both are done, so neither happens without the other.
+  ordered(revoke, ["_keep_an_admin(db, t, p.actor_id)", "revoked = end_sessions(db, p.actor_id)",
+    "for a in held:\n        close_assignment(db, a, actor=ctx.actor, reason=reason", '"sessions_revoked": revoked}'], "revoke_org_admin");
+  assert.doesNotMatch(revoke, /\bcommit\(/);
+  assert.match(pyCode(pyFn(PLATFORM, "revoke_organisation_admin")), /out = revoke_org_admin\(ctx, tenant_id, actor_id, body\.reason\)\n\s+ctx\.db\.commit\(\)\n/);
   const keep = pyCode(pyFn(PLATFORM, "_keep_an_admin"));
   assert.match(keep, /if t\.status != "ACTIVE":\n\s+return\n\s+if not _has_active_admin\(db, t\.tenant_id, leaving\):\n\s+raise HTTPException\(409, LAST_ADMIN\)/);
   assert.match(PLATFORM, /^LAST_ADMIN = \("An active organisation must keep at least one active Organisation Admin; appoint a replacement first"\)$/m);

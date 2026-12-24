@@ -66,11 +66,23 @@ def client():
         from app.migrate import provision_data, upgrade
         upgrade()
         provision_data()
+        _keys_for_a_reused_database()
     from app.main import app
     with TestClient(app) as c:
         _reset_test_credentials()
         yield c
     shutil.rmtree(_tmp, ignore_errors=True)
+
+
+def _keys_for_a_reused_database():
+    """A persistent PostgreSQL test database may hold evidence and signatures from an earlier session, whose keys went
+    with that session's temporary folder. Provisioning rightly refuses new ones there (app/key_provisioning.py), so this
+    session brings its own: the earlier evidence stays unreadable, as it was. On a new database both exist already."""
+    from app.engines import keys
+    if not keys.master_is_stored():
+        keys.create_master()
+    if not keys.signing_key_is_stored():
+        keys.create_signing_key()
 
 
 def _reset_test_credentials():

@@ -10,7 +10,7 @@ default is unchanged, and the ceremonies verify the same things. A configuration
 the step-up policy: first-key enrolment, recovery, independent approval, attestation and the window's length are
 open owner decisions.
 
-Only the standard library is imported, so the deployment check runs without a database or the API's settings.
+Only the standard library and app/environment.py are imported, so the deployment check runs without a database or the API's settings.
 """
 from __future__ import annotations
 
@@ -21,12 +21,11 @@ import sys
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
+from .environment import deployed
+
 DEFAULT_ORIGINS = "http://localhost:5173"  # the API's own ZA_CORS default (app/main.py)
 DEFAULT_RP_NAME = "Zoiko Assure"
 DEFAULT_STEP_UP_MAX_AGE = "300"
-# ZA_ENVIRONMENT values that keep the development defaults (unset counts as development, as for app/devmigrate.py's
-# and app/security.py's checks). Any other value is a deployed environment such as staging or production.
-DEVELOPMENT_ENVIRONMENTS = frozenset({"", "development", "test"})
 _LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 
 
@@ -57,11 +56,6 @@ def step_up_max_age_seconds(environ: Mapping[str, str] | None = None) -> int:
     if seconds is None or seconds < 1:
         raise ValueError(f"ZA_STEP_UP_MAX_AGE_SECONDS must be a whole number of seconds, 1 or more (it is {raw!r})")
     return seconds
-
-
-def deployed(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether ZA_ENVIRONMENT names a deployed environment (anything but unset, development or test)."""
-    return (_env(environ).get("ZA_ENVIRONMENT") or "").strip().lower() not in DEVELOPMENT_ENVIRONMENTS
 
 
 def _is_localhost(host: str) -> bool:
@@ -111,8 +105,8 @@ def problems(environ: Mapping[str, str] | None = None) -> list[str]:
     Everywhere: the step-up window is a whole number of seconds, 1 or more; an RP name that is set is not blank; an RP
     ID that is set is a lower-case domain name; ZA_WEBAUTHN_ORIGINS, when set, lists only origins that can use the RP
     ID; an RP ID set with the origins left to ZA_CORS needs at least one ZA_CORS origin that can use it.
-    In a deployed environment (see `deployed`): ZA_WEBAUTHN_RP_ID and ZA_WEBAUTHN_ORIGINS are both set, and the RP ID
-    is not localhost, so every origin is https. With neither variable set outside a deployed environment, the
+    In a deployed environment (app/environment.py `deployed`): ZA_WEBAUTHN_RP_ID and ZA_WEBAUTHN_ORIGINS are both set,
+    and the RP ID is not localhost, so every origin is https. With neither variable set outside a deployed environment, the
     development defaults derived from ZA_CORS are used unchecked, as before."""
     env = _env(environ)
     out: list[str] = []

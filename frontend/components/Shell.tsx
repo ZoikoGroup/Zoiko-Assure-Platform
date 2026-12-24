@@ -734,6 +734,7 @@ function ForcedPasswordChange() {
 function SignInKeyConfirmation() {
   const { me, reloadAccess, logout } = useAuth();
   const [busy, setBusy] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   return (
     <main className="flex min-h-screen items-center justify-center px-4">
       <div className="w-full max-w-md">
@@ -741,7 +742,10 @@ function SignInKeyConfirmation() {
         <div className="card space-y-3 p-5">
           <h1 className="text-base font-semibold text-slate-900">One more step, {shortName(me?.display_name)}</h1>
           <StepUpPanel onBusy={setBusy} onConfirmed={() => { void reloadAccess().catch(() => {}); }} />
-          <button type="button" className="btn-ghost w-full justify-center" disabled={busy} onClick={() => void logout()}>Sign out</button>
+          <button type="button" className="btn-ghost w-full justify-center" disabled={busy || leaving} aria-busy={leaving || undefined}
+            onClick={() => { setLeaving(true); void logout(); }}>
+            {leaving ? "Signing out…" : "Sign out"}
+          </button>
         </div>
       </div>
     </main>

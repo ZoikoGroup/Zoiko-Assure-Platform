@@ -2,14 +2,17 @@
 # Documented in docs/ci-cd.md.
 #
 # Order: validate configuration -> verify release bundle -> build frontend for this environment -> validate the
-# WebAuthn step-up configuration -> back up the database -> apply approved migrations -> deploy backend -> verify
-# backend -> deploy frontend -> verify frontend and frontend->backend -> record the result. Any failure stops the job
-# before the next step, so a release is never exposed after a failed backup, migration or health check.
+# environment and its key storage, the CORS origins and the WebAuthn step-up configuration -> check that the database
+# holds the context key supplied here, or none yet -> back up the database ->
+# apply approved migrations -> check that the installation's keys are there -> deploy backend -> verify backend -> deploy
+# frontend -> verify frontend and frontend->backend -> record the result. Any failure stops the job before the next step,
+# so a release is never exposed after a failed backup, migration or health check.
 #
 # Migrations run here, as their own step, with `python -m app.migrate` from the release bundle
 # (docs/database-migrations.md); the API never creates or alters its schema. Fails closed today: steps marked
 # DEPLOYMENT TARGET REQUIRED (including the pre-migration backup) exit 1 until a deployment target exists (G-10), so
-# no staging or production database is touched yet. Nothing in this workflow resets, drops or seeds a database.
+# no staging or production database is touched yet. Nothing in this workflow resets, drops or seeds a database, and
+# nothing in it creates a key: an operator provisions them, once (docs/ci-cd.md, "Keys of an installation").
 name: Deploy environment
 
 on:
@@ -50,6 +53,7 @@ jobs:
       ZA_CORS: ${{ vars.ZA_CORS }}
       ZA_CELL_ID: ${{ vars.ZA_CELL_ID }}
       ZA_DEMO_MODE: ${{ vars.ZA_DEMO_MODE }}
+      ZA_KEY_PROVIDER: ${{ vars.ZA_KEY_PROVIDER }}
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - name: Validate deployment configuration
@@ -58,8 +62,14 @@ jobs:
           # Presence only: the expressions evaluate to true/false and the secret values never enter this step.
           HAS_DATABASE_URL: ${{ secrets.ZA_DATABASE_URL != '' }}
           HAS_MIGRATION_DATABASE_URL: ${{ secrets.ZA_MIGRATION_DATABASE_URL != '' }}
+          HAS_DB_CONTEXT_KEY: ${{ secrets.ZA_DB_CONTEXT_KEY != '' }}
         run: |
           problems=()
+          # Any other name, `development` and `test` included, would deploy without the rules of a deployed environment.
+          case "$ZA_ENVIRONMENT" in
+            staging|production) ;;
+            *) problems+=("only staging and production are deployed (this is '$ZA_ENVIRONMENT')") ;;
+          esac
           if [ -z "$ZA_DEPLOY_TARGET" ]; then
             echo "::error title=DEPLOYMENT TARGET REQUIRED::No deployment target is defined for '$ZA_ENVIRONMENT'. Choose a hosting target, implement the deploy steps in .github/workflows/deploy-environment.yml and set the ZA_DEPLOY_TARGET environment variable (docs/ci-cd.md)."
             problems+=("deployment target")
@@ -74,10 +84,14 @@ jobs:
               problems+=("$v must not point at a local development address or port")
             fi
           done
-          [[ ",$ZA_CORS," == *",$ZA_FRONTEND_URL,"* ]] || problems+=("ZA_CORS must list ZA_FRONTEND_URL as an allowed origin")
+          # Presence only; what it may hold is checked by the release itself, below (Validate CORS origins).
+          [ -n "$ZA_CORS" ] || problems+=("ZA_CORS is required")
           [ -n "$ZA_CELL_ID" ] || problems+=("ZA_CELL_ID is required")
+          # Presence only; whether the release has that provider is checked by the release itself, below.
+          [ -n "$ZA_KEY_PROVIDER" ] || problems+=("ZA_KEY_PROVIDER is required: the managed key provider (none is chosen yet, docs/ci-cd.md)")
           [ "$HAS_DATABASE_URL" = "true" ] || problems+=("secret ZA_DATABASE_URL (runtime role assure_app) is missing")
           [ "$HAS_MIGRATION_DATABASE_URL" = "true" ] || problems+=("secret ZA_MIGRATION_DATABASE_URL (owner/migration role) is missing")
+          [ "$HAS_DB_CONTEXT_KEY" = "true" ] || problems+=("secret ZA_DB_CONTEXT_KEY (the key the API signs its database context with) is missing")
           if ((${#problems[@]})); then
             for p in "${problems[@]}"; do
               [ "$p" = "deployment target" ] || echo "::error title=Deployment configuration ($ZA_ENVIRONMENT)::$p"
@@ -135,6 +149,32 @@ jobs:
             -r "$RUNNER_TEMP/release/backend-requirements.lock.txt"
           "$RUNNER_TEMP/migrate-venv/bin/python" -m pip check
 
+      # The release's own check (app/environment.py), the one the API runs at start-up: which environment this is, and that
+      # its keys are with a managed provider this release has. Runs before the backup and the migrations, so a release
+      # that could not start here changes nothing. Fails today: no managed provider is chosen or built.
+      - name: Validate environment and key storage
+        id: key_storage
+        working-directory: ${{ runner.temp }}/backend-release/backend
+        run: |
+          if ! report=$("$RUNNER_TEMP/migrate-venv/bin/python" -m app.environment); then
+            echo "::error title=Environment and key storage ($ZA_ENVIRONMENT)::$report"
+            exit 1
+          fi
+          echo "$report"
+
+      # CTO directive R4: the release's own check (app/cors.py), the one the API runs at start-up, for this environment:
+      # exact https origins only, ZA_FRONTEND_URL among them. Runs before the backup and the migrations, so a
+      # configuration the API would refuse to start with changes nothing.
+      - name: Validate CORS origins
+        id: cors
+        working-directory: ${{ runner.temp }}/backend-release/backend
+        run: |
+          if ! report=$("$RUNNER_TEMP/migrate-venv/bin/python" -m app.cors --frontend-url "$ZA_FRONTEND_URL"); then
+            echo "::error title=CORS configuration ($ZA_ENVIRONMENT)::$report"
+            exit 1
+          fi
+          echo "$report"
+
       # SA5 BE-01: the release's own check (app/webauthn_config.py), the one the API runs at start-up, for this
       # environment. Deployed environments must set ZA_WEBAUTHN_RP_ID and ZA_WEBAUTHN_ORIGINS, and the frontend origin
       # must be one of the accepted origins (docs/ci-cd.md, "WebAuthn step-up configuration"). Runs before the backup
@@ -161,6 +201,25 @@ jobs:
           fi
           echo "$report"
 
+      # Read-only, and before the backup: the database holds the context key supplied here, or none yet (a new
+      # installation). Any other key would lock every user out of the API that is running, so the deployment stops here
+      # with nothing touched. `upgrade` checks the same again, under its lock. No step replaces the key: changing it on
+      # purpose needs a procedure of its own, which does not exist yet (docs/ci-cd.md, "Database context key").
+      - name: Check the database context key
+        id: context_key
+        working-directory: ${{ runner.temp }}/backend-release/backend
+        env:
+          DATABASE_ADMIN_URL: ${{ secrets.ZA_MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.ZA_DATABASE_URL }}
+          ZA_DB_CONTEXT_KEY: ${{ secrets.ZA_DB_CONTEXT_KEY }}
+          ZA_DATA_DIR: ${{ runner.temp }}/deployment-data
+          ZA_SKIP_DOTENV: "1"
+        run: |
+          "$RUNNER_TEMP/migrate-venv/bin/python" -m app.migrate check-context-key || {
+            echo "::error title=Database context key ($ZA_ENVIRONMENT)::check-context-key failed, see its output above. Nothing was backed up, migrated or deployed. The secret ZA_DB_CONTEXT_KEY must hold the key this installation's API uses; a deployment never replaces it (docs/ci-cd.md)."
+            exit 1
+          }
+
       - name: Back up the database before migrating
         id: backup
         run: |
@@ -175,10 +234,15 @@ jobs:
         id: migrate
         working-directory: ${{ runner.temp }}/backend-release/backend
         env:
-          # Only this step holds the owner/migration credential. The runtime URL is here so the tool can provision and
-          # verify the runtime role assure_app with its password. The tool prints user@host/database, never a password.
+          # Only this step and the key checks above and below hold the owner/migration credential. The runtime URL is
+          # here so the tool can provision and verify the runtime role assure_app with its password. The tool prints
+          # user@host/database, never a password.
           DATABASE_ADMIN_URL: ${{ secrets.ZA_MIGRATION_DATABASE_URL }}
           DATABASE_URL: ${{ secrets.ZA_DATABASE_URL }}
+          # The same key the API is given. The tool puts its verifier into a new database; without it, it refuses rather
+          # than make a key on this runner, and it refuses another key than the one the database holds.
+          ZA_DB_CONTEXT_KEY: ${{ secrets.ZA_DB_CONTEXT_KEY }}
+          ZA_DATA_DIR: ${{ runner.temp }}/deployment-data
           ZA_SKIP_DOTENV: "1"
         run: |
           py="$RUNNER_TEMP/migrate-venv/bin/python"
@@ -196,14 +260,45 @@ jobs:
           # 3. Read-only verification: head revision, no drift from the models, RLS on every tenant table.
           "$py" -m app.migrate check
 
+      # Read-only, and the release is not deployed without them: the evidence master key and the signing key exist, are
+      # on record and are this installation's own. On the first deployment to a new installation this stops here, until an
+      # operator has provisioned both; after that a missing key is a lost one, to be restored and never replaced
+      # (docs/ci-cd.md, "Keys of an installation"). Depends on the managed provider: it must be reachable from here, with
+      # access this workflow does not have yet, so until one is built the check above has already stopped the job.
+      - name: Check that the installation's keys are provisioned
+        id: keys
+        working-directory: ${{ runner.temp }}/backend-release/backend
+        env:
+          DATABASE_ADMIN_URL: ${{ secrets.ZA_MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.ZA_DATABASE_URL }}
+          ZA_DB_CONTEXT_KEY: ${{ secrets.ZA_DB_CONTEXT_KEY }}
+          ZA_DATA_DIR: ${{ runner.temp }}/deployment-data
+          ZA_SKIP_DOTENV: "1"
+        run: |
+          failed=0
+          for command in provision-evidence-key provision-signing-key; do
+            "$RUNNER_TEMP/migrate-venv/bin/python" -m app.migrate "$command" --check || {
+              failed=1
+              echo "::error title=Keys not ready ($ZA_ENVIRONMENT)::$command --check failed, see its output above. The deployment never creates or replaces a key: an authorised operator provisions a new installation's keys, and a lost key is restored (docs/ci-cd.md)."
+            }
+          done
+          # Nothing above may leave a key, or anything else, on this machine: it is not where the API keeps its data.
+          if [ -n "$(find "$ZA_DATA_DIR" -type f 2> /dev/null)" ]; then
+            failed=1
+            echo "::error title=Unexpected files ($ZA_ENVIRONMENT)::the migration or the key check created files on the runner; a key made here is lost with it."
+          fi
+          exit "$failed"
+
       - name: Deploy backend
         id: deploy_backend
         run: |
           # Target-specific. Deploy the backend from backend-src.tar.gz + backend-requirements.lock.txt in the
           # release bundle with: DATABASE_URL from secrets.ZA_DATABASE_URL (runtime role), ZA_CORS, ZA_CELL_ID,
-          # ZA_DEMO_MODE=0, ZA_ENVIRONMENT, the WebAuthn variables checked above (ZA_WEBAUTHN_RP_ID,
-          # ZA_WEBAUTHN_ORIGINS, and ZA_WEBAUTHN_RP_NAME / ZA_STEP_UP_MAX_AGE_SECONDS where set),
-          # persistent ZA_DATA_DIR storage, and without ZA_DEV_IDENTITY_HEADER. Deploy to an inactive
+          # ZA_DEMO_MODE=0, ZA_ENVIRONMENT and ZA_KEY_PROVIDER as checked above (the API does not start without
+          # them), ZA_DB_CONTEXT_KEY from secrets.ZA_DB_CONTEXT_KEY (the one the migration step used), the WebAuthn
+          # variables checked above (ZA_WEBAUTHN_RP_ID, ZA_WEBAUTHN_ORIGINS, and ZA_WEBAUTHN_RP_NAME /
+          # ZA_STEP_UP_MAX_AGE_SECONDS where set), persistent ZA_DATA_DIR storage, and without
+          # ZA_DEV_IDENTITY_HEADER. Deploy to an inactive
           # slot / new revision and keep it out of traffic until the verification below passes.
           # The API refuses to start unless the schema is at this release's head revision, and never changes it. It
           # still needs DATABASE_ADMIN_URL at start-up (read-only schema and role checks, one-time account bootstrap);
@@ -239,9 +334,13 @@ jobs:
         if: ${{ always() }}
         env:
           CONFIG: ${{ steps.config.outcome }}
+          KEY_STORAGE: ${{ steps.key_storage.outcome }}
+          CORS: ${{ steps.cors.outcome }}
           WEBAUTHN: ${{ steps.webauthn.outcome }}
+          CONTEXT_KEY: ${{ steps.context_key.outcome }}
           BACKUP: ${{ steps.backup.outcome }}
           MIGRATE: ${{ steps.migrate.outcome }}
+          KEYS: ${{ steps.keys.outcome }}
           DEPLOY_BACKEND: ${{ steps.deploy_backend.outcome }}
           VERIFY_BACKEND: ${{ steps.verify_backend.outcome }}
           DEPLOY_FRONTEND: ${{ steps.deploy_frontend.outcome }}
@@ -252,13 +351,15 @@ jobs:
           cp "$RUNNER_TEMP"/verify-*.json "$RUNNER_TEMP/record/" 2> /dev/null || true
           jq -n --arg env "$ZA_ENVIRONMENT" --arg sha "$RELEASE_SHA" --arg run "$GITHUB_RUN_ID" \
                 --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg status "$JOB_STATUS" \
-                --arg config "$CONFIG" --arg webauthn "$WEBAUTHN" --arg backup "$BACKUP" --arg migrate "$MIGRATE" \
+                --arg config "$CONFIG" --arg key_storage "$KEY_STORAGE" --arg cors "$CORS" --arg webauthn "$WEBAUTHN" \
+                --arg context_key "$CONTEXT_KEY" --arg backup "$BACKUP" --arg migrate "$MIGRATE" --arg keys "$KEYS" \
                 --arg deploy_backend "$DEPLOY_BACKEND" \
                 --arg verify_backend "$VERIFY_BACKEND" --arg deploy_frontend "$DEPLOY_FRONTEND" \
                 --arg verify_frontend "$VERIFY_FRONTEND" \
                 '{environment: $env, commit: $sha, deploy_run_id: $run, recorded_at: $at, result: $status,
-                  steps: {validate_configuration: $config, validate_webauthn: $webauthn, backup: $backup,
-                          migrations: $migrate,
+                  steps: {validate_configuration: $config, validate_key_storage: $key_storage, validate_cors: $cors,
+                          validate_webauthn: $webauthn, check_context_key: $context_key, backup: $backup,
+                          migrations: $migrate, keys_provisioned: $keys,
                           deploy_backend: $deploy_backend,
                           verify_backend: $verify_backend, deploy_frontend: $deploy_frontend,
                           verify_frontend: $verify_frontend}}' > "$RUNNER_TEMP/record/deployment.json"

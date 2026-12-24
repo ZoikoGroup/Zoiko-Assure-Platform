@@ -4,8 +4,8 @@ The model never touches data and never decides anything. It does two things only
   1. plan()    -> picks which of the fixed read tools to run (or replies directly to a greeting / "what can you do");
   2. compose() -> writes the answer from the records those tools returned to THIS caller.
 Everything it writes is verified before it is shown (every cited handle must be a record returned this turn, every number must
-occur in the data, no compliance conclusion). Any failure raises LLMError and the caller falls back to the deterministic
-template answer, so enabling the model can only change wording, never what the caller is allowed to see.
+occur in the data, no compliance conclusion, no favourable state the data does not record). Any failure raises LLMError and
+the caller falls back to the deterministic template answer, so enabling the model can only change wording, never what the caller is allowed to see.
 Records sent to the provider are exactly the ones the caller's own authorization already returned. Sending tenant data to an
 external provider is plan decision D-C1/D-C2: until that is approved this is for local/staging trial only."""
 from __future__ import annotations
@@ -84,7 +84,8 @@ def plan(text: str, history: list[dict], opener=urllib.request.urlopen) -> tuple
     reply = out.get("reply")
     if isinstance(reply, str) and not tools:
         reply = " ".join(reply.split())
-        if reply and len(reply) <= 700 and not re.search(r"\d|compliant|legal advice is", reply, re.I):
+        if reply and len(reply) <= 700 and not re.search(r"\d|compliant|legal advice is", reply, re.I) \
+                and not unsupported_state(reply, {}):   # no record was read, so no recorded state may be stated
             return [], reply
     return tools, None
 
@@ -154,6 +155,41 @@ COMPOSE_SYSTEM = (
 NUM = re.compile(r"(?<![\w.-])\d+(?![\w-])")
 CONCLUSION = re.compile(r"\b(?:is|are|be|being|remain|remains)\s+(?:fully\s+|currently\s+)?(?:non[- ]?compliant|compliant|in compliance|out of compliance)\b|\byou(?:'re| are)\s+(?:not\s+)?compliant", re.I)
 
+# Favourable states: the draft may state one only as DATA records it, so missing, unknown or unfavourable information is
+# never worded as a pass (CTO directive ZA-CTO-RESP-2026-12-22, P4). Refusing a true sentence is harmless: the template
+# answer is used instead.
+FAVOURABLE = re.compile(r"\b(proven|operating|effective|satisfied|passed|passing)\b|\b(?:is|are|as|all|remains?)\s+(?:all\s+|now\s+)?(current)\b", re.I)
+NEGATED = re.compile(r"\b(?:not|never|no|none|cannot|isn't|aren't)\b(?:\s+[\w*]+){0,2}\s+\**$", re.I)
+QUANTIFIED = re.compile(r"\b(?:all|every|each|everything|both|entire|whole|always)\b", re.I)
+
+
+def unsupported_state(body: str, data: dict) -> bool:
+    """Whether `body` states a favourable state that `data` (compact()) does not record: each such sentence must name a
+    record that has the state, or give the recorded count of it, and may not generalise ("all", "every")."""
+    records, facts = data.get("records") or [], data.get("facts") or {}
+    counts: dict[str, set[int]] = {}
+    for totals in (facts.get("obligation_totals"), facts.get("evidence_conditions")):
+        for state, n in (totals.items() if isinstance(totals, dict) else ()):
+            counts.setdefault(str(state).lower(), set()).add(n)
+    controls = [r for r in records if r.get("kind") == "control"]
+    if controls and len(controls) == facts.get("controls_in_scope"):   # the whole register was sent, so it can be counted
+        counts["operating"] = {sum(str(r.get("state")).lower() == "operating" for r in controls)}
+    titled = [(str(r["title"]).lower(), str(r.get("state") or r.get("condition")).lower()) for r in records if r.get("title")]
+    text = body.lower().replace("\u2019", "'")
+    for i, title in enumerate(sorted({t for t, _ in titled}, key=len, reverse=True)):   # a title's own words state nothing
+        text = text.replace(title, f"\x00{i}\x00")
+        titled = [(f"\x00{i}\x00" if t == title else t, s) for t, s in titled]
+    for sentence in re.split(r"[.;!?\n]", text):
+        for m in FAVOURABLE.finditer(sentence):
+            if NEGATED.search(sentence[:m.start()]):
+                continue
+            word = m.group(1) or m.group(2)
+            named = [s for t, s in titled if t in sentence]
+            stated = {int(n) for n in NUM.findall(re.sub(r"\x00\d+\x00", "", sentence))}
+            if QUANTIFIED.search(sentence) or not ((named and all(s == word for s in named)) or stated & counts.get(word, set())):
+                return True
+    return False
+
 
 def compose(text: str, history: list[dict], results: dict, opener=urllib.request.urlopen) -> tuple[str, list[A.Ref]]:
     data, refs = compact(results)
@@ -182,6 +218,8 @@ def compose(text: str, history: list[dict], results: dict, opener=urllib.request
         raise LLMError("stated a number that is not in the data")
     if CONCLUSION.search(body):
         raise LLMError("compliance conclusion")
+    if unsupported_state(body, data):
+        raise LLMError("stated a favourable state the data does not record")
     if "<" in body and re.search(r"<[a-zA-Z/]", body):
         raise LLMError("markup")
     return body, chosen

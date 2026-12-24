@@ -9,11 +9,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import struct
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -24,6 +27,7 @@ from ..models import (EvidenceArtifact, EvidenceLedgerEvent, EvidencePackage, Is
 from ..platform import canonical_json, emit, ensure_utc, lock_record_seq, next_record_seq, sha256_hex
 from . import keys
 
+log = logging.getLogger(__name__)
 OBJECT_DIR = DATA_DIR / "objects"
 WORM_DIR = DATA_DIR / "worm"
 PACKAGE_DIR = DATA_DIR / "packages"
@@ -70,6 +74,26 @@ def append_ledger_event(db: Session, *, tenant_id: str, evidence_id: str, event_
     return ev
 
 
+class EvidenceKeyUnavailable(HTTPException):
+    """Evidence cannot be captured without its key (ZA-EVD-001 §25: do not capture, fail explicitly). 503, as for every
+    temporary unavailability (ZA-API-001). The answer says neither which key nor why: that is in the server's log."""
+
+    def __init__(self):
+        super().__init__(503, {"error": "EVIDENCE_KEY_UNAVAILABLE",
+                               "message": "Evidence cannot be captured at the moment. Nothing was stored; try again "
+                                          "later or contact your administrator."})
+
+
+@contextmanager
+def _key_for_capture():
+    try:
+        yield
+    except (keys.KeyMaterialError, OSError) as e:  # an OSError's own message holds the path
+        log.error("evidence not captured, no usable key: %s", e if isinstance(e, keys.KeyMaterialError)
+                  else type(e).__name__)
+        raise EvidenceKeyUnavailable() from None
+
+
 def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: bytes, title: str, content_type: str,
                      origin_class: str, acquisition_method: str, provenance_class: str, coverage_from: datetime,
                      coverage_to: datetime, valid_until: datetime, actor_id: str, data_classification: str = "CUSTOMER_CONFIDENTIAL",
@@ -80,12 +104,15 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
     existing = db.execute(select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == tenant_id,
                                                          EvidenceArtifact.capture_key == capture_key)).scalars().first()
     if existing:
-        if existing.plaintext_hmac != keys.hmac_plaintext(tenant_id, content):
+        with _key_for_capture():
+            same = existing.plaintext_hmac == keys.hmac_plaintext(tenant_id, content)
+        if not same:
             raise HTTPException(409, "IDEMPOTENCY_CONFLICT: same capture key with different payload")
         return existing
     evidence_id = new_id()
-    plaintext_hmac = keys.hmac_plaintext(tenant_id, content)
-    ciphertext, wrapped = keys.encrypt_payload(tenant_id, evidence_id, content)
+    with _key_for_capture():
+        plaintext_hmac = keys.hmac_plaintext(tenant_id, content)
+        ciphertext, wrapped = keys.encrypt_payload(tenant_id, evidence_id, content)
     object_key = new_id().replace("-", "")  # opaque, non-PII object key
     path = OBJECT_DIR / f"{object_key}.bin"
     with open(path, "wb") as f:  # durable upload before manifest commit
@@ -184,9 +211,32 @@ def held_evidence_ids(db: Session, tenant_id: str) -> set[str]:
                                                               LegalHold.status == "ACTIVE")).scalars())
 
 
+def _key_opens_neighbours(db: Session, art: EvidenceArtifact) -> bool:
+    """Whether the key in use opens the evidence captured just before and just after this item. If it does and does not
+    open this item, the item's own stored key is probably damaged: worth an incident, but no proof, since this one item
+    may have been captured under another key. Only a key identifier stored with the evidence could tell. One neighbour is
+    not enough: a master key replaced between the two captures opens one side only."""
+    others = select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == art.tenant_id,
+                                            EvidenceArtifact.wrapped_dek.is_not(None))
+    for side in (others.where(EvidenceArtifact.ledger_seq < art.ledger_seq).order_by(EvidenceArtifact.ledger_seq.desc()),
+                 others.where(EvidenceArtifact.ledger_seq > art.ledger_seq).order_by(EvidenceArtifact.ledger_seq)):
+        other = db.execute(side.limit(1)).scalars().first()
+        if other is None:
+            return False
+        try:
+            keys.unwrap_dek(other.tenant_id, other.evidence_id, other.wrapped_dek)
+        except keys.KeyMismatchError:
+            return False
+    return True
+
+
 def verify_evidence(db: Session, art: EvidenceArtifact, actor_id: str) -> dict:
+    """Checks the stored payload and records the outcome. A key that is missing, unreadable or not the evidence's own is
+    no evidence damage (ZA-EVD-001 §25: fail explicitly): the check is refused with the key's error and nothing is
+    recorded, unless the stored object itself is missing or altered, or the item's stored key is not whole, which no key
+    is needed to see."""
     result = {"evidence_id": art.evidence_id, "checks": []}
-    ok = True
+    ok, why = True, ""
     if art.object_key is None or art.wrapped_dek is None:
         result["checks"].append({"check": "PAYLOAD", "result": "PAYLOAD_ERASED"})
         result["result"] = "PAYLOAD_NOT_AVAILABLE"
@@ -200,19 +250,31 @@ def verify_evidence(db: Session, art: EvidenceArtifact, actor_id: str) -> dict:
         d_ok = hashlib.sha256(ct).hexdigest() == art.ciphertext_digest
         result["checks"].append({"check": "CIPHERTEXT_DIGEST", "result": "VERIFIED" if d_ok else "FAILED"})
         try:
+            if len(art.wrapped_dek) != keys.WRAPPED_DEK_BYTES:
+                raise ValueError("the stored evidence key is not whole")
             pt = keys.decrypt_payload(art.tenant_id, art.evidence_id, ct, art.wrapped_dek)
             h_ok = keys.hmac_plaintext(art.tenant_id, pt, art.fingerprint_key_version) == art.plaintext_hmac
+        except (keys.KeyMaterialError, OSError) as e:
+            if isinstance(e, keys.KeyMismatchError) and _key_opens_neighbours(db, art):
+                h_ok = False  # it cannot be verified while its neighbours can: reported, with both possible causes
+                why = ": its stored key is damaged or it was captured under another key" if d_ok else ""
+            elif d_ok:
+                raise
+            else:
+                h_ok = None  # the object is damaged whatever the key; the fingerprint could not be checked
         except Exception:
             h_ok = False
-        result["checks"].append({"check": "PLAINTEXT_HMAC", "result": "VERIFIED" if h_ok else "FAILED"})
-        ok = ok and d_ok and h_ok
+        if h_ok is not None:
+            result["checks"].append({"check": "PLAINTEXT_HMAC", "result": "VERIFIED" if h_ok else "FAILED"})
+        ok = ok and d_ok and bool(h_ok)
     result["result"] = "VERIFIED" if ok else "FAILED"
     append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="VERIFIED",
                         actor_id=actor_id, body={"result": result["result"], "checks": result["checks"]})
     emit(db, event_type="evidence.verified", aggregate_type="EvidenceArtifact", aggregate_id=art.evidence_id,
          tenant_id=art.tenant_id, payload={"result": result["result"]})
     if not ok:
-        _integrity_incident(db, art.tenant_id, f"Evidence {art.evidence_id} integrity verification FAILED", art.evidence_id)
+        _integrity_incident(db, art.tenant_id, f"Evidence {art.evidence_id} integrity verification FAILED{why}",
+                            art.evidence_id)
     return result
 
 
@@ -224,6 +286,20 @@ def read_payload(art: EvidenceArtifact) -> bytes:
     if keys.hmac_plaintext(art.tenant_id, pt, art.fingerprint_key_version) != art.plaintext_hmac:
         raise HTTPException(500, "Integrity failure: plaintext HMAC mismatch")
     return pt
+
+
+def read_refusal(error: Exception) -> str:
+    """Why read_payload refused, for the audit trail: one of a few fixed texts, never the error's own message, which may
+    name a storage path. A key failure is not reported as damaged evidence (verify_evidence)."""
+    if isinstance(error, keys.KeyMaterialError):
+        return "the evidence key is missing or could not be used; the evidence was not checked"
+    if isinstance(error, FileNotFoundError):
+        return "the stored evidence is missing"
+    if isinstance(error, OSError):
+        return "the stored evidence or its key could not be read"
+    if isinstance(error, (InvalidTag, ValueError, HTTPException)):
+        return "the stored evidence does not match what was captured"
+    return "the evidence could not be read"
 
 
 def erase_payload(db: Session, art: EvidenceArtifact, actor_id: str, reason: str) -> None:
@@ -503,6 +579,14 @@ def discard_package_file(pkg: EvidencePackage) -> None:
     (PACKAGE_DIR / pkg.file_ref).unlink(missing_ok=True)
 
 
+def _held_key_id() -> str | None:
+    """The identifier of the signing key held here, or None if there is none (checking a package never creates one)."""
+    try:
+        return keys.key_id_of(keys.held_public_key())
+    except keys.MissingKeyError:
+        return None
+
+
 def stored_package_problems(pkg: EvidencePackage, data: bytes) -> list[str]:
     """Why the stored package file is not the package that was signed and recorded, or [] when it is (EVD-REQ-026: a
     package is immutable after signing).
@@ -529,7 +613,7 @@ def stored_package_problems(pkg: EvidencePackage, data: bytes) -> list[str]:
             problems.append(f"{len(changed)} member(s) missing or not matching their signed digest")
         if "SIGNATURE" not in names:
             problems.append("the package signature is missing")
-        elif pkg.signer_key_id == keys.signer_key_id() and not keys.verify(mbytes, z.read("SIGNATURE").decode().strip()):
+        elif pkg.signer_key_id == _held_key_id() and not keys.verify(mbytes, z.read("SIGNATURE").decode().strip()):
             problems.append("the package signature does not verify")
         return problems
     except (zipfile.BadZipFile, KeyError, ValueError, UnicodeDecodeError, OSError):

@@ -113,7 +113,7 @@ def test_the_api_refuses_to_start_with_the_pause_anywhere_but_local_development(
                   "ZA_WEBAUTHN_ORIGINS": "https://app.assure.example", "ZA_CORS": "https://app.assure.example"}
     for extra, message in (({**production, FLAG: "1"}, "allowed only when ZA_ENVIRONMENT is exactly 'development'"),
                            ({"ZA_ENVIRONMENT": "test", FLAG: "1"}, "(it is 'test')"),
-                           ({FLAG: "1"}, "(it is 'unset')"),
+                           ({FLAG: "1"}, "ZA_ENVIRONMENT is not set"),
                            ({**LOCAL, "ZA_CORS": "https://app.assure.example"}, "only on a local machine"),
                            ({**LOCAL, FLAG: "true"}, f"{FLAG} must be 0 or 1")):
         r = _start(**extra)

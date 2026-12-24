@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import logging
-import os
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import auth, federation, invitations, mfa_pause, registration, step_up, webauthn_config
+from . import auth, cors, environment, federation, invitations, mfa_pause, registration, step_up, webauthn_config
 from .copilot import router as copilot_router
 from .db import check_database
 from .limits import BodyLimit
@@ -23,6 +21,9 @@ from .codes import ClientSafeValueError
 # Roadmap 4d (I-08): the development identity header never runs outside an explicit development or test environment.
 if _dev_header := dev_header_violation():
     raise RuntimeError(_dev_header)
+# An installation says which environment it is; nothing is assumed for one that does not (app/environment.py).
+if _environment := environment.problem():
+    raise RuntimeError("Refusing to start: " + _environment)
 # SA5 BE-01: a WebAuthn relying party no browser can use, or a deployed environment left on the development defaults,
 # stops the API here (app/webauthn_config.py; docs/ci-cd.md, "WebAuthn step-up configuration").
 if _webauthn := webauthn_config.problems():
@@ -41,6 +42,10 @@ async def lifespan(_: FastAPI):
     from .db import IS_POSTGRES, Base, engine
     from .migrate import provision_data, require_current
     from .pg_bootstrap import verify_context_key, verify_runtime_role
+    # ZA-SEC-001 §14: a deployed environment without managed key storage stops here, before anything else is touched. It
+    # never runs on local key files (app/environment.py).
+    if _keys := environment.provider_problem():
+        raise RuntimeError("Refusing to start: key storage: " + _keys)
     # Start-up never creates or alters the schema (DAT-REQ-023) and holds no owner or migration credential (DAT-REQ-004,
     # DAT §13). `python -m app.migrate upgrade` migrates, provisions the runtime role and the context key, and creates
     # the bootstrap accounts and (ZA_DEMO_MODE=1) the demo fixture (docs/database-migrations.md). Here, read-only and as
@@ -84,8 +89,7 @@ app = FastAPI(lifespan=lifespan, title="Zoiko Assure API", version="1.0.0",
 # Body cap for the public package verifier, enforced as the upload streams in. Added before CORS so CORS stays the outer
 # layer and a 413 still carries CORS headers the browser can read.
 app.add_middleware(BodyLimit, paths={"/api/packages/verify-upload": evidence.verify_upload_body_limit})
-app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("ZA_CORS", "http://localhost:5173").split(","),
-                   allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+cors.install(app)  # exact ZA_CORS origins; anything else in it stops the API here (app/cors.py)
 
 ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
            integration.router, ai.router, dashboard.router, platform.router, platform_audit.router, iam_routes.router,

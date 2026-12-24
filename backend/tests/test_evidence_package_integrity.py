@@ -257,3 +257,126 @@ def test_a_successful_build_leaves_exactly_its_own_file(client):
     r = _create(client)
     assert r.status_code == 200, r.text
     assert _files() - files == {r.json()["file_ref"]}
+
+
+# ---------------------------------------------------------------- who is served, and what a refusal carries (directive P5)
+ZIP_MAGIC = b"PK"
+
+
+@pytest.fixture(scope="module")
+def outsider(client):
+    """An auditor of another organisation."""
+    import secrets
+    from conftest import add_principal
+    from app.db import AdminSession
+    from app.models import Tenant
+    tag = secrets.token_hex(4)
+    with AdminSession() as db:
+        db.add(Tenant(tenant_id=f"tenant-p5-{tag}", legal_name="P5 Probe Group", contracting_region="UK"))
+        db.flush()
+        add_principal(db, actor_id=f"p5-audit-{tag}", tenant_id=f"tenant-p5-{tag}", actor_type="HUMAN",
+                      display_name="P5 Auditor", roles=["INTERNAL_AUDIT"])
+        db.commit()
+    assert client.get("/api/packages", headers=H(f"p5-audit-{tag}")).status_code == 200  # it may read packages: its own
+    return f"p5-audit-{tag}"
+
+
+def _refused_without_bytes(r, status: int) -> None:
+    assert r.status_code == status, (r.status_code, r.text[:200])
+    assert r.headers["content-type"].startswith("application/json") and "detail" in r.json()
+    assert "content-disposition" not in r.headers and not r.content.startswith(ZIP_MAGIC)
+
+
+def test_only_an_authorised_reader_of_the_organisation_is_served(client, package, stored, outsider):
+    url = f"/api/packages/{package['package_id']}/download"
+    before = len(_audit("evidence_package.download", package["package_id"]))
+    _refused_without_bytes(client.get(url), 401)
+    _refused_without_bytes(client.get(url, headers={"Authorization": "Bearer not-a-session"}), 401)
+    _refused_without_bytes(client.get(url, headers=H("actor-content-analyst")), 403)  # platform staff
+    _refused_without_bytes(client.get(url, headers=H(outsider)), 404)                 # another organisation: as if absent
+    _refused_without_bytes(client.get("/api/packages/no-such-package/download", headers=H(AUDITOR)), 404)
+    assert len(_audit("evidence_package.download", package["package_id"])) == before  # nothing was served or examined
+
+
+def test_the_bytes_served_are_the_bytes_that_were_checked(client, package, stored, monkeypatch):
+    """The file is replaced the moment its check has passed: the answer is still the checked package."""
+    from app.engines import evidence as evd
+    path, original = stored
+    real = evd.stored_package_problems
+
+    def check_then_replace(pkg, data):
+        problems = real(pkg, data)
+        path.write_bytes(b"replaced after the check")
+        return problems
+    monkeypatch.setattr(evd, "stored_package_problems", check_then_replace)
+    r = client.get(f"/api/packages/{package['package_id']}/download", headers=H(AUDITOR))
+    assert r.status_code == 200 and r.content == original
+
+
+def test_the_package_is_checked_and_audited_before_anything_is_sent(client, package, stored, monkeypatch):
+    """No audit record, no download: a failing audit write ends in an error without package bytes."""
+    import app.platform as platform
+
+    def refuse(db, **kw):
+        raise RuntimeError("audit store unavailable")
+    monkeypatch.setattr(platform, "audit", refuse)
+    r = TestClient(client.app, raise_server_exceptions=False).get(
+        f"/api/packages/{package['package_id']}/download", headers=H(AUDITOR))
+    assert r.status_code == 500 and "content-disposition" not in r.headers and not r.content.startswith(ZIP_MAGIC)
+
+
+def test_downloads_are_attachments_under_a_server_made_name(client, package, stored):
+    r = client.get(f"/api/packages/{package['package_id']}/download", headers=H(AUDITOR))
+    assert r.headers["content-disposition"] == \
+        f'attachment; filename="zoiko-assure-package-{package["package_id"]}.zip"'
+    # An uploaded file keeps its own type, but neither its name nor its title reaches the header.
+    up = client.post("/api/evidence/upload", headers=H("actor-owner"),
+                     files={"file": ('a".html', b"<script>1</script>", "text/html")},
+                     data={"entity_id": "entity-eu", "title": 'x"; filename="evil.exe', "coverage_from": "2026-07-01T00:00:00Z",
+                           "coverage_to": "2026-08-01T00:00:00Z"})
+    assert up.status_code == 200, up.text
+    evidence_id = up.json()["evidence_id"]
+    r = client.get(f"/api/evidence/{evidence_id}/download", headers=H("actor-cco"))
+    assert r.status_code == 200 and r.content == b"<script>1</script>"
+    assert r.headers["content-type"].startswith("text/html")
+    assert r.headers["content-disposition"] == f'attachment; filename="{evidence_id}"'
+
+
+def test_a_damaged_evidence_payload_is_never_served(client, outsider):
+    from app.db import AdminSession
+    from app.engines.evidence import OBJECT_DIR
+    from app.models import EvidenceArtifact
+    up = client.post("/api/evidence/upload", headers=H("actor-owner"), files={"file": ("p.txt", b"P5-PLAINTEXT", "text/plain")},
+                     data={"entity_id": "entity-eu", "title": "P5 payload", "coverage_from": "2026-07-01T00:00:00Z",
+                           "coverage_to": "2026-08-01T00:00:00Z"})
+    evidence_id = up.json()["evidence_id"]
+    url = f"/api/evidence/{evidence_id}/download"
+    _refused_without_bytes(client.get(url), 401)
+    _refused_without_bytes(client.get(url, headers=H(outsider)), 404)
+    with AdminSession() as db:
+        path = OBJECT_DIR / f"{db.get(EvidenceArtifact, evidence_id).object_key}.bin"
+    original = path.read_bytes()
+    before = len(_audit("evidence.download", evidence_id))
+    try:
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 0xFF]))
+        r = TestClient(client.app, raise_server_exceptions=False).get(url, headers=H("actor-cco"))
+        assert r.status_code == 500 and b"P5-PLAINTEXT" not in r.content and "content-disposition" not in r.headers
+        assert len(_audit("evidence.download", evidence_id)) == before  # not recorded as a download
+    finally:
+        path.write_bytes(original)
+    assert client.get(url, headers=H("actor-cco")).content == b"P5-PLAINTEXT"
+
+
+def test_every_other_read_answers_json(client):
+    """The two downloads above are the only binary answers: every list and overview read answers application/json,
+    served or refused."""
+    from app.main import ROUTERS
+    from app.security import operations
+    reads = [o for o in operations(ROUTERS) if o.method == "GET" and "{" not in o.path and o.public is None
+             and not (o.requirement and o.requirement.platform)]
+    served = 0
+    for o in reads:
+        r = client.get(o.path, headers=H("actor-cco"))
+        assert r.headers["content-type"].startswith("application/json"), (o.path, r.status_code, r.headers["content-type"])
+        served += r.status_code == 200
+    assert served >= 20, served
