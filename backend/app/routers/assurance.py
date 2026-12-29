@@ -13,6 +13,7 @@ from .. import pagination
 from ..engines import assurance as asr
 from ..db import CELL_ID
 from ..engines import catalog, decision_history, governance, idempotency, satisfaction, selection, test_results
+from ..engines.current_assurance import current_assurance
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       Compensation, RuleVersion,
                       CompensationEvent, ControlDefinition, ControlEvaluation, ControlImplementation, ControlTestPolicy,
@@ -93,12 +94,6 @@ COMPENSATION = entity_of(Compensation, "comp_id", "compensation",
 EXCEPTION = entity_of(ExceptionRecord, "exception_id", "exception", entity=_exception_entity)
 
 
-# The register shows a snapshot without its segment trace and dependency manifest (read by the snapshot and dossier
-# views), so it never loads those two columns.
-_REGISTER_SNAPSHOT_COLUMNS = tuple(c for c in AssuranceSnapshot.__table__.columns
-                                   if c.key not in ("segments", "dependency_manifest"))
-
-
 # ------------------------------------------------------------------ list pagination (T2-13)
 # The 14 December 2026 backend plan, T2-13 (gap F-F06, "lists unpaginated"): "Add limit and cursor to assurance list
 # routes, default response unchanged"; acceptance "Stable paging under concurrent writes". The six assurance lists
@@ -118,9 +113,8 @@ _REGISTER_SNAPSHOT_COLUMNS = tuple(c for c in AssuranceSnapshot.__table__.column
 # workflow state an exception, compensation or issue is in now. Rows versioned in record time are the exception: an
 # obligation is listed as the revision current at the watermark (see _obligations_page). Page size: 50 by default, at
 # most 200, as on the other cursor-paginated reads (GET /catalog/requirements, /catalog/inbox, /audit-events).
-LIST_PAGE_DEFAULT, LIST_PAGE_MAX = 50, 200
-PageLimit = Annotated[int | None, Query(ge=1, le=LIST_PAGE_MAX)]
-PageCursor = Annotated[str | None, Query(min_length=1, max_length=2048)]
+LIST_PAGE_DEFAULT, LIST_PAGE_MAX = pagination.LIST_PAGE_DEFAULT, pagination.LIST_PAGE_MAX
+PageLimit, PageCursor = pagination.PageLimit, pagination.PageCursor
 
 
 def _paged(limit: int | None, cursor: str | None) -> bool:
@@ -223,8 +217,8 @@ def _obligations_page(ctx: Ctx, limit: int | None, cursor: str | None) -> dict:
 
 def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids, lineage_ids: list | None = None,
                     known_at: int | None = None) -> list[dict]:
-    """The register items of ``rows``: each obligation revision with its definition, subject, latest snapshot and
-    approved-exception count. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
+    """The register items of ``rows``: each obligation revision with its definition, subject, current assurance, last frozen
+    snapshot and approved-exception count. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
     subquery over the register's own predicate, or a page's IDs); ``lineage_ids``: the lineages whose snapshots and
     exceptions are read (None: the whole organisation's, as the default register reads them); ``known_at``: the
     watermark a page is pinned to, past which a revision's closing is not yet known."""
@@ -234,22 +228,17 @@ def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids,
         .where(ObligationDefinition.obligation_definition_id.in_(definition_ids)))}
     subjects = {s.subject_id: s for s in db.execute(select(Subject).where(
         Subject.subject_id.in_(subject_ids))).scalars()}
-    # Each lineage's latest snapshot in the order the per-row read used (created_at, then snapshot ID, both descending),
-    # and the approved exceptions per target, over the organisation's rows. Every lineage of the organisation has a
-    # current revision, so these are the register's rows; a row of another target is never looked up. Neither read is
-    # joined to the obligation table: a correlated join, planned before a bulk load is analysed, re-read the obligation
-    # rows once per snapshot or exception. Scoped to the caller's organisation in the query itself, as every other read
-    # here, not only by row-level security (which the SQLite runtime does not have). A page reads its own lineages'.
-    snapshot_scope = [AssuranceSnapshot.tenant_id == tenant]
+    # Each lineage's current assurance (engines/current_assurance.py: of the period containing today, as the dashboard and
+    # the dossier choose it), its last frozen snapshot of any period, and the approved exceptions per target, over the
+    # organisation's rows. Every lineage of the organisation has a current revision, so these are the register's rows; a
+    # row of another target is never looked up. Neither read is joined to the obligation table: a correlated join, planned
+    # before a bulk load is analysed, re-read the obligation rows once per snapshot or exception. Scoped to the caller's
+    # organisation in the query itself, as every other read here, not only by row-level security (which the SQLite
+    # runtime does not have). A page reads its own lineages'.
+    current = current_assurance(db, tenant, lineage_ids)
     exception_scope = [ExceptionRecord.tenant_id == tenant, ExceptionRecord.state == "APPROVED"]
     if lineage_ids is not None:
-        snapshot_scope.append(AssuranceSnapshot.obligation_lineage_id.in_(lineage_ids))
         exception_scope.append(ExceptionRecord.target_id.in_(lineage_ids))
-    ranked = (select(*_REGISTER_SNAPSHOT_COLUMNS, func.row_number().over(
-        partition_by=AssuranceSnapshot.obligation_lineage_id,
-        order_by=(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())).label("latest_rank"))
-        .where(*snapshot_scope).subquery())
-    latest = {r.obligation_lineage_id: r for r in db.execute(select(ranked).where(ranked.c.latest_rank == 1))}
     open_exceptions = dict(db.execute(
         select(ExceptionRecord.target_id, func.count()).where(*exception_scope)
         .group_by(ExceptionRecord.target_id)).all())
@@ -259,7 +248,7 @@ def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids,
         if known_at is not None and o.record_to_seq is not None and o.record_to_seq > known_at:
             d["record_to_seq"] = None  # closed after the page's watermark: not yet known at it
         od, subject, snap = (definitions.get(o.obligation_definition_id), subjects.get(o.subject_id),
-                             latest.get(o.lineage_id))
+                             current.last_frozen.get(o.lineage_id))
         # Referenced by ID only (no foreign key from tenant records to the catalogue): a definition or subject that
         # cannot be found is reported as missing, never a failure of the whole register. The definition's stored
         # coverage_mode, as the dossier's `definition` shows it (GLS-REQ-018: a MONITORING_ONLY / NOT_COVERED / RETIRED
@@ -269,10 +258,11 @@ def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids,
                            _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind",
                                     "coverage_mode"))
         d["subject"] = to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name")
-        # Serialised by to_dict from an unattached snapshot holding the register's columns, as the full row was.
-        d["latest_snapshot"] = ({k: v for k, v in to_dict(AssuranceSnapshot(**{
-            c.key: snap._mapping[c.key] for c in _REGISTER_SNAPSHOT_COLUMNS})).items()
-            if k not in ("segments", "dependency_manifest")} if snap else None)
+        # The last snapshot frozen, of whatever period, as it was frozen, without its segment trace and dependency manifest
+        # (the snapshot and dossier views show those). A record, not the obligation's status: that is current_assurance.
+        d["latest_snapshot"] = ({k: v for k, v in to_dict(snap).items()
+                                 if k not in ("segments", "dependency_manifest")} if snap else None)
+        d["current_assurance"] = current[o.lineage_id].view()
         d["open_exceptions"] = open_exceptions.get(o.lineage_id, 0)
         out.append(d)
     return out
@@ -378,6 +368,11 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
         "revisions": revisions,
         "expression_versions": [{**to_dict(e), "control_mappings": satisfaction.view(ctx.db, e)["control_mappings"]}
                                 for e in exprs], "controls": controls,
+        # The obligation's assurance now, as the register and the dashboard state it: of the period containing today, at the
+        # watermark this answer echoes. The snapshots below are its history, of every period and look-backs included, each
+        # with what it said when it was frozen. A historical read states no current assurance.
+        "current_assurance": (current_assurance(ctx.db, ctx.tenant, [lineage], explain=True, valid_at=now,
+                                                known_at=now_seq)[lineage].view() if as_of_record_seq is None else None),
         "snapshots": snapshots,
         "exceptions": [at_cutoff("exceptions", "exception_id", x) for x in exceptions],
         "compensations": [at_cutoff("compensations", "compensation_id", c) for c in compensations],
@@ -720,18 +715,20 @@ def reproduce(snapshot_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, enti
     state as recorded by that cutoff and decides due times at the snapshot's own evaluation instant (its stored
     created_at), so later events and the passage of time do not change the answer."""
     s = ctx.scoped(ctx.db.get(AssuranceSnapshot, snapshot_id), "snapshot")
+    # The snapshot pins the roll-up engine version it was computed with (ZA-TIM-001 §10 "evaluator / rollup versions";
+    # STA-REQ-032: engine/version changes need ADR, golden-vector regression and explicit snapshot versioning). It is
+    # rebuilt by that engine's rules when this runtime still holds them (codes.EARLIER_ROLLUP_ENGINES). When it does not,
+    # the rebuild is another engine's answer, reported as ENGINE_CHANGED and never as a reproduction (as applicability
+    # replay reports BUILD_CHANGED).
+    from .. import codes
+    held = s.rollup_engine_version in codes.EARLIER_ROLLUP_ENGINES
+    engine_matches = held or s.rollup_engine_version == codes.ROLLUP_ENGINE_VERSION
     r = asr.compute_snapshot(ctx.db, tenant_id=ctx.tenant, obligation_lineage_id=s.obligation_lineage_id,
                              period_from=s.period_from, period_to=s.period_to, record_cutoff_seq=s.record_cutoff_seq,
                              perspective=s.perspective, actor_id=ctx.actor.actor_id, persist=False,
-                             evaluated_at=s.created_at)
+                             evaluated_at=s.created_at, engine=s.rollup_engine_version if held else None)
     ctx.db.rollback()
     ok_digest = r["dependency_digest"] == s.dependency_digest
-    # The snapshot pins the roll-up engine version it was computed with (ZA-TIM-001 §10 "evaluator / rollup versions";
-    # STA-REQ-032: engine/version changes need ADR, golden-vector regression and explicit snapshot versioning). This
-    # runtime holds one engine; when it is not the recorded one, the rebuild is another engine's answer, so it is
-    # reported as ENGINE_CHANGED and never as a reproduction (as applicability replay reports BUILD_CHANGED).
-    from .. import codes
-    engine_matches = s.rollup_engine_version == codes.ROLLUP_ENGINE_VERSION
     same = ok_digest and r["state"] == s.state
     return utc_instants({"snapshot_id": snapshot_id, "original_state": s.state, "reproduced_state": r["state"],
             "dependency_digest_match": ok_digest, "reproducible": same and engine_matches,

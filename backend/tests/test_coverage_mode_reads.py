@@ -244,7 +244,7 @@ def test_the_field_is_additive_and_order_is_unchanged(world):
         (o["record_from_seq"], o["revision_id"]) for o in register)
     cols = {c.key for c in ObligationInstance.__table__.columns}
     for o in register:
-        assert set(o) == cols | {"definition", "subject", "latest_snapshot", "open_exceptions"}
+        assert set(o) == cols | {"definition", "subject", "latest_snapshot", "current_assurance", "open_exceptions"}
         assert set(o["definition"]) in ({"key", "title", "schedule_kind", "coverage_mode"},
                                         {"obligation_definition_id", "key", "title", "schedule_kind", "coverage_mode",
                                          "missing"})

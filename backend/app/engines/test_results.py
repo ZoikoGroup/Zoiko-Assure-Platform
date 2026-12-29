@@ -9,7 +9,9 @@ control or obligation state; ControlEvaluation derives it.
 Rules applied before anything is written:
   * result is one of PASS / FAIL / ERROR / INCONCLUSIVE / SKIPPED "only" (GLS §06; STA §01);
   * SKIPPED is "Not a pass. Allowed only with reason" (STA §04): a non-blank ``detail`` is required;
-  * the evaluated period is a non-empty half-open window (TIM §02);
+  * the evaluated period is a non-empty half-open window (TIM §02) that is over: it is the "Period the test result
+    assesses" (TIM §08), and nothing can have been assessed that has not happened yet. A result for next month used to
+    be accepted and made next month's control OPERATING;
   * the test definition, its policy and its control implementation belong to the caller's organisation;
   * evidence belongs to the same organisation AND the same legal entity as the control being tested: proof is not
     reused across entities unless a governed shared-evidence reference and policy permit it (TEN §14), which does not
@@ -21,6 +23,7 @@ Rules applied before anything is written:
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -33,6 +36,7 @@ from .locks import xact_lock
 
 RESULTS = ("PASS", "FAIL", "ERROR", "INCONCLUSIVE", "SKIPPED")
 OPERATION = "POST /test-runs"
+CLOCK_SKEW = timedelta(minutes=5)  # how far the submitting system's clock may be ahead of this one
 MAX_IDEMPOTENCY_KEY = 200  # platform_idempotency_record.idempotency_key is varchar(200); API-001 §08 allows 255
 
 
@@ -66,6 +70,10 @@ def _validate(db, tenant_id: str, body: dict):
         _refuse(422, "SKIPPED_REASON_REQUIRED", "A SKIPPED result needs a reason in detail (ZA-STA-001 §04).")
     if ensure_utc(body["window_to"]) <= ensure_utc(body["window_from"]):
         _refuse(422, "TEST_RUN_WINDOW_EMPTY", "window_to must be later than window_from")
+    latest = datetime.now(timezone.utc) + CLOCK_SKEW
+    for field in ("window_to", "occurred_at"):
+        if ensure_utc(body[field]) > latest:
+            _refuse(422, "TEST_RUN_IN_FUTURE", f"{field} is in the future: a result covers only what has already happened")
     ids = body.get("evidence_ids") or []
     if len(set(ids)) != len(ids):
         _refuse(422, "DUPLICATE_EVIDENCE", "an evidence reference is listed more than once")

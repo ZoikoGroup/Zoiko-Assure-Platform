@@ -15,6 +15,7 @@ import struct
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException
@@ -25,13 +26,15 @@ from ..db import CELL_ID, DATA_DIR
 from ..models import (EvidenceArtifact, EvidenceLedgerEvent, EvidencePackage, Issue, LedgerCheckpoint, LegalHold,
                       TenantLedgerHead, new_id, utcnow)
 from ..platform import canonical_json, emit, ensure_utc, lock_record_seq, next_record_seq, sha256_hex
-from . import keys
+from . import custody, keys
 
 log = logging.getLogger(__name__)
 OBJECT_DIR = DATA_DIR / "objects"
 WORM_DIR = DATA_DIR / "worm"
 PACKAGE_DIR = DATA_DIR / "packages"
-for _d in (OBJECT_DIR, WORM_DIR, PACKAGE_DIR):
+FOLDERS = (OBJECT_DIR, WORM_DIR, PACKAGE_DIR)
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # one evidence file (POST /evidence/upload)
+for _d in FOLDERS:
     _d.mkdir(parents=True, exist_ok=True)
 
 LEDGER_DOMAIN = b"ZOIKO-ASSURE-EVIDENCE-LEDGER-v1"
@@ -43,6 +46,20 @@ MERKLE_ALGORITHM = "SHA-256/binary/sorted-leaves/odd-carry-up/v1"
 def ledger_hash(tenant_id: str, seq: int, prev_hash: str, body: dict) -> str:
     return hashlib.sha256(LEDGER_DOMAIN + tenant_id.encode() + struct.pack(">Q", seq)
                           + bytes.fromhex(prev_hash) + canonical_json(body)).hexdigest()
+
+
+def event_holds(tenant_id: str, seq: int, prev_hash: str, e) -> bool:
+    """Whether a stored event is the one that was appended at `seq` after `prev_hash`. Its type, item and reason are also
+    columns of the row, which is what the API shows and the lifecycle is read from, and only the body is in the hash: a
+    column that was rewritten in the database used to pass every check (ZA-EVD-001 §05: the ledger detects "deletion,
+    insertion or modification of earlier events"). The body has named all three since the first event."""
+    body = e.canonical_event_body
+    try:
+        return (e.ledger_seq == seq and e.previous_event_hash == prev_hash and isinstance(body, dict)
+                and ledger_hash(tenant_id, seq, prev_hash, body) == e.event_hash
+                and all(canonical_json(getattr(e, k)) == canonical_json(body[k]) for k in ("event_type", "evidence_id", "reason")))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def append_ledger_event(db: Session, *, tenant_id: str, evidence_id: str, event_type: str, body: dict,
@@ -94,6 +111,22 @@ def _key_for_capture():
         raise EvidenceKeyUnavailable() from None
 
 
+def _already_captured(db: Session, tenant_id: str, capture_key: str, content: bytes, stated: dict) -> EvidenceArtifact | None:
+    """What an earlier, committed capture with this key made. ZA-EVD-001 §03 "Idempotency": a repeated request gets that
+    item; another request under the same key is a conflict, in whatever it differs. Only the file used to be compared, so
+    the same file sent for another entity or period was answered with the first item, as if it had been captured."""
+    art = db.execute(select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == tenant_id,
+                                                    EvidenceArtifact.capture_key == capture_key)).scalars().first()
+    if art is None:
+        return None
+    with _key_for_capture():
+        same = art.plaintext_hmac == keys.hmac_plaintext(tenant_id, content)
+    held = {k: getattr(art, k) for k in stated}
+    if not same or {k: ensure_utc(v) if isinstance(v, datetime) else v for k, v in held.items()} != stated:
+        raise HTTPException(409, "IDEMPOTENCY_CONFLICT: same capture key with different payload")
+    return art
+
+
 def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: bytes, title: str, content_type: str,
                      origin_class: str, acquisition_method: str, provenance_class: str, coverage_from: datetime,
                      coverage_to: datetime, valid_until: datetime, actor_id: str, data_classification: str = "CUSTOMER_CONFIDENTIAL",
@@ -101,13 +134,15 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
                      source_observed_at: datetime | None = None, source_checksum: str | None = None,
                      idempotency_key: str | None = None) -> EvidenceArtifact:
     capture_key = sha256_hex(f"{tenant_id}|{source_run_id or ''}|{idempotency_key or new_id()}")
-    existing = db.execute(select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == tenant_id,
-                                                         EvidenceArtifact.capture_key == capture_key)).scalars().first()
-    if existing:
-        with _key_for_capture():
-            same = existing.plaintext_hmac == keys.hmac_plaintext(tenant_id, content)
-        if not same:
-            raise HTTPException(409, "IDEMPOTENCY_CONFLICT: same capture key with different payload")
+    stated = {"entity_id": entity_id, "title": title, "content_type": content_type, "origin_class": origin_class,
+              "acquisition_method": acquisition_method, "provenance_class": provenance_class,
+              "data_classification": data_classification, "source_system": source_system,
+              "coverage_from": ensure_utc(coverage_from), "coverage_to": ensure_utc(coverage_to),
+              "valid_until": ensure_utc(valid_until), "source_observed_at": ensure_utc(source_observed_at),
+              "source_checksum": source_checksum}
+    with _key_for_capture():  # first: under another key even a repeated capture would look like a different payload
+        custody.require_own_master_key(db, tenant_id)
+    if existing := _already_captured(db, tenant_id, capture_key, content, stated):
         return existing
     evidence_id = new_id()
     with _key_for_capture():
@@ -120,17 +155,17 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
         f.flush()
         os.fsync(f.fileno())
     try:
+        lock_record_seq(db)  # of two copies of one request at the same moment, the second finds the first one's item here
+        if existing := _already_captured(db, tenant_id, capture_key, content, stated):
+            path.unlink(missing_ok=True)
+            return existing
         seq = next_record_seq(db)
         art = EvidenceArtifact(
-            evidence_id=evidence_id, tenant_id=tenant_id, entity_id=entity_id, home_cell=CELL_ID, capture_key=capture_key,
-            title=title, origin_class=origin_class, acquisition_method=acquisition_method, provenance_class=provenance_class,
-            source_system=source_system, source_run_id=source_run_id, coverage_from=ensure_utc(coverage_from),
-            coverage_to=ensure_utc(coverage_to), source_observed_at=ensure_utc(source_observed_at),
-            captured_at=utcnow(), valid_until=ensure_utc(valid_until), ledger_seq=0,
-            data_classification=data_classification, content_type=content_type, size_bytes=len(content),
+            evidence_id=evidence_id, tenant_id=tenant_id, home_cell=CELL_ID, capture_key=capture_key, **stated,
+            source_run_id=source_run_id, captured_at=utcnow(), ledger_seq=0, size_bytes=len(content),
             plaintext_hmac=plaintext_hmac, fingerprint_key_version=keys.FINGERPRINT_KEY_VERSION,
             ciphertext_digest=hashlib.sha256(ciphertext).hexdigest(), object_key=object_key, wrapped_dek=wrapped,
-            source_checksum=source_checksum, record_seq=seq, uploader_id=actor_id,
+            record_seq=seq, uploader_id=actor_id,
             review_status="PENDING_REVIEW" if origin_class == "HUMAN_UPLOAD" else None)
         db.add(art)
         db.flush()
@@ -154,17 +189,16 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
         raise
 
 
+# What an item's ledger events make of it. The later entry stands, whatever the order of the events: a successor named for
+# invalidated or erased evidence (EVD §13 "supersede/invalidate prior as appropriate") does not make the item usable
+# again, and nothing brings an erased payload back (EVD §14 "The current artifact projection is ERASED").
+_ENDINGS = {"SUPERSEDED": "SUPERSEDED", "INVALIDATED": "INVALIDATED", "PAYLOAD_ERASED": "ERASED"}
+
+
 def _fold_lifecycle(event_types) -> str:
-    """An artifact's lifecycle from its ledger event types in ledger order."""
-    state = "ACTIVE"
-    for t in event_types:
-        if t == "SUPERSEDED":
-            state = "SUPERSEDED"
-        elif t == "INVALIDATED":
-            state = "INVALIDATED"
-        elif t == "PAYLOAD_ERASED":
-            state = "ERASED"
-    return state
+    """An artifact's lifecycle from its ledger event types."""
+    seen = set(event_types)
+    return next((state for event, state in reversed(_ENDINGS.items()) if event in seen), "ACTIVE")
 
 
 def lifecycle(db: Session, art: EvidenceArtifact) -> str:
@@ -175,11 +209,12 @@ def lifecycle(db: Session, art: EvidenceArtifact) -> str:
 
 def lifecycles(db: Session, tenant_id: str, arts: list) -> dict[str, str]:
     """lifecycle() for a tenant's artifacts (or rows with their evidence_id) from one read of its ledger, for list
-    views (one query, not one per artifact)."""
+    views (one query, not one per artifact). For one page, only the events of its artifacts are read."""
     events: dict[str, list[str]] = {}
-    for evidence_id, event_type in db.execute(select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type)
-                                              .where(EvidenceLedgerEvent.tenant_id == tenant_id)
-                                              .order_by(EvidenceLedgerEvent.ledger_seq)):
+    q = select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type).where(EvidenceLedgerEvent.tenant_id == tenant_id)
+    if len(arts) <= 200:
+        q = q.where(EvidenceLedgerEvent.evidence_id.in_([a.evidence_id for a in arts]))
+    for evidence_id, event_type in db.execute(q.order_by(EvidenceLedgerEvent.ledger_seq)):
         events.setdefault(evidence_id, []).append(event_type)
     return {a.evidence_id: _fold_lifecycle(events.get(a.evidence_id, ())) for a in arts}
 
@@ -267,6 +302,11 @@ def verify_evidence(db: Session, art: EvidenceArtifact, actor_id: str) -> dict:
         if h_ok is not None:
             result["checks"].append({"check": "PLAINTEXT_HMAC", "result": "VERIFIED" if h_ok else "FAILED"})
         ok = ok and d_ok and bool(h_ok)
+    if not ok:  # erased since it was read here, its object is gone and nothing is damaged
+        lock_record_seq(db)
+        db.refresh(art)
+        if art.object_key is None or art.wrapped_dek is None:
+            return verify_evidence(db, art, actor_id)
     result["result"] = "VERIFIED" if ok else "FAILED"
     append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="VERIFIED",
                         actor_id=actor_id, body={"result": result["result"], "checks": result["checks"]})
@@ -302,21 +342,44 @@ def read_refusal(error: Exception) -> str:
     return "the evidence could not be read"
 
 
-def erase_payload(db: Session, art: EvidenceArtifact, actor_id: str, reason: str) -> None:
+def erase_payload(db: Session, art: EvidenceArtifact, actor_id: str, reason: str) -> Path | None:
+    """Records the destruction of the payload and destroys its key (EVD §14). Returns the stored object, which the caller
+    deletes with delete_object once the transaction is committed: deleted before, a failure would leave evidence
+    destroyed with nothing on record. None: the payload was erased already, and nothing is recorded a second time.
+
+    Holds are looked up under the record-sequence lock, which placing one takes too (governance.place_legal_hold): a hold
+    committed by then is seen, and one placed later finds the payload gone."""
+    lock_record_seq(db)
+    db.refresh(art)
+    if art.object_key is None and art.wrapped_dek is None:
+        return None
     if active_hold(db, art):
         raise HTTPException(409, "Legal hold active: payload destruction blocked (EVD-REQ-020)")
     append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="ERASE_REQUESTED",
                         actor_id=actor_id, reason=reason, body={})
-    if art.object_key:
-        (OBJECT_DIR / f"{art.object_key}.bin").unlink(missing_ok=True)
+    stored = OBJECT_DIR / f"{art.object_key}.bin" if art.object_key else None
     art.wrapped_dek = None  # active-store crypto-shred of the per-evidence DEK
     art.object_key = None
     append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="PAYLOAD_ERASED",
                         actor_id=actor_id, reason=reason,
-                        body={"destruction": "object versions deleted; wrapped DEK destroyed",
+                        body={"destruction": "wrapped DEK destroyed; stored object deleted once this is committed",
                               "backup_note": "Immutable backups expire per retention; restores replay erasure tombstones."})
     emit(db, event_type="evidence.erased", aggregate_type="EvidenceArtifact", aggregate_id=art.evidence_id,
          tenant_id=art.tenant_id, payload={"reason": reason})
+    return stored
+
+
+def delete_object(stored: Path | None) -> None:
+    """Deletes an erased payload's object, after the commit that records the erasure. If it cannot be deleted, what stays
+    is ciphertext whose key is destroyed: the erasure stands, and the log names the object for the operator
+    (`python -m app.recovery verify` lists such objects too)."""
+    if stored is None:
+        return
+    try:
+        stored.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("the object %s of an erased payload could not be deleted (%s); its key is destroyed", stored.name,
+                  type(e).__name__)
 
 
 # ---------------------------------------------------------------- chain verification
@@ -327,8 +390,7 @@ def verify_chain(db: Session, tenant_id: str) -> dict:
     prev = GENESIS_HASH
     first_fail = None
     for i, e in enumerate(events, start=1):
-        if e.ledger_seq != i or e.previous_event_hash != prev or \
-                ledger_hash(tenant_id, e.ledger_seq, prev, e.canonical_event_body) != e.event_hash:
+        if not event_holds(tenant_id, i, prev, e):
             first_fail = e.ledger_seq
             break
         prev = e.event_hash
@@ -439,7 +501,7 @@ def create_checkpoint(db: Session, *, tenant_id: str | None) -> LedgerCheckpoint
                 "leaf_count": len(leaves), "leaves": [l["leaf"] for l in leaves]}
     manifest_bytes = canonical_json(manifest)
     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
-    sig = keys.sign(manifest_bytes)
+    sig = custody.sign(db, manifest_bytes)
     tsa_url = os.environ.get("ZA_TSA_URL")
     tsa_status = "TSA_PENDING"
     tsa_note = ("No RFC 3161 TSA configured (ZA_TSA_URL). Root is cell-signed; external timestamp pending. "
@@ -475,12 +537,27 @@ def checkpoint_manifest(cp: LedgerCheckpoint) -> dict:
 # ---------------------------------------------------------------- packages
 def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: datetime, period_to: datetime,
                   evidence: list[EvidenceArtifact], snapshots: list[dict], evaluations: list[dict], ipe: list[dict],
-                  include_payloads: bool, actor_id: str, record_cutoff_seq: int) -> EvidencePackage:
+                  chains: list[dict],
+                  include_payloads: bool, actor_id: str, record_cutoff_seq: int,
+                  current_snapshots: frozenset[str] = frozenset()) -> EvidencePackage:
     """Signed, offline-verifiable assurance package (ZA-EVD-001 §17).
+
+    ``current_snapshots``: the IDs of the snapshots the caller found to be the obligation's current assurance
+    (assurance.not_current_because). The signed manifest presents every other one as historical.
+
+    The whole package is one state of the records. Evidence is erased, held, captured and recorded under the record
+    sequence, so the build takes it before it reads anything it states, and reads the evidence again once it holds it: a
+    payload erased by then is not included and is reported erased, and an erasure that comes later waits until the
+    package is recorded. A caller that selects the contents takes it before selecting them (create_package).
 
     Anchored by one of the organisation's own checkpoints (tenant_leaf), never by a cell checkpoint: the package's
     timestamp/checkpoint.json carries the signed checkpoint manifest, so it holds this organisation's leaf alone and a
     leaf count of 1, and no other organisation's leaf hash or activity count (security review L1)."""
+    # The record sequence, then the ledger head (engines/locks.py ORDER; EIP-01): create_checkpoint, verify_chain and
+    # append_ledger_event below write the head.
+    lock_record_seq(db)
+    for art in evidence:
+        db.refresh(art)
     cp = create_checkpoint(db, tenant_id=tenant_id)
     if cp is None:  # nothing new since the organisation's latest own checkpoint, which then anchors the package
         own = tenant_checkpoints(db, tenant_id)
@@ -497,13 +574,6 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
     members: dict[str, bytes] = {}
     verification = {"generated_at": utcnow(), "evidence": [], "redactions": [], "ledger": None,
                     "checkpoint": {"checkpoint_id": cp.checkpoint_id, "tsa_status": cp.tsa_status, "tsa_note": cp.tsa_note}}
-    # The record sequence, then the ledger head (engines/locks.py ORDER; EIP-01). verify_chain notes the verified head,
-    # an UPDATE that the next flush writes: append_ledger_event's lock_record_seq flushed it before taking the record
-    # sequence, so the build held the head while it waited for an upload that held the record sequence and waited for
-    # the head (40P01). Taken here rather than at the start, so the checkpoint and chain reads above do not hold the
-    # cell-wide row; create_checkpoint takes it itself (emit) before it writes a head. verify_chain reads the head
-    # after this lock: a ledger write that held the record sequence first has committed by then.
-    lock_record_seq(db)
     ledger_check = verify_chain(db, tenant_id)
     verification["ledger"] = ledger_check["result"]
     if ledger_check["result"] != "VERIFIED":
@@ -539,17 +609,24 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
     members["assurance/snapshots.json"] = canonical_json(snapshots)
     members["assurance/applicability-evaluations.json"] = canonical_json(evaluations)
     members["assurance/ipe-proof.json"] = canonical_json(ipe)
+    members["assurance/proof-chain.json"] = canonical_json(chains)  # one per snapshot (engines/proof_chain.py)
     members["signer-public-key.pem"] = keys.public_key_pem().encode()
     members["verification-report.json"] = canonical_json(verification)
+    # What each snapshot says, as of when, and whether that is the obligation's assurance now (since generator 1.2.0):
+    # the manifest's own record_cutoff_seq is the package's, not its snapshots' (EVD-REQ-027, TIM-REQ-006).
+    presented = [{**{k: s[k] for k in ("snapshot_id", "obligation_lineage_id", "perspective", "record_cutoff_seq", "state",
+                                       "snapshot_hash")},
+                  "presented_as": "CURRENT" if s["snapshot_id"] in current_snapshots else "HISTORICAL"} for s in snapshots]
     manifest = {"format": "ZA-EVD-PKG/1.0", "package_id": package_id, "tenant_id": tenant_id, "entity_id": entity_id,
                 "assurance_period": [ensure_utc(period_from), ensure_utc(period_to)], "record_cutoff_seq": record_cutoff_seq,
-                "generator_version": "za-package-generator:1.0.0", "created_at": utcnow(),
+                "generator_version": "za-package-generator:1.2.0", "created_at": utcnow(),
                 "dictionary_version": "ZA-GLS-001:1.0", "signer_key_id": keys.signer_key_id(),
                 "evidence_ids": [a.evidence_id for a in evidence], "snapshot_ids": [s["snapshot_id"] for s in snapshots],
+                "snapshots": presented,
                 "members": {p: hashlib.sha256(b).hexdigest() for p, b in sorted(members.items())},
                 "disclaimer": "Integrity/structural verification only; this package does not assert legal compliance."}
     mbytes = canonical_json(manifest)
-    sig = keys.sign(mbytes)
+    sig = custody.sign(db, mbytes)
     path = PACKAGE_DIR / f"{package_id}.zip"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -559,7 +636,8 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
             z.writestr(p, b)
     pkg = EvidencePackage(package_id=package_id, tenant_id=tenant_id, entity_id=entity_id, period_from=period_from,
                           period_to=period_to, record_cutoff_seq=record_cutoff_seq,
-                          scope={"evidence_ids": manifest["evidence_ids"], "snapshot_ids": manifest["snapshot_ids"]},
+                          scope={"evidence_ids": manifest["evidence_ids"], "snapshot_ids": manifest["snapshot_ids"],
+                                 "snapshots": presented},
                           manifest_hash=hashlib.sha256(mbytes).hexdigest(), signer_key_id=keys.signer_key_id(),
                           file_ref=path.name, verification_report=json.loads(canonical_json(verification)),
                           created_by=actor_id)

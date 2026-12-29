@@ -9,6 +9,7 @@ import {
 } from "@/lib/issues";
 import { A, Badge, Drawer, EmptyState, ErrorBox, FieldError, KV, LoadingSkeleton, Modal, Notice, ReasonField, toneOf, useAction } from "@/components/ui";
 import { codeLabel } from "@/lib/codes";
+import { notCurrentReason, type CurrentAssurance } from "@/lib/currentAssurance";
 
 /* The Findings & Actions issue lifecycle (WF-STA-04; ZA-STA-001 §17) against its backend routes:
    POST /issues/{id}/assign, /transition and /close, and GET /issues/{id}/events. What is offered comes from
@@ -310,11 +311,12 @@ export function VerifiedCloseDialog({ issue, version, name, onClose, onDone, onF
   const source = useApi<any>(snapshotKind ? `/snapshots/${issue.source_ref_id}` : `/control-evaluations/${issue.source_ref_id}`);
   const lineage: string | undefined = snapshotKind ? source.data?.obligation_lineage_id : undefined;
   const controlId: string | undefined = snapshotKind ? undefined : source.data?.evaluation?.control_implementation_id;
-  const dossier = useApi<{ snapshots: SnapshotRow[] }>(lineage ? `/obligations/${lineage}` : null, [version]);
+  const dossier = useApi<{ snapshots: SnapshotRow[]; current_assurance: CurrentAssurance | null }>(lineage ? `/obligations/${lineage}` : null, [version]);
   const control = useApi<{ evaluations: EvaluationRow[] }>(controlId ? `/controls/${controlId}` : null, [version]);
   const rows: (SnapshotRow | EvaluationRow)[] | undefined = snapshotKind ? dossier.data?.snapshots : control.data?.evaluations;
   const started = events.data ? remediationStartSeq(events.data) : null;
-  const split = rows && events.data ? partitionVerification(rows, kind, started) : null;
+  const split = rows && events.data ? partitionVerification(rows, kind, started,
+    (r) => ("snapshot_id" in r ? notCurrentReason(r, dossier.data?.current_assurance) : null)) : null;
   const rowId = (r: SnapshotRow | EvaluationRow) => ("snapshot_id" in r ? r.snapshot_id : r.evaluation_id);
 
   const [selected, setSelected] = useState("");
@@ -355,7 +357,7 @@ export function VerifiedCloseDialog({ issue, version, name, onClose, onDone, onF
             <legend className="label">Verifying {what} (required)</legend>
             <p id={`${id}-scope`} className="mb-2 text-xs text-slate-500">
               {snapshotKind ? "Snapshots of the obligation this issue was raised for" : "Stored evaluations of the control this issue was raised for (the 20 most recent)"};
-              {" "}remediation {started === null ? "has no recorded start" : <>started at record #{started}</>}. The server also checks that the {what} uses a test run or evidence recorded after that, and may still refuse it.
+              {" "}remediation {started === null ? "has no recorded start" : <>started at record #{started}</>}. The server also checks that the {what} uses a test run or evidence recorded after that, that its {snapshotKind ? "period" : "window"} reaches past the condition this issue was raised for and that no newer record has changed the result, and may still refuse it.
             </p>
             {split.eligible.length === 0 ? (
               <Notice tone="warn">No {what} can verify this closure yet, so closure is not available. {snapshotKind

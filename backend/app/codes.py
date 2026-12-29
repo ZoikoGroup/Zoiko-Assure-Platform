@@ -17,9 +17,14 @@ class ClientSafeValueError(ValueError):
 
 
 DICTIONARY_VERSION = "ZA-GLS-001:1.0"
-ROLLUP_ENGINE_VERSION = "ZA-STA-001:rollup-1.0"
+ROLLUP_ENGINE_VERSION = "ZA-STA-001:rollup-1.1"
 EVALUATOR_BUILD = "za-applicability-evaluator:1.0.0"
-CONTROL_EVALUATOR_VERSION = "ZA-STA-001:control-eval-1.0"
+CONTROL_EVALUATOR_VERSION = "ZA-STA-001:control-eval-1.1"
+# The earlier roll-up engines this runtime can still run, each with the control evaluator it used: a stored snapshot is
+# reproduced by the rules it was computed with (TIM-REQ-015), never by newer ones. What 1.1 changed (28 December 2026):
+#   * a closed obligation stays in the assurance of the periods in which it applied (assurance.applicable_ranges);
+#   * a test run proves its window only where its evidence covers it (assurance.evaluate_control).
+EARLIER_ROLLUP_ENGINES = {"ZA-STA-001:rollup-1.0": "ZA-STA-001:control-eval-1.0"}
 IPE_ENGINE_VERSION = "ZA-IPE-001:engine-1.0"
 RULE_SCHEMA_VERSION = "1.0"
 OPERATOR_SET_VERSION = "1.0"

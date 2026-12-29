@@ -22,6 +22,11 @@ applicability outcomes, UNCERTAIN counts) with no reference to the snapshot or e
 lineage's latest snapshot on created_at alone (physical row order on a tie), unlike the obligation register and the
 assurance engine (created_at, then snapshot ID). It now names, in `provenance`, exactly the records each figure used, with
 their own temporal coordinates, and says its perspective in as_of; every existing field is unchanged.
+
+Since then (H-A, tests/test_current_assurance.py) a snapshot that newer records have overtaken, or that is not intact,
+gives no state: it is counted NOT_CURRENT and not_current_because says why. The state shown is that of the period containing
+today (tests/test_current_period.py). The snapshots written here are of a period that does, are intact, and nothing newer
+is recorded about their obligations, so each states the current assurance.
 """
 from __future__ import annotations
 
@@ -404,7 +409,8 @@ TOP_LEVEL = {"as_of", "denominator_rule", "assurance_totals", "by_entity", "dete
              "obligation_occurrences", "evidence_conditions", "ledger", "open_issues", "connectors",
              "evidence_by_coverage_month", "test_runs_by_month", "applicability_outcomes", "obligations",
              "recent_events", "language_note"}  # the response before provenance was added
-OBLIGATION_FIELDS = {"lineage_id", "title", "key", "subject", "lifecycle", "state", "period", "period_split_pct"}
+OBLIGATION_FIELDS = {"lineage_id", "title", "key", "subject", "lifecycle", "status", "state", "period", "period_split_pct",
+                     "not_current_because"}
 
 
 def _body(t: dict, actor: str | None = None) -> dict:
@@ -436,18 +442,21 @@ def _obligation(t: dict, sid: str, eid: str, lifecycle: str = "ADOPTED") -> tupl
 
 def _snapshot(t: dict, eid: str, obligation: tuple[str, str], *, snapshot_id: str, state: str, created_at: datetime,
               cutoff: int, perspective: str = "RECONSTRUCTED_NOW", days: int = 90) -> dict:
-    """A frozen assurance snapshot of the obligation, written directly (the engine's columns, no segments)."""
+    """A frozen assurance snapshot of the obligation, written directly (the engine's columns and hashes, no segments)."""
     from app import codes
     from app.db import AdminSession
+    from app.engines.assurance import _snapshot_hash
     from app.models import AssuranceSnapshot
-    period = (NOW - timedelta(days=days), NOW)
+    from app.platform import digest
+    period = (NOW - timedelta(days=days), NOW + timedelta(days=2))  # it contains today
     with AdminSession() as db:
         db.add(AssuranceSnapshot(snapshot_id=snapshot_id, tenant_id=t["tenant"], entity_id=eid,
                                  obligation_lineage_id=obligation[0], obligation_revision_id=obligation[1],
                                  period_from=period[0], period_to=period[1], record_cutoff_seq=cutoff,
                                  perspective=perspective, expression_version_id="expr-probe",
                                  rollup_engine_version=codes.ROLLUP_ENGINE_VERSION, state=state, segments=[],
-                                 dependency_manifest={}, dependency_digest="0" * 64, snapshot_hash=secrets.token_hex(32),
+                                 dependency_manifest={}, dependency_digest=digest({}),
+                                 snapshot_hash=_snapshot_hash(state, [], digest({}), *period, cutoff),
                                  created_by=t["user"], created_at=created_at))
         db.commit()
     return {"snapshot_id": snapshot_id, "state": state, "record_cutoff_seq": cutoff, "perspective": perspective,
@@ -495,7 +504,7 @@ def test_snapshot_derived_states_name_the_snapshot_they_show(client, world):
     [entity] = [e for e in body["by_entity"] if e["entity_id"] == ex]
     assert entity["denominator"] == 2
     assert entity["assurance_counts"] == {"PROVEN": 1, "NOT_PROVEN": 0, "FAILING": 0, "REQUIRES_REVIEW": 0,
-                                          "NO_SNAPSHOT": 1}
+                                          "NOT_CURRENT": 0, "NO_SNAPSHOT": 1, "PERIOD_AMBIGUOUS": 0}
 
 
 def test_snapshots_created_at_one_instant_follow_the_registers_order(client, world):
@@ -624,7 +633,8 @@ def test_missing_provenance_is_empty_or_null_never_invented(client, world):
     x, ex = _subject(t, "pv-emp-x")
     obligation = _obligation(t, x, ex)
     assert _body(t)["provenance"]["assurance_states"] == [{"obligation_lineage_id": obligation[0], "entity_id": ex,
-                                                           "lifecycle": "ADOPTED", "state": None, "snapshot": None}]
+                                                           "lifecycle": "ADOPTED", "status": "NO_SNAPSHOT", "state": None,
+                                                           "not_current_because": None, "snapshot": None}]
 
 
 def test_provenance_never_crosses_organisations(client, world):

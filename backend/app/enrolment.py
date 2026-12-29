@@ -19,7 +19,9 @@ below is a named constant that a ratified decision changes, each pinned by a tes
 * Only the latest code of a principal and purpose works (A7 of the CTO response of 14 December 2026): issuing one
   supersedes every earlier unused one, in a transaction serialised on the principal's enrolment lock (issue_code).
 
-Operator command (run where the deployment runs migrations, with DATABASE_ADMIN_URL):
+Operator command. Run it where the deployment runs migrations, with the installation's own settings: DATABASE_ADMIN_URL,
+DATABASE_URL, ZA_ENVIRONMENT and its context key (ZA_DB_CONTEXT_KEY or ZA_DATA_DIR). Unless they all belong to the one
+installation, every subcommand refuses before it reads or changes anything (app/migrate.py refuse_wrong_installation):
 
     python -m app.enrolment issue --email ADDRESS --issued-by NAME --reason TEXT [--minutes N]
     python -m app.enrolment issue --email ADDRESS --recovery --issued-by NAME --second-operator NAME \\
@@ -247,12 +249,14 @@ def _main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
 
     from .db import AdminSession, admin_engine
+    from .migrate import OperationRefused, refuse_wrong_installation
     if admin_engine is None:  # no migration-role URL: say so instead of failing on an unbound session
         print("ERROR DATABASE_ADMIN_URL (the migration role) is not set. Run this command where migrations run, "
               "with DATABASE_ADMIN_URL in backend/.env or the environment.", file=sys.stderr)
         return 1
     try:
         with AdminSession() as db:
+            refuse_wrong_installation(db.connection())
             if a.cmd == "status":
                 rows = platform_accounts(db)
                 for x in rows:
@@ -283,9 +287,12 @@ def _main(argv: list[str] | None = None) -> int:
             code, row = issue_code(db, actor=actor, purpose=RECOVERY if a.recovery else FIRST_KEY,
                                    issued_by=issued_by, reason=a.reason, minutes=a.minutes, emergency=emergency)
             db.commit()
-    except EnrolmentError as e:
+    except (EnrolmentError, OperationRefused) as e:
         print(f"Refused: {e}", file=sys.stderr)
         return 2
+    except RuntimeError as e:
+        print(f"ERROR {e}", file=sys.stderr)
+        return 1
     print(f"{'Recovery' if a.recovery else 'First-key'} enrolment code for {actor.email} (code {row.code_id}):")
     print(f"\n    {display(code)}\n")
     print(f"Valid until {ensure_utc(row.expires_at).isoformat().replace('+00:00', 'Z')}, once, for this account only. "

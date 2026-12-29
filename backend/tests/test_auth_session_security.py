@@ -223,7 +223,7 @@ def test_outbox_returns_only_the_callers_own_events(client, accounts):
         own_ev = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="t2-outbox-probe",
                       tenant_id=TENANT, payload={"probe": "own"})
         db.commit()
-    rows = client.get("/api/outbox", params={"limit": 10000}, headers=H("actor-cco")).json()
+    rows = client.get("/api/outbox", params={"limit": 200}, headers=H("actor-cco")).json()
     ids = {e["event_id"] for e in rows}
     assert own_ev.event_id in ids
     assert platform_ev.event_id not in ids and other_ev.event_id not in ids

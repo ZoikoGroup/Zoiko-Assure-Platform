@@ -155,13 +155,17 @@ def hmac_plaintext(tenant_id: str, data: bytes, version: str = FINGERPRINT_KEY_V
     return hmac.new(tenant_fingerprint_key(tenant_id, version), data, hashlib.sha256).hexdigest()
 
 
-def encrypt_payload(tenant_id: str, evidence_id: str, plaintext: bytes) -> tuple[bytes, bytes]:
-    """Envelope encryption with a unique per-evidence DEK and bound associated data.
-
-    New evidence is protected only by a key that is still stored: this process keeps the key in memory, and evidence
-    captured after its file was lost or changed could not be read after a restart."""
+def require_stored_master() -> None:
+    """Raises unless the master key this process works with is still the stored one. This process keeps the key in memory,
+    and evidence captured after its file was lost or changed could not be read after a restart."""
     if not hmac.compare_digest(_stored_master(), _master()):
         raise KeyMaterialError("master.key is not the key this process started with")
+
+
+def encrypt_payload(tenant_id: str, evidence_id: str, plaintext: bytes) -> tuple[bytes, bytes]:
+    """Envelope encryption with a unique per-evidence DEK and bound associated data. New evidence is protected only by a
+    key that is still stored (`require_stored_master`)."""
+    require_stored_master()
     dek = AESGCM.generate_key(bit_length=256)
     aad = f"{tenant_id}|{evidence_id}|enc-v1".encode()
     nonce = os.urandom(12)
@@ -270,15 +274,27 @@ def verify_with(pub: Ed25519PublicKey, data: bytes, signature: bytes) -> bool:
         return False
 
 
-def sign(data: bytes) -> str:
-    """Sign with the installation's key, never a new one (app/key_provisioning.py creates it).
-
-    Only while that key is still stored: this process keeps it in memory, and what it signed after its file was lost or
-    changed would name a key that nobody holds after a restart."""
+def stored_signing_key() -> Ed25519PrivateKey:
+    """The key this process signs with; raises unless it is still the stored one. This process keeps it in memory, and what
+    it signed after its file was lost or changed would name a key that nobody holds after a restart."""
     key = signing_key()
     if key_id_of(_stored_signing_key().public_key()) != key_id_of(key.public_key()):
         raise KeyMaterialError(f"{SIGNING_KEY_FILE.name} is not the key this process started with")
-    return key.sign(data).hex()
+    return key
+
+
+def sign(data: bytes) -> str:
+    """Sign with the installation's key, never a new one (app/key_provisioning.py creates it), and only while that key is
+    still stored."""
+    return stored_signing_key().sign(data).hex()
+
+
+def readable_by_others() -> list[str]:
+    """The key files that other accounts of this machine may read or change (POSIX; Windows keeps no such mode bits). They
+    are created 0600, and a copy or a restore can lose that. Read-only: a mode is reported, never changed."""
+    if os.name != "posix":
+        return []
+    return [p.name for p in (KEY_DIR / "master.key", SIGNING_KEY_FILE) if p.exists() and p.stat().st_mode & 0o077]
 
 
 def verify(data: bytes, signature_hex: str, public_pem: str | None = None) -> bool:

@@ -64,6 +64,8 @@ def org(client):
     from app.db import CELL_ID, AdminSession
     from app.models import LegalEntity, Subject, Tenant
     with AdminSession() as db:
+        if db.get(Tenant, TA):  # test_compensation_separation_of_duties.py uses the same organisation
+            return True
         for tid, eid, sid in ((TA, ENT, SUBJ), (TB, ENT_B, SUBJ_B)):
             db.add(Tenant(tenant_id=tid, legal_name=f"{tid} Group", contracting_region="EU"))
             db.flush()

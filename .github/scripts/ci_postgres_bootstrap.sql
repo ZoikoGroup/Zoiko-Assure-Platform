@@ -19,5 +19,11 @@ CREATE ROLE assure WITH LOGIN NOSUPERUSER NOCREATEDB CREATEROLE NOREPLICATION NO
 -- avoid any reset (no DROP anywhere in CI):
 --   assure_test_rls  the dedicated, fail-fast run of tests/test_rls.py
 --   assure_test      the full backend suite (which runs the RLS proofs again)
+--
+-- Each is recorded as a test database the moment it is made, by the superuser this runs as: the suite refuses every other
+-- database, and its own role can neither write nor change this (backend/tests/database_guard.py). A database that is
+-- there already is never marked: CREATE DATABASE fails on it, and nothing after a failure runs (ON_ERROR_STOP).
 CREATE DATABASE assure_test_rls OWNER assure;
+ALTER DATABASE assure_test_rls SET zoiko_assure.environment = 'test';
 CREATE DATABASE assure_test OWNER assure;
+ALTER DATABASE assure_test SET zoiko_assure.environment = 'test';

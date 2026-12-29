@@ -1,0 +1,248 @@
+# Zoiko Assure on one machine, for development (docs/docker.md). Settings and passwords come from .env next to this file
+# (template: .env.example); nothing starts without the three database passwords.
+#
+#   docker compose build
+#   docker compose run --rm operator app.migrate upgrade     first time, and after a pull that adds a migration
+#   docker compose up -d --wait
+#
+# NOT for staging or production. ZA_ENVIRONMENT is fixed to development below, because the keys are local files here, and
+# a deployed environment needs a managed key provider that does not exist yet (docs/ci-cd.md, "Current deployment
+# blockers"). The images hold no environment, so a deployment can use them with its own configuration.
+#
+# The addresses of the databases are written out below and never taken from the environment: this stack cannot be pointed
+# at the PostgreSQL on 127.0.0.1:5433, or at any other server, by a setting left in a shell or an .env file.
+name: zoiko-assure
+
+x-hardening: &hardening
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  # A start-up that is refused (wrong key, schema or environment) is refused again: stop after five attempts.
+  restart: on-failure:5
+
+x-backend-image: &backend-image
+  image: zoiko-assure-backend:${ZA_IMAGE_TAG:-local}
+  build: ./backend
+
+# What the API and the operator commands must agree on: which installation this is.
+x-installation: &installation
+  ZA_ENVIRONMENT: development
+  DATABASE_URL: postgresql+psycopg://assure_app:${ZA_DB_APP_PASSWORD:?set it in .env, see .env.example}@postgres:5432/assure_docker
+  ZA_CELL_ID:                 # a setting without a value is passed on if .env has it, and is not set at all otherwise
+  ZA_DB_CONTEXT_KEY:
+  ZA_DEMO_MODE: ${ZA_DEMO_MODE:-0}
+
+services:
+  postgres:
+    image: postgres:17
+    user: postgres
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: on-failure:5
+    environment:              # both are used only while the data volume is new
+      POSTGRES_PASSWORD: ${ZA_DB_SUPERUSER_PASSWORD:?set it in .env, see .env.example}
+      ZA_DB_OWNER_PASSWORD: ${ZA_DB_OWNER_PASSWORD:?set it in .env, see .env.example}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [data]          # no port is published: use `docker compose exec postgres psql -U postgres assure_docker`
+    healthcheck:              # over TCP, which is closed during the set-up, and only with the record init.sql writes last
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 && psql -XqtA -U postgres -d assure_docker -c 'SHOW zoiko_assure.environment' | grep -qx development"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+      start_interval: 1s
+    stop_grace_period: 1m
+
+  # Commands that change the installation, each run on purpose and once: `docker compose run --rm operator app.migrate ...`
+  # or `... operator app.enrolment ...`. Only this container is given the owner credential (DAT-REQ-004). `up` never
+  # starts it, so nothing is migrated, and no key is created, by starting the stack.
+  operator:
+    <<: [*hardening, *backend-image]
+    profiles: [operator]
+    restart: "no"
+    entrypoint: [python, -m]
+    command: [app.migrate, status]
+    environment:
+      <<: *installation
+      DATABASE_ADMIN_URL: postgresql+psycopg://assure:${ZA_DB_OWNER_PASSWORD}@postgres:5432/assure_docker
+      ZA_DEMO_PASSWORD:
+      ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL:
+      ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD:
+      ZA_BOOTSTRAP_SUPER_ADMIN_NAME:
+      ZA_BOOTSTRAP_ORG_TENANT_ID:
+      ZA_BOOTSTRAP_ORG_ADMIN_EMAIL:
+      ZA_BOOTSTRAP_ORG_ADMIN_PASSWORD:
+      ZA_BOOTSTRAP_ORG_ADMIN_NAME:
+    volumes: ["assure-data:/var/lib/zoiko-assure"]
+    networks: [data]
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  backend:
+    <<: [*hardening, *backend-image]
+    environment:
+      <<: *installation
+      # The browser's addresses of this stack. Security keys work on http only for localhost, so keep that name.
+      ZA_CORS: http://localhost:${ZA_FRONTEND_PORT:-5173}
+      ZA_APP_URL: http://localhost:${ZA_FRONTEND_PORT:-5173}
+      ZA_API_PUBLIC_URL: http://localhost:${ZA_API_PORT:-8000}
+      # Optional: empty means Redis is off. The local one, or an external one such as Upstash (rediss://): .env.example.
+      REDIS_URL: ${REDIS_URL:-}
+      REDIS_TLS:
+      REDIS_REQUIRED:
+      REDIS_CONNECT_TIMEOUT_SECONDS:
+      REDIS_SOCKET_TIMEOUT_SECONDS:
+      REDIS_HEALTH_CHECK_INTERVAL:
+      REDIS_MAX_CONNECTIONS:
+      ZA_CATALOG_CACHE: ${ZA_CATALOG_CACHE:-false}
+      ZA_CACHE_TTL_SECONDS:
+      # The rest is described in backend/.env.example. ZA_DEV_IDENTITY_HEADER and ZA_DEV_PAUSE_SUPER_ADMIN_MFA, which relax
+      # who may sign in, are left out on purpose.
+      ZA_SESSION_HOURS:
+      ZA_STEP_UP_MAX_AGE_SECONDS:
+      ZA_SELF_REGISTRATION:
+      ZA_TERMS_VERSION:
+      ZA_AUTH_RATE_LIMIT:
+      ZA_AUTH_RATE_WINDOW_SECONDS:
+      ZA_SMTP_HOST:
+      ZA_SMTP_PORT:
+      ZA_SMTP_SECURITY:
+      ZA_SMTP_USERNAME:
+      ZA_SMTP_PASSWORD:
+      ZA_MAIL_FROM:
+      ZA_OIDC_MICROSOFT_CLIENT_ID:
+      ZA_OIDC_MICROSOFT_CLIENT_SECRET:
+      ZA_OIDC_MICROSOFT_TENANT:
+      ZA_OIDC_GOOGLE_CLIENT_ID:
+      ZA_OIDC_GOOGLE_CLIENT_SECRET:
+      ZA_OIDC_APPLE_CLIENT_ID:
+      ZA_OIDC_APPLE_TEAM_ID:
+      ZA_OIDC_APPLE_KEY_ID:
+      ZA_OIDC_APPLE_PRIVATE_KEY_FILE:
+      ZA_OIDC_SSO_ISSUER:
+      ZA_OIDC_SSO_CLIENT_ID:
+      ZA_OIDC_SSO_CLIENT_SECRET:
+      ZA_OIDC_SSO_LABEL:
+      ZA_COPILOT_ENABLED:
+      ZA_COPILOT_TENANTS:
+      ZA_COPILOT_ROLES:
+      ZA_COPILOT_TURNS_PER_MINUTE:
+      ZA_COPILOT_LLM:
+      ZA_COPILOT_MODEL:
+      GROQ_API_KEY:
+      ZA_TSA_URL:
+    ports: ["127.0.0.1:${ZA_API_PORT:-8000}:8000"]
+    volumes: ["assure-data:/var/lib/zoiko-assure"]    # evidence, packages, checkpoints, keys and undelivered mail
+    networks: [data, web]
+    stop_grace_period: 30s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy, required: false }
+
+  frontend:
+    <<: *hardening
+    image: zoiko-assure-frontend:${ZA_IMAGE_TAG:-local}
+    build:
+      context: ./frontend
+      args:                   # compiled into the browser bundle: never a secret, and a change needs a new build
+        NEXT_PUBLIC_API_URL: http://localhost:${ZA_API_PORT:-8000}/api
+        NEXT_PUBLIC_COPILOT_ENABLED:
+        NEXT_PUBLIC_HOME_HERO_IMAGE:
+        NEXT_PUBLIC_EVIDOX_ENABLED:
+        NEXT_PUBLIC_EVIDOX_API_BASE:
+        NEXT_PUBLIC_EVIDOX_NAME:
+        NEXT_PUBLIC_EVIDOX_NOTICE_VERSION:
+        NEXT_PUBLIC_EVIDOX_NOTICE_URL:
+        NEXT_PUBLIC_EVIDOX_CONTACT_URL:
+        NEXT_PUBLIC_EVIDOX_CITATION_HOSTS:
+    environment:              # read by the server only, for the assistant's administration screens
+      API_INTERNAL_URL: http://backend:8000/api
+      EVIDOX_ADMIN_BASE: http://evidox:8081
+      EVIDOX_ADMIN_OPS_READ_KEY:
+      EVIDOX_ADMIN_OPS_INCIDENT_KEY:
+      EVIDOX_ADMIN_EDITORIAL_KEY:
+    tmpfs: [/tmp, "/app/.next/cache:uid=1000,gid=1000,mode=0700"]
+    ports: ["127.0.0.1:${ZA_FRONTEND_PORT:-5173}:5173"]
+    networks: [web, assistant]
+    depends_on:
+      backend: { condition: service_healthy }
+
+  # Optional (--profile redis), and only a cache: it keeps nothing on disk. Point REDIS_URL at it in .env.
+  redis:
+    <<: *hardening
+    image: redis:7
+    user: redis
+    profiles: [redis]
+    tmpfs: [/tmp, /data]        # the image declares /data a volume: without this, every `down` would leave one behind
+    environment:
+      REDIS_PASSWORD: ${ZA_REDIS_PASSWORD:-}
+    # The password goes in through standard input, so it is on no command line.
+    command:
+      - sh
+      - -c
+      - |
+        [ -n "$$REDIS_PASSWORD" ] || { echo "ZA_REDIS_PASSWORD is not set (.env.example)" >&2; exit 1; }
+        exec redis-server - <<EOF
+        save ""
+        appendonly no
+        requirepass $$REDIS_PASSWORD
+        EOF
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+      start_interval: 1s
+
+  # Optional (--profile evidox): the public assistant, in mock mode. It has its own database, an SQLite file in its own
+  # volume. It is given no platform credential, does not see the platform's files, and shares no network with PostgreSQL,
+  # Redis or the API. The other modes need a PostgreSQL schema whose migrations do not exist yet (docs/ci-cd.md).
+  evidox:
+    <<: [*hardening, *backend-image]
+    profiles: [evidox]
+    command: [uvicorn, "app.evidox.main:app", --host, 0.0.0.0, --port, "8081", --timeout-graceful-shutdown, "25"]
+    environment:
+      ZA_ENVIRONMENT: development
+      EVIDOX_MODE: mock
+      EVIDOX_ALLOWED_ORIGINS: http://localhost:${ZA_FRONTEND_PORT:-5173}
+      EVIDOX_PUBLIC_V1_ENABLED:
+      EVIDOX_PUBLIC_CORPUS_RELEASE:
+      EVIDOX_NOTICE_VERSION:
+      EVIDOX_DISPLAY_NAME:
+      EVIDOX_CITATION_HOSTS:
+      EVIDOX_LOG_PAYLOADS:
+      EVIDOX_GENERATION_ENABLED:
+      EVIDOX_PROVIDER_ID:
+      EVIDOX_MOCK_MODEL_MODE:
+      GROQ_API_KEY:
+      GROQ_MODEL:
+      EVIDOX_HANDOFF_ENABLED:
+      EVIDOX_HANDOFF_DESTINATION:
+      EVIDOX_CASE_ENCRYPTION_KEY:
+      EVIDOX_RELEASE_SIGNING_KEY:
+      EVIDOX_OPS_READ_KEY_SHA256:
+      EVIDOX_OPS_INCIDENT_KEY_SHA256:
+      EVIDOX_EDITORIAL_KEY_SHA256:
+    ports: ["127.0.0.1:${ZA_EVIDOX_PORT:-8081}:8081"]
+    volumes: ["evidox-data:/var/lib/zoiko-assure"]
+    networks: [assistant]
+    stop_grace_period: 30s
+    healthcheck:              # its health report needs an operator key; being refused one (403) shows that it answers
+      test: ["CMD", "python", "-c", "import http.client as h; c = h.HTTPConnection('127.0.0.1', 8081, timeout=5); c.request('GET', '/internal/v1/evidox/health'); raise SystemExit(c.getresponse().status not in (200, 403))"]
+
+networks:
+  data: { internal: true }    # PostgreSQL and Redis: no way in from outside, and none out
+  web:
+  assistant:
+
+volumes:                      # `docker compose down` keeps them; `down --volumes` deletes the data, the evidence and the keys
+  postgres-data:
+  assure-data:
+  evidox-data:

@@ -15,7 +15,6 @@ import logging
 import os
 import secrets
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,7 @@ from sqlalchemy import text
 
 from conftest import H
 from test_authorization import db_fingerprint
-from test_installation_provisioning import _environment, _steps, context_file  # noqa: F401
+from test_installation_provisioning import _environment, _recorded, _steps, _without_record, context_file  # noqa: F401
 
 BACKEND = Path(__file__).resolve().parents[1]
 DEPLOYED, LOCAL = ("staging", "production"), ("development", "test")
@@ -87,12 +86,15 @@ def test_neither_command_reaches_the_database_without_a_usable_key_and_environme
 class Installation:
     """A throwaway schema that `migrate.upgrade` sets up; every call is a process of its own, with the key it is given."""
 
+    recorded = None  # what the server records for the database (test_migration_environment_guard.py)
+
     def __init__(self, monkeypatch, name: str):
         self.monkeypatch, self.schema, self.name = monkeypatch, f"za_ctxk_{secrets.token_hex(4)}", name
 
     def upgrade(self, key: str | None, target: str = "head", environment: str | None = None, **kw):
         from app import migrate
         _environment(self.monkeypatch, environment or self.name)
+        _recorded(self.monkeypatch, self.recorded)
         _give(self.monkeypatch, key)
         return migrate.upgrade(target, schema=self.schema, **{"provision_role": False, **kw})
 
@@ -226,7 +228,7 @@ def running(client, tmp_path):
         env.update(DATABASE_URL=os.environ["DATABASE_URL"], DATABASE_ADMIN_URL=os.environ["DATABASE_ADMIN_URL"],
                    ZA_ENVIRONMENT=environment, ZA_DB_CONTEXT_KEY=key, ZA_DATA_DIR=str(tmp_path / "runner"),
                    ZA_SKIP_DOTENV="1", ZA_DEMO_MODE="0")
-        return subprocess.run([sys.executable, "-m", "app.migrate", name], cwd=BACKEND, env=env, capture_output=True,
+        return subprocess.run([*_without_record("migrate"), name], cwd=BACKEND, env=env, capture_output=True,
                               text=True, timeout=180)
     yield command
     with db.admin_engine.begin() as c:

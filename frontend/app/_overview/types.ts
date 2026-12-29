@@ -6,7 +6,7 @@ import type { ApiError } from "@/lib/api";
 
 /* ------------------------------------------------------------------------------------------------ response shapes */
 
-export type AssuranceState = "PROVEN" | "NOT_PROVEN" | "FAILING" | "REQUIRES_REVIEW" | "NO_SNAPSHOT";
+export type AssuranceState = "PROVEN" | "NOT_PROVEN" | "FAILING" | "REQUIRES_REVIEW" | "NOT_CURRENT" | "NO_SNAPSHOT" | "PERIOD_AMBIGUOUS";
 
 /** One of the organisation's eight latest outbox events (GET /dashboard `recent_events`). Events record no actor. */
 export type RecentEvent = { event_type: string; aggregate_type: string; aggregate_id: string; record_seq: number; at: string };
@@ -15,6 +15,8 @@ export type RecentEvent = { event_type: string; aggregate_type: string; aggregat
 export type Dashboard = {
   as_of: { cell_id: string; record_seq: number; valid_at: string };
   denominator_rule: string;
+  /** Adopted obligations by current assurance, of the period containing `as_of.valid_at`. NO_SNAPSHOT: no snapshot of such
+   *  a period; NOT_CURRENT: newer records have overtaken it; PERIOD_AMBIGUOUS: several different periods contain it. */
   assurance_totals: Record<AssuranceState, number>;
   by_entity: { entity_id: string; legal_name: string; country: string; home_cell_id: string; denominator: number }[];
   determinations: { PROPOSED: number; IN_REVIEW: number; ADOPTED: number; REJECTED: number; needs_review: number };
@@ -23,7 +25,7 @@ export type Dashboard = {
   evidence_conditions: Record<string, number>;
   open_issues: { total: number; by_severity: Record<string, number> };
   test_runs_by_month: { month: string; PASS: number; FAIL: number; OTHER: number }[];
-  obligations: { lineage_id: string; lifecycle: string; state: string | null; period: [string, string] | null }[];
+  obligations: { lineage_id: string; lifecycle: string; status: string; state: string | null; not_current_because?: string | null; period: [string, string] | null }[];
   recent_events: RecentEvent[];
   language_note: string;
 };
@@ -131,8 +133,8 @@ export const countriesOf = (entities?: { country: string }[]) => (entities ? [..
 export const evidenceGaps = (d: Dashboard) =>
   Object.entries(d.evidence_conditions).filter(([k, v]) => v > 0 && k !== "CURRENT" && k !== "ERASED");
 
-/** The periods the adopted obligations' latest assurance snapshots cover (GET /dashboard `obligations`). Assure keeps a
- *  period per obligation snapshot; there is no organisation-wide reporting period. */
+/** The periods containing today that the adopted obligations have a snapshot of (GET /dashboard `obligations`). Assure keeps
+ *  a period per obligation snapshot; there is no organisation-wide reporting period. */
 export function snapshotPeriods(d: Dashboard) {
   const adopted = d.obligations.filter((o) => o.lifecycle === "ADOPTED");
   const periods = adopted.flatMap((o) => (o.period ? [o.period] : []));

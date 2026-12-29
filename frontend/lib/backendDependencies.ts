@@ -57,12 +57,13 @@ export const BACKEND_DEPENDENCIES: Record<DemoScreen, readonly BackendDependency
     },
     {
       id: "BE-10",
-      title: "Correlation, request context and reasons on audit records",
-      needs: "Audit records stamped with the request's correlation ID and context, and a reason recorded for organisation renames "
-        + "and Organisation Admin appointments, so related records can be followed and every change explained.",
-      // backend/app/platform.py audit() sets no correlation_id; routers/platform.py OrganisationEdit and AdminSpec take no reason.
-      today: "Audit records have a correlation field that is left empty, and no request context. Status changes record a reason; "
-        + "renames and appointments do not.",
+      title: "Request context and reasons on audit records",
+      needs: "Audit records with the context of the request, and a reason recorded for organisation renames and Organisation "
+        + "Admin appointments, so every change can be explained.",
+      // backend/app/platform.py audit() records the request's ID (app/logs.py) as correlation_id and nothing else about the
+      // request; routers/platform.py OrganisationEdit and AdminSpec take no reason.
+      today: "Audit records made during a request carry its ID, so related records can be followed, but no other request "
+        + "context. Status changes record a reason; renames and appointments do not.",
     },
   ],
 };

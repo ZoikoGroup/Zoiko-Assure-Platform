@@ -26,6 +26,10 @@ Helper scripts live in `.github/scripts/` and use only the Python standard libra
 - `repo_hygiene.py`: secret and private-file check.
 - `ci_postgres_bootstrap.sql`: disposable test databases.
 - `deploy_healthcheck.py`: post-deploy verification.
+- `production_gate.py`: stops a production deployment that nobody would have to approve ([Production gating](#deployment-flow-and-gating)).
+- `dependency_lock.py`: writes the packages that CI tested, with their hashes, for the release.
+- `docker_smoke.py`: builds the container images and checks the Compose stack ([docker.md](docker.md)).
+- `restore_rehearsal.py`: backs up, restores and verifies a disposable installation ([backup-and-recovery.md](backup-and-recovery.md#rehearsal)). It runs the backend, so it needs the backend's Python environment.
 
 Older CI runs on the same PR or branch are cancelled when a new commit arrives. On `main`, every merged commit keeps a complete CI run. No path filters are used, so the required checks always report.
 
@@ -36,8 +40,10 @@ Older CI runs on the same PR or branch are cancelled when a new commit arrives. 
 | `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `node_test_gate.mjs` over every `lib/**/*.test.mjs` file, each named with its number of tests → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors; any frontend test failed, skipped or todo; a test file missing, unnamed in the gate or below its number of tests |
 | `backend-unit` | Python 3.12 in a fresh venv: `pip install -r backend/requirements.txt` → `pip check` → `pytest tests` on the throwaway SQLite database that `conftest.py` creates | install or dependency conflicts; any failure or error; any skip not marked `PostgreSQL-only` |
 | `backend-postgres` | PostgreSQL 17 → migration tool on a fresh database → RLS tests → full backend suite (details below) | the database is unavailable; any migration command fails; any RLS test skipped or failed; any failure, error or skip in the full suite |
-| `security` | repository hygiene; `npm audit` as a report only | committed secrets or private runtime files (npm advisories never fail it) |
-| `ci-success` | aggregates the four jobs above | any of them not `success` |
+| `security` | repository hygiene; `npm audit` and `pip-audit` as reports only | committed secrets or private runtime files (advisories never fail it) |
+| `docker` | `docker_smoke.py`: validates `docker-compose.yml`, builds both images, runs the stack on a database of its own and removes it ([docker.md](docker.md#checking-the-stack)). Nothing is pushed or deployed | an invalid configuration; a failed build; any of its checks |
+| `restore` | `restore_rehearsal.py`: backs up an installation while it works, restores it on a second, new PostgreSQL 17, verifies and uses it, then verifies damaged and incomplete copies ([backup-and-recovery.md](backup-and-recovery.md#rehearsal)). Demo data on servers of its own, all removed at the end | the restored copy is not whole or does not work; a copy that must be refused is accepted |
+| `ci-success` | aggregates the six jobs above | any of them not `success` |
 
 `next lint` is deliberately not run. The project has no ESLint configuration, and the command would prompt interactively. Add a lint step once a configuration is committed.
 
@@ -52,10 +58,11 @@ CI references **no** repository or environment secrets. The frontend job sees on
    - **Owner `assure`:** created by `ci_postgres_bootstrap.sql` as NOSUPERUSER with CREATEROLE (least privilege, as the backend's checks require). The password reaches psql through an environment variable, never a command line.
    - **Runtime `assure_app`:** created by `python -m app.migrate upgrade`, as in a deployment. The RLS policies name this role, so the name is fixed.
 3. Two fresh databases are created, `assure_test_rls` and `assure_test`. Each pytest session needs its own database: the suite stores evidence payloads in a per-session temporary directory, so a reused database points at files that no longer exist. Separate databases avoid any reset, and there is no `DROP` anywhere in CI.
+   - The superuser records each as a test database as soon as it is made (`ALTER DATABASE … SET zoiko_assure.environment = 'test'`). The suite refuses any other database before the first test, whatever its name, and its own role can't write that record (`backend/tests/database_guard.py`).
 4. `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL`, the variables `tests/conftest.py` reads, are written to the job environment. A preflight step refuses to continue unless they are PostgreSQL URLs pointing at server version 17. Otherwise `conftest.py` would silently fall back to SQLite.
 5. **Migrations on a fresh database:** the migration tool runs on the empty `assure_test_rls` exactly as the deploy step does ([database-migrations.md](database-migrations.md)). `status` must report an empty database (exit 1), then `upgrade`, `upgrade` again (must change nothing), `status` and `check` (head revision, no drift between the models and the database, RLS and a policy on every table carrying `tenant_id`). Any non-zero exit fails the job.
 6. **RLS gate:** `tests/test_rls.py` runs on `assure_test_rls`, which the previous step migrated. pytest exits 0 when tests skip, so `junit_gate.py` requires **5 RLS tests executed and passed, none skipped**. If they skip, the job is red.
-7. **Full suite:** the tests are first collected; the gate fails if a collected test did not run or any was deselected, and its summary records every test's result with the commit, PostgreSQL version, both database roles and a fingerprint of the fixtures. The suite runs on `assure_test`; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, at least 3 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
+7. **Full suite:** the tests are first collected; the gate fails if a collected test did not run or any was deselected, and its summary records every test's result with the commit, PostgreSQL version, both database roles and a fingerprint of the fixtures. The suite runs on `assure_test`; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, the 8 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
    - fresh install in order, and a repeat run that changes nothing
    - adoption of a database created before migrations existed
    - refusal of drifted, partial, unknown-revision and inconsistent databases
@@ -78,22 +85,22 @@ CI references **no** repository or environment secrets. The frontend job sees on
    - concurrent duplicate evaluations resolving to the earliest
    - repeated requests reproducing exactly
 
-   And the 13 `test_rule_integrity.py` tests (Task 3, audit A9a):
+   And the 19 `test_rule_integrity.py` tests (Task 3, audit A9a):
    - every published rule version verifies, and the AST hash binds the declared schema and operator-set versions
    - a tampered AST, schema version, SetVersion, manifest, release reference or effective period is refused with `RUL_SIGNATURE_INVALID`. No evaluation rows survive, and a `security.content_signature_failed` event is committed
    - no fallback to an older rule version; batch evaluation, replay, historical comparison and publication impact re-evaluation all fail closed
-   And the 28 `test_tenant_security.py` tests (Task 2, PostgreSQL only):
+   And the 49 `test_tenant_security.py` tests (Task 2, PostgreSQL only):
    - tenant scopes cannot read, write, update or delete no-tenant platform outbox/audit rows, and the platform scope sees no tenant rows (migration 0005); RLS coverage and policy inventory
    - the tenant context does not survive commit, rollback, a rolled-back savepoint or the connection's return to the pool; `row_security = off` is refused
    - the runtime role cannot switch role, take ownership, change RLS, policies, context functions or triggers, create objects or truncate (14 probes), and holds no membership or extra privilege
    - a revocation waits for an in-flight commit, and the next commit under the revoked session is refused
 
-   And the 10 `test_auth_session_security.py` tests (Task 2, also run on SQLite): token-hash-only storage, refused forged/revoked tokens, generic and audited sign-in failures, password-change audit, commit-time revalidation, outbox visibility, `authorization.denied` and Super Admin read records.
+   And the 11 `test_auth_session_security.py` tests (Task 2, also run on SQLite): token-hash-only storage, refused forged/revoked tokens, generic and audited sign-in failures, password-change audit, commit-time revalidation, outbox visibility, `authorization.denied` and Super Admin read records.
 8. Reports are scrubbed of the generated passwords before upload.
 
 `ZA_DEMO_MODE=0` is set for the job. `tests/conftest.py` opts its own pytest process into the synthetic Customer Zero fixture, which is seeded only into these throwaway databases.
 
-To change the number of RLS, migration, immutability, snapshot-determinism or rule-integrity tests, update `--require test_rls=5`, `--require test_migrations=16`, `--require test_immutability=7`, `--require test_snapshot_determinism=4`, `--require test_rule_integrity=13`, `--require test_tenant_security=28` or `--require test_auth_session_security=10` in `ci.yml` in the same PR. The gate fails if the count drops below that number.
+**Test floors.** Every backend test module has a line `--require <module>=<number of tests>` in the full-suite gate of `ci.yml`: that list is the reference, this page names only a few of them. The gate fails when fewer tests than that ran, or when one of the module's tests failed, was skipped or had an error. When you add or remove tests, update the module's line in the same PR; a new module needs a line of its own. Without one, nothing notices when the module disappears.
 
 ## Security checks
 
@@ -119,6 +126,8 @@ Run it locally before committing with `python .github/scripts/repo_hygiene.py`.
 
 Making `npm audit` blocking now would turn every run red until the Next.js 16 upgrade is decided. Revisit that once the upgrade is decided.
 
+**Python advisories (report only, not blocking):** `pip-audit` checks the packages of the backend image, `backend/requirements.lock.txt`. It had none on 28 December 2026. When it reports one, raise that package in the lock ([docker.md](docker.md#updating-the-packages-of-the-backend-image)). Whether an advisory may block a merge, and from which severity, is not decided.
+
 **Recommended GitHub-native features** (repository settings → Code security; may need GitHub Advanced Security on private repositories):
 
 - Dependabot alerts and security updates for npm, pip and GitHub Actions.
@@ -133,8 +142,8 @@ Making `npm audit` blocking now would turn every run red until the Next.js 16 up
 |---|---|---|---|
 | `frontend-build-metadata` | CI | 14 days | build log, `BUILD_ID`, route and chunk manifests, `build-metadata.json` |
 | `backend-unit-reports`, `backend-postgres-reports` | CI | 14 days | JUnit XML plus gate summaries |
-| `security-advisories` | CI | 14 days | `npm-audit.json` |
-| `backend-requirements-lock` | CI | 30 days | `pip freeze` of the set the PostgreSQL suite passed with |
+| `security-advisories` | CI | 14 days | `npm-audit.json`, `pip-audit.json` |
+| `backend-requirements-lock` | CI | 30 days | the packages the PostgreSQL suite passed with, each with the SHA-256 of the file that was installed |
 | `release-<sha>` | Deploy | 30 days | `backend-src.tar.gz` (tracked files only, via `git archive`), the lock, `SHA256SUMS`, `release.json` |
 | `deployment-record-<env>-<sha>` | Deploy | 90 days | step outcomes and verification results |
 
@@ -152,7 +161,7 @@ Never uploaded: `.env` files, keys, databases, `backend/var/`, credentials, loca
 2. Validate configuration. Fails closed, with **DEPLOYMENT TARGET REQUIRED** when no target is set.
 3. Verify the release bundle checksums and commit.
 4. Build the frontend for this environment. `NEXT_PUBLIC_API_URL` is compiled into the bundle, so each environment builds its own frontend from the same commit and lockfile.
-5. Prepare the migration tool from the release bundle (`backend-src.tar.gz` and the dependency lock, in a fresh virtualenv).
+5. Prepare the migration tool from the release bundle (`backend-src.tar.gz` and the dependency lock, in a fresh virtualenv). `pip` accepts only the files CI tested, by their hashes.
 6. Validate the environment and its key storage, then the CORS origins, then the WebAuthn step-up configuration, with the release's own checks: `python -m app.environment`, `python -m app.cors` and `python -m app.webauthn_config` ([Keys of an installation](#keys-of-an-installation), [WebAuthn step-up configuration](#webauthn-step-up-configuration)). A refused configuration stops the deployment before anything is changed.
 7. Check the database context key, read-only: `python -m app.migrate check-context-key` ([Database context key](#database-context-key)). If the database already holds another key, the deployment stops here, before the backup.
 8. Back up the database. Target-specific; currently **DEPLOYMENT TARGET REQUIRED**. Migrations never run without it.
@@ -168,6 +177,14 @@ Never uploaded: `.env` files, keys, databases, `backend/var/`, credentials, loca
 15. Record the result: the job summary, the `deployment-record` artifact, and the environment's deployment history.
 
 **Production gating.** Production runs only after staging has deployed and verified, and only after a reviewer approves the `production` environment.
+
+That approval is a setting on GitHub, and GitHub creates a missing environment without any rule. The job `production-approval` therefore reads the settings first and stops the deployment unless `production` has all of these ([Environments](#environments)):
+
+- a required reviewer
+- self-review prevented
+- deployments from `main` only
+
+It approves nothing itself.
 
 **Concurrency.** Deployments run one at a time and are never cancelled midway.
 
@@ -190,7 +207,8 @@ The check uses only endpoints that already exist and sends no credentials:
 |---|---|---|
 | Backend health | `GET /api/health` | 200, `status: ok`; retried while the rollout settles |
 | API reachable | `GET /api/dictionary` | 200 |
-| Database connectivity | `GET /api/watermark` | reads the record sequence |
+| Database connectivity | `GET /api/health` | component `postgresql` is `healthy`: the API ran a query for this answer |
+| Evidence storage | `GET /api/health` | component `evidence_storage` is `healthy`: both keys are stored and usable, the evidence folders are writable and have room |
 | Auth boundary | `GET /api/me` with no token, with a bad token, and with only `X-Actor-Id` | 401 each time; the last must say "Sign in required", proving the dev identity header is off |
 | Demo mode off | `GET /api/health`, then `GET /api/auth/demo-accounts` | `demo_mode` is exactly `false` (missing or `true` fails), and the list returns 404. The 404 alone proves nothing: outside development and test the API refuses the list whatever `ZA_DEMO_MODE` says |
 | Frontend reachable | `GET /login` | 200 HTML |
@@ -220,10 +238,12 @@ Create both under Settings → Environments.
 - Deployment branches: `main` only.
 - Optionally, a wait timer.
 
+Deploy refuses production while any of the first three is missing. On the GitHub Free, Pro and Team plans, required reviewers are available for public repositories only: a private repository needs GitHub Enterprise, or another approval that is agreed on. Also decide whether administrators may bypass the rules. GitHub allows it unless the environment says otherwise, and the job cannot see it.
+
 ### Branch protection (or a ruleset) on `main`
 
 - Require a pull request before merging, with at least one approval, and dismiss stale approvals.
-- Require these status checks to pass: `frontend`, `backend-unit`, `backend-postgres`, `security` and `ci-success`.
+- Require these status checks to pass: `frontend`, `backend-unit`, `backend-postgres`, `security`, `docker`, `restore` and `ci-success`.
   - Checks appear in the picker after the first CI run.
 - Require branches to be up to date before merging.
 - Block force pushes and deletions, and apply the rules to administrators.
@@ -258,15 +278,38 @@ These are names only. Set values per environment, never in the repository, in wo
 | `ZA_WEBAUTHN_RP_ID` | the domain security keys are registered to ([WebAuthn step-up configuration](#webauthn-step-up-configuration)) |
 | `ZA_WEBAUTHN_ORIGINS` | origins whose security-key answers the API accepts; must include `ZA_FRONTEND_URL` |
 
-Optional backend runtime settings: `ZA_TSA_URL`, `ZA_SESSION_HOURS`, `ZA_WEBAUTHN_RP_NAME`, `ZA_STEP_UP_MAX_AGE_SECONDS`, and `ZA_DATA_DIR` on persistent storage (it holds encrypted evidence objects and keys).
+Optional backend runtime settings: the [limits on requests](#limits-on-requests) and the [log format](#logs-and-health), `ZA_TSA_URL`, `ZA_SESSION_HOURS`, `ZA_WEBAUTHN_RP_NAME`, `ZA_STEP_UP_MAX_AGE_SECONDS`, and `ZA_DATA_DIR` on persistent storage (it holds encrypted evidence objects and keys).
 
 **Never set in staging or production:** `ZA_DEV_IDENTITY_HEADER`, `ZA_DEMO_PASSWORD`, or `ZA_DEMO_MODE=1`. The post-deploy checks fail if the dev identity header or demo mode is active.
+
+### Limits on requests
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `ZA_AUTH_RATE_LIMIT`, `ZA_AUTH_RATE_WINDOW_SECONDS` | requests per client address and public endpoint in that time: registration, verification, reset, invitations, sign-in with a provider, package verification. At sign-in, only failures count. Above it: 429 with `Retry-After` | 30 in 600 seconds |
+| `ZA_MAX_REQUEST_BYTES` | largest request body, at least 65536. Above it: 413. Evidence uploads (25 MiB) and package verification (64 MiB) have limits of their own | 5242880 (5 MiB) |
+| `FORWARDED_ALLOW_IPS` | uvicorn's own setting: the proxies whose `X-Forwarded-For` names the client | only `127.0.0.1` |
+
+- In staging and production, the API refuses to start with the rate limit turned off, or with `FORWARDED_ALLOW_IPS` trusting everybody (`*`), because a caller could then write any address it likes.
+- **Behind a proxy, name the proxy's addresses there.** Otherwise all visitors share the proxy's address, and one limit.
+- The limit counts per API process. The proxy should enforce its own, and a time limit for slow requests, which the API does not have.
+- Five wrong passwords lock an account for 15 minutes, at sign-in and when changing the password. That is counted in the database.
+
+The figures are the ones the code already had. No specification sets them.
+
+### Logs and health
+
+- `ZA_LOG_FORMAT` is `json` (one object per line, the default in staging and production) or `text` (the default on a local machine). Everything goes to the process's own output. Which service collects it, for how long, and who is alerted is not decided.
+- Every answer carries `X-Assure-Request-Id`. The same reference is on the log lines of that request, and in the message of an unexpected error, so the person who saw it can report it.
+- Passwords, tokens, keys, email addresses, query strings and the values of failed statements are removed before a line is written (`backend/app/logs.py`). Log identifiers, never content: redaction is the last safeguard, not a reason to log more.
+- `GET /api/health` answers 503 when PostgreSQL is not usable, or Redis while `REDIS_REQUIRED=true`. It answers 200 with `status: degraded` when the rest works but optional Redis or the evidence storage does not (a key that cannot be used, or a folder that cannot be written or is full). Alert on `degraded` as well: with the evidence storage down, no evidence can be captured or signed.
 
 ### Environment name
 
 `ZA_ENVIRONMENT` is exactly `development`, `test`, `staging` or `production`. It has no default (`backend/app/environment.py`).
 - The workflow sets it from the GitHub Environment and deploys only `staging` and `production`. Give the running backend the same value.
 - Unset, misspelt, capitalised or with a space, the API refuses to start and `python -m app.migrate upgrade` changes nothing.
+- The API also refuses to start if the PostgreSQL server records the database as one of another environment (`zoiko_assure.environment`), or of one this build does not know. If that happens while the API runs, `/api/health` answers 503. A database without a record starts as before: whether each must have one is not decided. The API never writes the record. `python -m app.migrate upgrade` and `downgrade` refuse by the same rule ([Commands](database-migrations.md#commands)).
 - On a local machine, set it to `development` in `backend/.env`. The tests set `test` themselves.
 
 ### Keys of an installation
@@ -288,7 +331,7 @@ An installation has two keys of its own. An operator creates each of them once:
 **A new installation**, in this order:
 1. Set `ZA_ENVIRONMENT`, and `ZA_KEY_PROVIDER` where one is required.
 2. Run `python -m app.migrate upgrade`, then `check`.
-3. Run both commands with the API's own settings and `ZA_DATA_DIR`. They print which installation they work on before they change anything.
+3. Run both commands with the API's own settings and `ZA_DATA_DIR`. They print which installation they work on before they change anything, and refuse one that these settings do not belong to ([Commands on an installation](#commands-on-an-installation)).
 4. Back up both keys.
 5. Run both with `--check` in place of `--operator NAME`. Exit 0 means provisioned.
 
@@ -298,6 +341,60 @@ With `ZA_DEMO_MODE=1` in development or test, `upgrade` provisions both keys its
 - Replace a key. When a key was lost, they refuse and say so: restore it from the backup.
 - Run by themselves. The API, `upgrade` outside demo mode and the deployment never create either key.
 - Set up a managed provider. A successful run in development says nothing about staging or production.
+
+### Commands on an installation
+
+Three operator commands change an installation that is there already: the two key commands above, `python -m app.enrolment` and the [import of an old SQLite database](../README.md#importing-the-old-sqlite-demo-database-one-time). Give them all settings of that one installation: `DATABASE_ADMIN_URL`, `DATABASE_URL`, `ZA_ENVIRONMENT` and its context key (`ZA_DB_CONTEXT_KEY`, or `ZA_DATA_DIR`). They refuse, before they change anything, when:
+
+| Refused | Why |
+|---|---|
+| `ZA_ENVIRONMENT` is missing or not one of the four names | nothing is guessed |
+| `DATABASE_URL` and `DATABASE_ADMIN_URL` lead to different databases, or that cannot be told | the settings of two installations are mixed, or one URL leads to a copy |
+| the database does not hold the context key given here, or holds none | these are not the settings of its API, or it was never set up |
+| the server records another environment for the database (`zoiko_assure.environment`) | today only test databases are recorded ([README](../README.md#tests-on-postgresql)) |
+
+**What they cannot tell:** if both URLs lead to a restored copy and the context key is the original's, nothing distinguishes the two. Whether each database must have its environment on record, and where, is not decided. A database without a record is therefore not refused for that.
+
+### Evidox commands
+
+The operator commands of the public assistant (`python -m app.evidox.editorial_cli`, `outbox_cli` and `ops_cli metrics`) work on Evidox's own database, never on the platform's. They read `EVIDOX_DATABASE_URL`, `EVIDOX_MODE` and `ZA_ENVIRONMENT` from the environment of the process, not from `backend/.env`. The check is in `backend/app/evidox/installation.py`.
+
+| Refused | Commands that change something | Commands that only read (`status`, `faq-show`, `metrics`) |
+|---|---|---|
+| `ZA_ENVIRONMENT` is missing or not one of the four names | yes | no |
+| `EVIDOX_MODE` does not belong to that environment: `mock` to development, test or staging; `integrated` to staging; `production` to production | yes | no |
+| `mock` with a PostgreSQL database, or another mode with an SQLite file | yes | no |
+| `EVIDOX_DATABASE_URL` is missing outside mock mode, does not name exactly one host and database, or names the same database as `DATABASE_URL` or `DATABASE_ADMIN_URL` | yes | yes |
+| the database holds the platform's tables, or an SQLite file holds anything that is not Evidox's | yes | yes |
+| the server records another environment for the database | yes | yes, when `ZA_ENVIRONMENT` is given |
+| the database has no Evidox tables | yes, except that `editorial_cli` makes a new local mock database | yes |
+
+A refusal exits with 2 and changes nothing. Tables are made only in a local SQLite file, also when the assistant's API starts in mock mode; a shared or production database gets them from reviewed migrations, which do not exist yet.
+
+`ops_cli health` and `disable-generation` open no database: they call the API at `--base`, which authorises them. The key is sent only over `https`, or to exactly `localhost` or `127.0.0.1`.
+
+**What they cannot tell:** nothing in an Evidox database says which installation it belongs to. If `EVIDOX_DATABASE_URL` leads to another installation's Evidox database, and the server has no environment on record for it, the command works there. What should identify it is not decided.
+
+### Evidox API start-up
+
+The assistant's API makes the same checks as a command that changes something, with the same code. They run while the app is being made, so before the process answers any request or writes anything.
+
+| Refused at start-up | In mode |
+|---|---|
+| `ZA_ENVIRONMENT` is missing or not one of the four names | every mode |
+| `EVIDOX_MODE` does not belong to that environment, or is not a mode | every mode |
+| `mock` with a PostgreSQL database, or another mode with an SQLite file | every mode |
+| `EVIDOX_DATABASE_URL` does not name exactly one host and database, or names the same database as `DATABASE_URL` or `DATABASE_ADMIN_URL` | every mode |
+| the database holds the platform's tables, whatever address led there | every mode |
+| an SQLite file holds anything that is not Evidox's | `mock` |
+| the server records another environment for the database (`zoiko_assure.environment`), or one that is none of the four | `integrated`, `production` |
+| the server does not answer, or refuses one of these questions | `integrated`, `production` |
+
+- **Give the service `ZA_ENVIRONMENT` in every mode, also on a local machine** (`development`). The drills start the same API in mock mode, so they need it too.
+- **Two things are not refused:** a database whose environment is not on record (whether each must have one is not decided), and one that has no Evidox tables yet.
+- **The database must be reachable at start-up.** A server that does not answer is waited for as long as the database driver does: about two minutes for each address of the host. Add `?connect_timeout=5` to `EVIDOX_DATABASE_URL` to wait five seconds instead (the driver's minimum is two). It applies to every later connection too. It limits only connecting, not a server that stops answering afterwards. `ZA_DB_CONNECT_TIMEOUT` is the platform API's setting, and Evidox does not read it.
+- **Several worker processes** (`uvicorn --workers`): each one is refused, and no request is answered, but uvicorn itself keeps running and starts new ones. Watch the log or `/health`, not only the process.
+- All of this is asked once, at start-up. A change while the service runs is noticed at its next start.
 
 ### Database context key
 
@@ -380,7 +477,7 @@ A signed-in session alone cannot register a security key (BE-01 F1, migration 00
 
 The app's security-key dialog covers the first key only. The other steps are API routes under `/api/auth/webauthn/` (`backend/app/step_up.py`) with no screen yet.
 
-**Issuing a first-key code.** Run it where the deployment runs migrations, with `DATABASE_ADMIN_URL` set (the migration role):
+**Issuing a first-key code.** Run it where the deployment runs migrations, with the installation's own settings: `DATABASE_ADMIN_URL` (the migration role), `DATABASE_URL`, `ZA_ENVIRONMENT` and `ZA_DB_CONTEXT_KEY`. Every subcommand, `status` too, refuses an installation they do not belong to ([Commands on an installation](#commands-on-an-installation)):
 
 ```
 cd backend
@@ -416,7 +513,7 @@ The two operators must be different people. The audit trail records both names a
 
 ## Current deployment blockers
 
-1. **DEPLOYMENT TARGET REQUIRED.** The repository defines no hosting target: no Dockerfile, infrastructure code or platform config (G-10). Choose one, then:
+1. **DEPLOYMENT TARGET REQUIRED.** The repository defines no hosting target: no infrastructure code or platform config (G-10). It has container images ([docker.md](docker.md)), but no registry to keep them in, and the Compose stack is for development only. Choose a target, then:
    - implement the two deploy steps and the pre-migration backup step in `deploy-environment.yml`
    - provide persistent, backed-up storage for `ZA_DATA_DIR`
    - set the variables and secrets above
@@ -463,17 +560,20 @@ The two operators must be different people. The audit trail records both names a
 **The migration step fails with "expected an empty database"**
 - The RLS database was not fresh. CI creates it in the provisioning step; locally, use a new database.
 
-**Only one test fails, and only on a reused local database**
-- Use a fresh database per run. A reused database points at evidence files from an earlier session.
+**Tests of evidence, packages or signing keys fail, and only on a reused local database**
+- Use a fresh database per run. A reused database points at evidence files, and holds signatures, from an earlier session whose files and keys are gone.
 
 **Reproduce locally** against a disposable PostgreSQL 17 database, never a shared one:
 ```
-# create role assure (NOSUPERUSER CREATEROLE) and database assure_test owned by it, then:
+# as the superuser: create role assure (NOSUPERUSER CREATEROLE) and database assure_test owned by it, and record it with
+#   ALTER DATABASE assure_test SET zoiko_assure.environment = 'test';
+# then:
 cd backend
+export ZA_ENVIRONMENT=test
 export ZA_TEST_DATABASE_ADMIN_URL="postgresql+psycopg://assure:<owner-password>@127.0.0.1:<port>/assure_test"
 export ZA_TEST_DATABASE_URL="postgresql+psycopg://assure_app:<app-password>@127.0.0.1:<port>/assure_test"
 python -m pytest tests --junitxml=report.xml
-python ../.github/scripts/junit_gate.py --report report.xml --no-skips --require test_rls=5 --require test_migrations=16 --require test_immutability=7 --require test_snapshot_determinism=4 --require test_rule_integrity=13
+python ../.github/scripts/junit_gate.py --report report.xml --no-skips --require test_rls=5 --require test_migrations=16 --require test_immutability=7 --require test_snapshot_determinism=4 --require test_rule_integrity=19
 ```
 
 ### security
@@ -493,6 +593,9 @@ python ../.github/scripts/junit_gate.py --report report.xml --no-skips --require
 
 **Configuration errors**
 - Each missing or invalid setting is listed by name.
+
+**Production approval** (job `production-approval`)
+- Each missing setting of the `production` environment is listed. Set it under Settings → Environments, then run the failed jobs again.
 
 **Environment or key storage refused** (step **Validate environment and key storage**)
 - The message names the variable: `ZA_ENVIRONMENT` or `ZA_KEY_PROVIDER`. Nothing was changed.

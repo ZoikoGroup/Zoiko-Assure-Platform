@@ -8,11 +8,10 @@ What exists:
   limited per client address and endpoint group (app/ratelimit.py): the address of the connection, as the ASGI server
   reports it. The application reads no forwarding header itself.
 
-What does not exist yet and is not added here: a per-address limit on POST /auth/login. No approved specification or
-decision sets its threshold, window, what it counts, how it combines with the account lockout, or which proxies may
-supply the client address (ZA-SEC-001 section 20, ZA-API-001 section 23 and API-REQ-047 state the need, not the values;
-all are Proposed). These tests pin down the behaviour such a limit must preserve; they set no threshold of their own
-(the limiter's limit below is a test setting).
+Since 28 December 2026 failed sign-ins are limited per address as well, at the figures the other public endpoints have
+(tests/test_request_protection.py). No specification sets a threshold (ZA-SEC-001 section 20, ZA-API-001 section 23 and
+API-REQ-047 state the need, not the values), so Security still has to confirm them. The tests here pin down the behaviour
+that such a limit must preserve (the limiter's limit below is a test setting).
 """
 from __future__ import annotations
 

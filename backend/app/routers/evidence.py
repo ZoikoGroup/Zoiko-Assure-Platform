@@ -1,25 +1,29 @@
 """Evidence vault, ledger, checkpoints, holds/erasure and signed packages (ZA-EVD-001)."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 
+from .. import pagination, ratelimit
 from ..db import BASE_DIR
+from ..engines import assurance as asr
 from ..engines import evidence as evd
 from ..engines import governance
 from ..engines import ipe as ipe_engine
-from ..engines import keys
+from ..engines import keys, proof_chain
 from ..models import (ApplicabilityEvaluation, AssuranceSnapshot, EvidenceArtifact, EvidenceBinding, EvidenceConflict,
                       EvidenceConflictEvent, EvidenceLedgerEvent, EvidencePackage, LedgerCheckpoint, LegalEntity,
                       LegalHold, LegalHoldEvent, ObligationInstance, PopulationManifest, SourceRun, TenantLedgerHead)
-from ..platform import audit, current_watermark, emit, ensure_utc, next_record_seq, to_dict
+from ..platform import audit, current_watermark, emit, ensure_utc, lock_record_seq, next_record_seq, to_dict
 from ..security import DOSSIER_READ, Ctx, authorize, entity_of
 
 log = logging.getLogger(__name__)
@@ -54,11 +58,24 @@ def _view(db, a: EvidenceArtifact, lc: str | None = None, held: bool | None = No
 
 
 @router.get("/evidence")
-def list_evidence(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
-    arts = ctx.db.execute(select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == ctx.tenant)
-                          .order_by(EvidenceArtifact.recorded_at.desc())).scalars().all()
-    lcs, held, ipe_results = evd.lifecycles(ctx.db, ctx.tenant, arts), evd.held_evidence_ids(ctx.db, ctx.tenant), {}
-    return [_view(ctx.db, a, lcs[a.evidence_id], a.evidence_id in held, ipe_results) for a in arts]
+def list_evidence(limit: pagination.PageLimit = None, cursor: pagination.PageCursor = None,
+                  ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """Every artifact, newest first, as a plain list; with `limit` or `cursor`, one page of it in the ZA-API-001 §04
+    envelope (API-REQ-012), 50 by default and at most 200, as on the assurance lists."""
+    q = select(EvidenceArtifact).where(EvidenceArtifact.tenant_id == ctx.tenant)
+    page = None
+    if limit is not None or cursor is not None:
+        page = pagination.newest_first(ctx.db, q, EvidenceArtifact.record_seq, EvidenceArtifact.evidence_id, filters={},
+                                       scope=f"evidence:{ctx.tenant}", limit=limit or pagination.LIST_PAGE_DEFAULT, cursor=cursor)
+    arts = page["items"] if page else ctx.db.execute(q.order_by(EvidenceArtifact.recorded_at.desc())).scalars().all()
+    runs = {a.source_run_id for a in arts if a.source_run_id}
+    q = select(SourceRun).where(SourceRun.tenant_id == ctx.tenant)
+    found = ctx.db.execute(q.where(SourceRun.source_run_id.in_(runs)) if len(runs) <= 200 else q).scalars().all() if runs else []
+    bound = ipe_engine.bound_evaluations(ctx.db, found)
+    ipe_results = {i: bound[i].overall_result if i in bound else None for i in runs}
+    lcs, held = evd.lifecycles(ctx.db, ctx.tenant, arts), evd.held_evidence_ids(ctx.db, ctx.tenant)
+    items = [_view(ctx.db, a, lcs[a.evidence_id], a.evidence_id in held, ipe_results) for a in arts]
+    return {**page, "items": items} if page else items
 
 
 def record_refused_capture(ctx: Ctx, entity_id: str) -> None:
@@ -74,23 +91,38 @@ def record_refused_capture(ctx: Ctx, entity_id: str) -> None:
         ctx.db.rollback()
 
 
+def upload_body_limit() -> int:
+    """Request-body limit for an evidence upload (app.limits.BodyLimit): the largest file plus form overhead."""
+    return evd.MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD
+
+
+MAX_VALIDITY_DAYS = 36_500  # what a date can hold, not a policy: how long evidence stays valid is the test's freshness rule
+
+
 @router.post("/evidence/upload")
-async def upload(file: UploadFile = File(...), entity_id: str = Form(...), title: str = Form(...),
-                 coverage_from: datetime = Form(...), coverage_to: datetime = Form(...), validity_days: int = Form(90),
-                 data_classification: str = Form("CUSTOMER_CONFIDENTIAL"), idempotency_key: str | None = Form(None),
-                 ctx: Ctx = Depends(authorize("submit_evidence"))):
-    """Manual upload: visibly lower provenance (P4/HUMAN_UPLOAD); cannot alone satisfy automation-required controls."""
+def upload(file: UploadFile = File(...), entity_id: str = Form(...), title: str = Form(...),
+           coverage_from: datetime = Form(...), coverage_to: datetime = Form(...),
+           validity_days: int = Form(90, ge=1, le=MAX_VALIDITY_DAYS),
+           data_classification: str = Form("CUSTOMER_CONFIDENTIAL"), idempotency_key: str | None = Form(None),
+           ctx: Ctx = Depends(authorize("submit_evidence"))):
+    """Manual upload: visibly lower provenance (P4/HUMAN_UPLOAD); cannot alone satisfy automation-required controls.
+    Not a coroutine: a capture encrypts, writes to disk and waits for the cell's record sequence, and on the event loop
+    each of those would hold up every other request."""
     ctx.scoped(ctx.db.get(LegalEntity, entity_id), "entity")  # the evidence's entity must belong to this organisation
-    content = await file.read()
-    if len(content) > 25 * 1024 * 1024:
+    content = file.file.read(evd.MAX_UPLOAD_BYTES + 1)
+    if len(content) > evd.MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Payload too large")
+    try:
+        valid_until = ensure_utc(coverage_to) + timedelta(days=validity_days)
+    except OverflowError:
+        raise HTTPException(422, "coverage_to and validity_days give a date that cannot be recorded") from None
     try:
         art = evd.capture_evidence(ctx.db, tenant_id=ctx.tenant, entity_id=entity_id, content=content, title=title,
                                    content_type=file.content_type or "application/octet-stream",
                                    origin_class="HUMAN_UPLOAD",
                                    acquisition_method="FILE_UPLOAD", provenance_class="P4_MANUAL_UNATTESTED",
                                    coverage_from=coverage_from, coverage_to=coverage_to,
-                                   valid_until=ensure_utc(coverage_to) + timedelta(days=validity_days),
+                                   valid_until=valid_until,
                                    actor_id=ctx.actor.actor_id,
                                    data_classification=data_classification, source_system=f"upload:{file.filename}",
                                    idempotency_key=idempotency_key)
@@ -174,6 +206,14 @@ class ReasonIn(BaseModel):
     authority: str | None = None
     successor_evidence_id: str | None = None
 
+    @field_validator("reason")
+    @classmethod
+    def _stated(cls, v: str) -> str:
+        """It goes into the permanent ledger as why evidence was superseded, invalidated, held or erased."""
+        if not v.strip():
+            raise ValueError("a reason must be given")
+        return v
+
 
 @router.post("/evidence/{evidence_id}/supersede")
 def supersede(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("submit_evidence"))):
@@ -204,9 +244,13 @@ def invalidate(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("s
 @router.post("/evidence/{evidence_id}/hold")
 def place_hold(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("attest", human=True))):
     a = ctx.scoped(ctx.db.get(EvidenceArtifact, evidence_id), "evidence")
+    # "Scope, authority, reason and duration/review are explicit" (ZA-PRI-001 §16). Without an authority the hold was
+    # recorded, for good, as the General Counsel's, whoever placed it.
+    authority = (body.authority or "").strip()
+    if not 0 < len(authority) <= 200:  # the column's length
+        raise HTTPException(422, "authority must name who or what orders this hold, in at most 200 characters")
     h, _ = governance.place_legal_hold(ctx.db, tenant_id=ctx.tenant, evidence_id=evidence_id,
-                                       actor_id=ctx.actor.actor_id, authority=body.authority or "General Counsel",
-                                       reason=body.reason)
+                                       actor_id=ctx.actor.actor_id, authority=authority, reason=body.reason)
     evd.append_ledger_event(ctx.db, tenant_id=ctx.tenant, evidence_id=evidence_id, event_type="HOLD_PLACED",
                             actor_id=ctx.actor.actor_id, reason=body.reason, body={"authority": h.authority})
     ctx.db.commit()  # one transaction: projection, hold event, audit, outbox (engine) and ledger entry
@@ -238,8 +282,9 @@ def hold_events(evidence_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ, en
 @router.post("/evidence/{evidence_id}/erase")
 def erase(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("attest", human=True))):
     a = ctx.scoped(ctx.db.get(EvidenceArtifact, evidence_id), "evidence")
-    evd.erase_payload(ctx.db, a, ctx.actor.actor_id, body.reason)
+    stored = evd.erase_payload(ctx.db, a, ctx.actor.actor_id, body.reason)
     ctx.db.commit()
+    evd.delete_object(stored)  # only once the erasure is on record
     return _view(ctx.db, a)
 
 
@@ -361,15 +406,28 @@ def _checkpoint_view(cp: LedgerCheckpoint) -> dict:
     return d
 
 
+LEDGER_PAGE_MAX = 200  # the default this list always had, and the maximum of every paginated list
+
+
 @router.get("/ledger")
-def ledger(limit: int = 200, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def ledger(limit: int = Query(LEDGER_PAGE_MAX, ge=1, le=LEDGER_PAGE_MAX),
+           cursor: str | None = Query(None, min_length=1, max_length=2048),
+           event_type: str | None = Query(None, min_length=1, max_length=40, pattern=r"^[A-Z][A-Z_]*$"),
+           ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's ledger head, its latest checkpoints and its ledger events, newest first: 200 by default and at
+    most. `events_page` is the ZA-API-001 §04 page of the events; its cursor reaches the older ones (API-REQ-012), so
+    the whole chain can be read. `event_type` is an exact filter."""
     head = ctx.db.get(TenantLedgerHead, ctx.tenant)
-    events = ctx.db.execute(select(EvidenceLedgerEvent).where(EvidenceLedgerEvent.tenant_id == ctx.tenant)
-                            .order_by(EvidenceLedgerEvent.ledger_seq.desc()).limit(limit)).scalars().all()
+    q = select(EvidenceLedgerEvent).where(EvidenceLedgerEvent.tenant_id == ctx.tenant)
+    if event_type:
+        q = q.where(EvidenceLedgerEvent.event_type == event_type)
+    events = pagination.newest_first(ctx.db, q, EvidenceLedgerEvent.ledger_seq, EvidenceLedgerEvent.event_id, limit=limit,
+                                     cursor=cursor, scope=f"ledger:{ctx.tenant}", filters={"event_type": event_type},
+                                     pin=False)
     # The organisation's own 20 latest checkpoints only: not the cell's checkpoint history (security review L1).
     cps = [cp for cp, _ in evd.tenant_checkpoints(ctx.db, ctx.tenant)[:20]]
-    return {"head": to_dict(head) if head else None, "events": [to_dict(e) for e in events],
-            "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.key_id_of(keys.held_public_key())}
+    return {"head": to_dict(head) if head else None, "events": [to_dict(e) for e in events["items"]],
+            "events_page": events["page"], "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.key_id_of(keys.held_public_key())}
 
 
 @router.post("/ledger/verify")
@@ -395,25 +453,77 @@ class PackageIn(BaseModel):
     period_from: datetime
     period_to: datetime
     obligation_lineage_ids: list[str]
+    # Exact snapshots to package, at most one for each obligation named above: the only way to a historical one. Without
+    # one, an obligation's current assurance is packaged.
+    snapshot_ids: list[str] = []
     include_payloads: bool = True
+
+
+def _package_snapshots(ctx: Ctx, body: PackageIn, period) -> list[tuple[ObligationInstance, AssuranceSnapshot, bool]]:
+    """Each obligation, the snapshot packaged for it, and whether that is the obligation's current assurance.
+
+    The signed manifest names one legal entity and one assurance period (ZA-EVD-001 §17), so every snapshot in the
+    package is that entity's and for exactly that period. Unless the request names a snapshot, only one that states the
+    current assurance is packaged: a look-back at an earlier record is never taken in its place, and one that newer
+    records have overtaken is refused. A snapshot named by its ID may be either, and the package says which."""
+    named: dict[str, AssuranceSnapshot] = {}
+    for sid in dict.fromkeys(body.snapshot_ids):
+        s = ctx.scoped(ctx.db.get(AssuranceSnapshot, sid), "snapshot")
+        if s.entity_id != body.entity_id:
+            raise HTTPException(409, f"Snapshot {sid} belongs to another legal entity than this package")
+        if s.obligation_lineage_id not in body.obligation_lineage_ids:
+            raise HTTPException(409, f"Snapshot {sid} is of an obligation this package does not name")
+        if (ensure_utc(s.period_from), ensure_utc(s.period_to)) != period:
+            raise HTTPException(409, f"Snapshot {sid} is for another period than this package")
+        if s.obligation_lineage_id in named:
+            raise HTTPException(422, f"Only one snapshot of obligation {s.obligation_lineage_id} can be packaged")
+        named[s.obligation_lineage_id] = s
+    chosen = []
+    for lin in dict.fromkeys(body.obligation_lineage_ids):
+        o = ctx.db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == ctx.tenant,
+                                                            ObligationInstance.lineage_id == lin)).scalars().first()
+        if o is not None and o.entity_id != body.entity_id:
+            raise HTTPException(409, f"Obligation {lin} belongs to another legal entity than this package")
+        s = named.get(lin) or ctx.db.execute(select(AssuranceSnapshot).where(
+            AssuranceSnapshot.tenant_id == ctx.tenant, AssuranceSnapshot.obligation_lineage_id == lin,
+            AssuranceSnapshot.period_from == period[0], AssuranceSnapshot.period_to == period[1],
+            AssuranceSnapshot.lifecycle == "FROZEN", AssuranceSnapshot.perspective.in_(asr.CURRENT_PERSPECTIVES))
+            .order_by(AssuranceSnapshot.record_cutoff_seq.desc(), AssuranceSnapshot.created_at.desc(),
+                      AssuranceSnapshot.snapshot_id.desc())).scalars().first()
+        if o is None or not s:
+            raise HTTPException(409, f"No frozen assurance snapshot for obligation {lin} and this period states its current "
+                                     "assurance; create one first")
+        if s.lifecycle not in ("FROZEN", "SUPERSEDED_FOR_CURRENT_VIEW") or not asr.snapshot_intact(s):
+            raise HTTPException(409, f"Snapshot {s.snapshot_id} is not an intact frozen snapshot; it is not packaged")
+        why_not = asr.not_current_because(ctx.db, s, ctx.actor.actor_id)
+        if why_not and lin not in named:
+            raise HTTPException(409, f"Snapshot {s.snapshot_id} is no longer the current assurance of obligation {lin}: "
+                                     f"{why_not}. Create a new snapshot first, or name this one in snapshot_ids to "
+                                     "package it as historical")
+        chosen.append((o, s, why_not is None))
+    return chosen
 
 
 @router.post("/packages")
 def create_package(body: PackageIn, ctx: Ctx = Depends(authorize("package"))):
     ctx.scoped(ctx.db.get(LegalEntity, body.entity_id), "entity")
-    snaps, evs, ipe, ev_ids = [], [], [], set()
-    for lin in body.obligation_lineage_ids:
-        s = ctx.db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == ctx.tenant,
-                                                           AssuranceSnapshot.obligation_lineage_id == lin)
-                           .order_by(AssuranceSnapshot.created_at.desc())).scalars().first()
-        if not s:
-            raise HTTPException(409, f"No frozen assurance snapshot for obligation {lin}; create one first")
+    period = ensure_utc(body.period_from), ensure_utc(body.period_to)
+    if period[1] <= period[0]:
+        raise HTTPException(422, "Empty/negative assurance period prohibited")
+    # Nothing is recorded from here until the package is, and nothing read before is used: every record it states, whether
+    # its snapshots are current and the record cutoff it names are one state (evd.build_package).
+    lock_record_seq(ctx.db)
+    ctx.db.expire_all()
+    chosen = _package_snapshots(ctx, body, period)
+    snaps, evs, ipe, chains, ev_ids = [], [], [], [], set()
+    for o, s, _ in chosen:
         snaps.append(to_dict(s))
+        chains.append(proof_chain.proof_chain(ctx.db, ctx.tenant, s))
         ev_ids |= set(s.dependency_manifest.get("evidence", []))
-        o = ctx.db.execute(select(ObligationInstance).where(ObligationInstance.lineage_id == lin)).scalars().first()
-        for e in ctx.db.execute(select(ApplicabilityEvaluation).where(ApplicabilityEvaluation.subject_id == o.subject_id,
-                                                                      ApplicabilityEvaluation.obligation_definition_id == o.obligation_definition_id)).scalars():
-            evs.append(to_dict(e))
+        evs += proof_chain.evaluations_as_disclosed(ctx.db, ctx.db.execute(select(ApplicabilityEvaluation).where(
+            ApplicabilityEvaluation.tenant_id == ctx.tenant, ApplicabilityEvaluation.subject_id == o.subject_id,
+            ApplicabilityEvaluation.obligation_definition_id == o.obligation_definition_id)
+            .order_by(ApplicabilityEvaluation.record_seq, ApplicabilityEvaluation.evaluation_id)).scalars().all())
     arts = [ctx.scoped(ctx.db.get(EvidenceArtifact, e), "evidence") for e in sorted(ev_ids)]
     for a in arts:
         if a.source_run_id:
@@ -426,9 +536,10 @@ def create_package(body: PackageIn, ctx: Ctx = Depends(authorize("package"))):
                         "statement": f"{ie.overall_result} for SourceRun {run.source_run_id} under IPEPolicy {ie.ipe_policy_version_id} "
                                      f"and MappingContract {ie.mapping_contract_version_id}."})
     pkg = evd.build_package(ctx.db, tenant_id=ctx.tenant, entity_id=body.entity_id, period_from=body.period_from,
-                            period_to=body.period_to, evidence=arts, snapshots=snaps, evaluations=evs, ipe=ipe,
+                            period_to=body.period_to, evidence=arts, snapshots=snaps, evaluations=evs, ipe=ipe, chains=chains,
                             include_payloads=body.include_payloads, actor_id=ctx.actor.actor_id,
-                            record_cutoff_seq=current_watermark(ctx.db)["record_seq"])
+                            record_cutoff_seq=current_watermark(ctx.db)["record_seq"],
+                            current_snapshots=frozenset(s.snapshot_id for _, s, current in chosen if current))
     from ..platform import audit
     try:
         # EVD-REQ-035: export access to evidence is logged (EIP-05).
@@ -481,6 +592,8 @@ def verify_stored_package(package_id: str, ctx: Ctx = Depends(authorize("read", 
 
 
 MULTIPART_OVERHEAD = 64 * 1024  # boundaries and part headers around the uploaded file
+# Verifications at a time in this process: each may hold a whole package and its largest decompressed member in memory.
+_VERIFYING = threading.BoundedSemaphore(2)
 
 
 def verify_upload_body_limit() -> int:
@@ -489,22 +602,28 @@ def verify_upload_body_limit() -> int:
 
 
 @router.post("/packages/verify-upload")
-async def verify_upload(file: UploadFile = File(...)):
+async def verify_upload(request: Request, file: UploadFile = File(...)):
     """Public on purpose: ZA-EVD-001 §18 lets auditors and regulators validate a package without logging into Assure.
     It runs the same logic as the standalone verifier and touches no tenant data. The request body is capped while it
-    streams in (app.limits), the file is read here in bounded chunks, and the verifier bounds decompression."""
+    streams in (app.limits), the file is read here in bounded chunks, and the verifier bounds decompression. An address
+    may verify as often as it may use the other public endpoints (app.ratelimit), and only a few packages are in memory
+    at a time, whoever sent them; the others wait on disk."""
+    ratelimit.check(request, "package-verification")
     verifier = _load_verifier()
     cap = verifier.limits()["archive"]
     data = bytearray()
+    while not _VERIFYING.acquire(blocking=False):  # no thread is held while waiting: there are few
+        await asyncio.sleep(0.05)
     try:
         while chunk := await file.read(64 * 1024):
             data += chunk
             if len(data) > cap:
                 raise HTTPException(413, f"Package exceeds the {cap} byte limit")
+        # Hashing and decompression are CPU-bound: run them off the event loop so one upload cannot stall the API.
+        return await run_in_threadpool(verifier.verify, bytes(data), _verification_key())
     finally:
+        _VERIFYING.release()
         await file.close()
-    # Hashing and decompression are CPU-bound: run them off the event loop so one upload cannot stall the API.
-    return await run_in_threadpool(verifier.verify, bytes(data), _verification_key())
 
 
 @router.get("/trust/public-key")

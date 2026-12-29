@@ -20,9 +20,14 @@ import hmac
 import json
 import secrets
 import time
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
+
+# The optional paging of a list that is answered whole without it: `limit`, `cursor` or both ask for a page.
+LIST_PAGE_DEFAULT, LIST_PAGE_MAX = 50, 200
+PageLimit = Annotated[int | None, Query(ge=1, le=LIST_PAGE_MAX)]
+PageCursor = Annotated[str | None, Query(min_length=1, max_length=2048)]
 
 CURSOR_VERSION = 1
 CURSOR_TTL_SECONDS = 3600          # a page session lasts an hour; a later request starts again from the first page
@@ -117,3 +122,29 @@ def page(items: list, *, next_cursor: str | None, watermark: dict, limit: int) -
     """The ZA-API-001 §04 collection envelope."""
     return {"items": items, "page": {"next_cursor": next_cursor, "has_more": next_cursor is not None,
                                      "watermark": watermark, "limit": limit}}
+
+
+def newest_first(db, q, seq, row_id, *, scope: str, filters: dict, limit: int, cursor: str | None,
+                 pin: bool = True) -> dict:
+    """One page of the append-only records ``q`` selects, in the stable total order (``seq`` DESC, ``row_id`` DESC),
+    as the envelope above with the rows themselves as items. The record watermark is pinned on the first page. With
+    ``pin``, ``seq`` is the record sequence, and later pages leave out what was recorded after the watermark; a column
+    that only grows needs no such bound, since a new row always sorts before the pages already read."""
+    from sqlalchemy import and_, or_
+
+    from .platform import current_watermark
+    query = query_fingerprint({**filters, "sort": f"{seq.key}:desc,{row_id.key}:desc", "limit": limit})
+    watermark = current_watermark(db)
+    if cursor:
+        c = decode_cursor(cursor, scope=scope, query=query)
+        watermark["record_seq"] = c["watermark"]
+        last_seq, last_id = position(c, int, str)
+        q = q.where(or_(seq < last_seq, and_(seq == last_seq, row_id < last_id)))
+    if pin:
+        q = q.where(seq <= watermark["record_seq"])
+    rows = db.execute(q.order_by(seq.desc(), row_id.desc()).limit(limit + 1)).scalars().all()
+    more, rows = len(rows) > limit, rows[:limit]
+    nxt = (encode_cursor(scope=scope, query=query, position=[getattr(rows[-1], seq.key), getattr(rows[-1], row_id.key)],
+                         watermark=watermark["record_seq"]) if more else None)
+    return page(rows, next_cursor=nxt, limit=limit,
+                watermark={"cell_id": watermark["cell_id"], "record_seq": watermark["record_seq"]})

@@ -22,6 +22,8 @@ import { SeverityBadge } from "@/components/issues/IssueLifecycle";
 import { RaiseObligationIssueDialog, type RaiseIssueResult } from "@/components/issues/RaiseObligationIssue";
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 import { codeLabel, countOf } from "@/lib/codes";
+import { AssuranceStatus } from "@/components/obligations/AssuranceStatus";
+import { isLookBack, snapshotStanding } from "@/lib/currentAssurance";
 
 export default function Dossier() {
   const { lineage } = useParams<{ lineage: string }>();
@@ -151,9 +153,11 @@ function ObligationIssues({ issues, name, freshIssueId }: { issues: Issue[]; nam
 }
 
 /** The dossier in one view: from the legal requirement, through why it applies and who adopted it, to the controls,
- *  evidence and the latest assurance state. Read-only; every value is this obligation's own backend record. */
+ *  evidence and the current assurance. Read-only; every value is this obligation's own backend record. */
 function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | null) => string; go: (tab: string) => void; freshIssueId: string | null }) {
-  const latest = d.snapshots[0];
+  // The snapshot the current assurance is read from, of the period containing today: never simply the last one frozen, which
+  // can be of another period or a look-back.
+  const latest = d.snapshots.find((x: any) => x.snapshot_id === d.current_assurance?.snapshot_id);
   const implemented = d.controls.filter((c: any) => c.implementation).length;
   const missing = d.controls.length - implemented;
   const fulfilled = d.occurrences.filter((o: any) => o.fulfilled_at).length;
@@ -177,10 +181,10 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
     { label: "Evidence", about: "Each control's tests carry their own evidence (open a control); recurring duties also need evidence per occurrence.",
       status: d.occurrences.length ? <>{countOf(d.occurrences.length, "occurrence")} · {fulfilled} with fulfilment recorded</> : "No occurrences scheduled",
       action: tab("Occurrences") },
-    { label: "Assurance", about: "The most recently frozen snapshot, computed by the backend for a named period and record cutoff from everything above. Never edited by hand.",
-      status: latest ? <><Badge code={latest.state} /> {fmtDate(latest.period_from)} → {fmtDate(latest.period_to)} · <span title={`Recorded as ${latest.perspective}`}>{codeLabel(latest.perspective)}</span>
+    { label: "Assurance", about: "Of the period that contains today, from its newest snapshot of current records, computed by the backend from everything above. Never edited by hand.",
+      status: latest ? <><AssuranceStatus current={d.current_assurance} hasSnapshot /> {fmtDate(latest.period_from)} → {fmtDate(latest.period_to)} · <span title={`Recorded as ${latest.perspective}`}>{codeLabel(latest.perspective)}</span>
         · record cutoff <span className="mono text-[11px]">#{latest.record_cutoff_seq}</span> · frozen {fmtDate(latest.created_at, true)}
-        {latest.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"> · <ReasonList codes={latest.reason_codes} /></span>}</> : <Badge code="NOT_EVALUATED" label="Not assessed" title="No period snapshot has been frozen for this obligation yet" />,
+        {d.current_assurance.state && latest.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"> · <ReasonList codes={latest.reason_codes} /></span>}</> : <><AssuranceStatus current={d.current_assurance} hasSnapshot={d.snapshots.length > 0} />{d.snapshots.length > 0 && <span className="text-xs text-slate-500">Snapshots of other periods are kept as history under Period assurance.</span>}</>,
       action: tab("Period assurance") },
   ];
   return (
@@ -213,7 +217,7 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
 }
 
 function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; reload: () => void; onRaise?: (snapshotId: string) => void }) {
-  const [snapId, setSnapId] = useState<string | null>(d.snapshots[0]?.snapshot_id ?? null);
+  const [snapId, setSnapId] = useState<string | null>(d.current_assurance?.snapshot_id ?? d.snapshots[0]?.snapshot_id ?? null);
   const snap = useApi<any>(snapId ? `/snapshots/${snapId}` : null);
   const [seg, setSeg] = useState(0);
   const [from, setFrom] = useState("");
@@ -256,6 +260,8 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
   const shownVerdict = verdict && verdict.snapshotId === snapId && !preview ? verdict.result : null;
   const s = view?.segments?.[seg];
   const period = view ? view.period ?? [view.period_from, view.period_to] : null;
+  // What the snapshot shown is to the obligation now: its state below is the one it was frozen with, whatever came since.
+  const standing = snap.data && !preview ? snapshotStanding(snap.data, d.current_assurance) : null;
   const body = () => ({ period_from: new Date(from).toISOString(), period_to: new Date(to).toISOString(), record_cutoff_seq: cutoff ? Number(cutoff) : null });
   return (
     <div className="space-y-4">
@@ -275,7 +281,7 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
       <Card title={preview ? "Preview (not persisted)" : "Snapshot"} actions={<>
         {!preview && (
           <select aria-label="Snapshot" className="input py-1 text-xs" value={snapId ?? ""} onChange={(e) => { selectSnapshot(e.target.value); setPreview(null); }}>
-            {d.snapshots.map((x: any) => <option key={x.snapshot_id} value={x.snapshot_id}>{fmtDate(x.period_from)} → {fmtDate(x.period_to)} · {x.state} · cutoff #{x.record_cutoff_seq} · frozen {fmtDate(x.created_at, true)}</option>)}
+            {d.snapshots.map((x: any) => <option key={x.snapshot_id} value={x.snapshot_id}>{fmtDate(x.period_from)} → {fmtDate(x.period_to)} · {x.state}{isLookBack(x.perspective) && " · look-back"} · cutoff #{x.record_cutoff_seq} · frozen {fmtDate(x.created_at, true)}</option>)}
           </select>)}
         {preview && <button className="btn-ghost" onClick={() => setPreview(null)}>Back to snapshots</button>}
         {!preview && snapId && <button className="btn-ghost" disabled={rep.busy} aria-busy={rep.busy || undefined} onClick={reproduce}>{rep.busy ? "Reproducing…" : "Reproduce"}</button>}
@@ -293,8 +299,9 @@ function Period({ d, lineage, reload, onRaise }: { d: any; lineage: string; relo
           : <p className="text-sm text-slate-500">No snapshot yet. Preview or freeze one above.</p>)}
         {view && (
           <div className="space-y-4">
+            {standing && standing.kind !== "current" && <Notice tone={standing.kind === "out-of-date" ? "warn" : "info"}><span className="font-medium">{standing.label}.</span> {standing.meaning}</Notice>}
             <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm">Whole-period state</span><Badge code={view.state} />
+              <span className="text-sm">{standing && standing.kind !== "current" ? "Whole-period state when frozen" : "Whole-period state"}</span><Badge code={view.state} />
               <span className="text-xs text-slate-600">{fmtDate(period[0])} → {fmtDate(period[1])} (end exclusive)</span>
               {view.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"><ReasonList codes={view.reason_codes} /></span>}
               <TreatmentList treatments={view.exception_treatments} />

@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
+from .. import pagination
 from ..engines import connectors as registry
+from ..engines import idempotency
 from ..engines import ipe as ipe_engine
 from ..engines.evidence import EvidenceKeyUnavailable
 from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionContractVersion, IPEAnomaly, IPEEvaluation,
-                      IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition)
+                      IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition, TestRun)
 from ..platform import audit, ensure_utc, to_dict
 from ..security import DEV_HEADER, DOSSIER_READ, READ, Ctx, authorize, entity_of
 from .evidence import record_refused_capture
@@ -35,19 +37,27 @@ def connectors(ctx: Ctx = Depends(authorize(*READ, "certify_connectors"))):
             for i in ctx.db.execute(select(ConnectorInstallation).where(ConnectorInstallation.tenant_id == ctx.tenant,
                                                                         ConnectorInstallation.connector_id == c.connector_id)).scalars():
                 x = to_dict(i)
-                last = ctx.db.execute(select(SourceRun).where(SourceRun.installation_id == i.installation_id)
-                                      .order_by(SourceRun.started_at.desc())).scalars().first()
+                runs = ctx.db.execute(select(SourceRun).where(SourceRun.installation_id == i.installation_id)
+                                      .order_by(SourceRun.started_at.desc())).scalars().all()
+                last = runs[0] if runs else None
+                # Freshness counts from the last run that succeeded (ZA-IPE-001 §17, IPE-REQ-030, FR-CON-004/005), read
+                # from the runs: installation.last_run_at was moved by failed runs too until 28 December 2026.
+                succeeded = next((r for r in runs if r.run_outcome == "SUCCESS"), None)
                 lastv = None
-                for r in ctx.db.execute(select(SourceRun).where(SourceRun.installation_id == i.installation_id)
-                                        .order_by(SourceRun.started_at.desc())).scalars():
+                for r in runs:
                     ie = ipe_engine.bound_evaluation(ctx.db, r)
                     if ie and ie.overall_result == "IPE_VERIFIED":
                         lastv = r
                         break
-                due = ensure_utc(i.last_run_at) + timedelta(days=i.schedule_days) if i.last_run_at else None
+                x["last_run_at"] = succeeded.completed_at if succeeded else None
+                due = ensure_utc(succeeded.completed_at) + timedelta(days=i.schedule_days) if succeeded else None
                 x["last_source_run"] = to_dict(last) if last else None
+                x["last_successful_run"] = to_dict(succeeded) if succeeded else None
                 x["last_ipe_verified_run"] = to_dict(lastv) if lastv else None
-                x["freshness"] = ("STALE" if due and due < datetime.now(timezone.utc) else "CURRENT") if due else "NEVER_RUN"
+                if last is None:
+                    x["freshness"] = "NEVER_RUN"
+                else:
+                    x["freshness"] = "CURRENT" if due and due >= datetime.now(timezone.utc) else "STALE"
                 x["next_expected_run"] = due
                 missing = set()
                 for ext in d["extraction_contracts"]:
@@ -71,9 +81,37 @@ class RunIn(BaseModel):
     payload: dict
 
 
+# Idempotency-Key operation class of POST /ipe/source-runs (engines/idempotency.py; platform_idempotency_record).
+RUN_OPERATION = "source_run.execute"
+
+
+def _run_answer(run, manifest, evaluation, evidence_id: str, test_run) -> dict:
+    return {"source_run": to_dict(run), "population_manifest": to_dict(manifest), "ipe_evaluation": to_dict(evaluation),
+            "evidence_id": evidence_id, "test_run": to_dict(test_run) if test_run else None}
+
+
+def _as_executed(ctx: Ctx, run_id: str, test_definition_id: str | None) -> dict:
+    """The answer the request that made this run got: the run's own evaluation and its own test result (the first over it,
+    if the test has a criterion a run can answer), not what was recorded about the run afterwards."""
+    run = ctx.scoped(ctx.db.get(SourceRun, run_id), "source run")
+    test = ctx.db.get(TestDefinition, test_definition_id) if test_definition_id else None
+    result = None
+    if test and test.tenant_id == ctx.tenant and test.criterion:
+        result = ctx.db.execute(select(TestRun).where(
+            TestRun.tenant_id == ctx.tenant, TestRun.source_run_id == run_id,
+            TestRun.test_definition_id == test_definition_id).order_by(TestRun.record_seq)).scalars().first()
+    manifest = ctx.db.execute(select(PopulationManifest).where(PopulationManifest.source_run_id == run_id)).scalars().first()
+    return _run_answer(run, manifest, ipe_engine.bound_evaluation(ctx.db, run), run.evidence_ids[0], result)
+
+
 @router.post("/ipe/source-runs")
-def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence"))):
+def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence")),
+                idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     """Execute a connector extraction (payload = what the source returned) and evaluate IPE.
+
+    With an ``Idempotency-Key`` (FR-CON-003 "Connector runs are idempotent"; ZA-IPE-001 §05 REQUESTED "idempotency key";
+    EVD-REQ-038) a retry gets the run the first request made and writes nothing; the key with another request is 409
+    idempotency_conflict (engines/idempotency.py, as for POST /test-runs).
 
     DISABLED outside dev/test: a client-posted payload cannot prove system-direct provenance (audit F4, IPE-REQ-002/003).
     The certified connector-worker path replaces it (backend build plan, Week 3)."""
@@ -84,6 +122,10 @@ def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence"))):
     pol = ctx.db.get(IPEPolicyVersion, body.ipe_policy_version_id)
     if not pol:
         raise HTTPException(404, "IPE policy")
+    request = body.model_dump()
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=RUN_OPERATION, key=idempotency_key, request=request)
+    if done is not None:
+        return _as_executed(ctx, done, body.test_definition_id)
     try:
         r = ipe_engine.execute_source_run(ctx.db, tenant_id=ctx.tenant, installation=inst, payload=body.payload,
                                           actor_id=ctx.actor.actor_id, ipe_policy=pol,
@@ -91,23 +133,35 @@ def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence"))):
     except EvidenceKeyUnavailable:
         record_refused_capture(ctx, entity_id)
         raise
+    idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=RUN_OPERATION, key=idempotency_key, request=request,
+                         result_ref=r["source_run"].source_run_id)
     ctx.db.commit()
-    return {"source_run": to_dict(r["source_run"]), "population_manifest": to_dict(r["population_manifest"]),
-            "ipe_evaluation": to_dict(r["ipe_evaluation"]), "evidence_id": r["evidence"].evidence_id,
-            "test_run": to_dict(r["test_run"]) if r["test_run"] else None}
+    return _run_answer(r["source_run"], r["population_manifest"], r["ipe_evaluation"], r["evidence"].evidence_id, r["test_run"])
 
 
 @router.get("/ipe/source-runs")
-def runs(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def runs(limit: pagination.PageLimit = None, cursor: pagination.PageCursor = None,
+         ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """Every run, newest first, as a plain list; with `limit` or `cursor`, one page of it in the ZA-API-001 §04 envelope
+    (API-REQ-012), 50 by default and at most 200, as on the assurance lists."""
+    q = select(SourceRun).where(SourceRun.tenant_id == ctx.tenant)
+    page = None
+    if limit is not None or cursor is not None:
+        page = pagination.newest_first(ctx.db, q, SourceRun.record_seq, SourceRun.source_run_id, filters={},
+                                       scope=f"source-runs:{ctx.tenant}", limit=limit or pagination.LIST_PAGE_DEFAULT,
+                                       cursor=cursor)
+    rows = page["items"] if page else ctx.db.execute(q.order_by(SourceRun.started_at.desc())).scalars().all()
+    bound = ipe_engine.bound_evaluations(ctx.db, rows)
+    names = dict(ctx.db.execute(select(ConnectorInstallation.installation_id, ConnectorDefinition.name).join(
+        ConnectorDefinition, ConnectorDefinition.connector_id == ConnectorInstallation.connector_id)
+        .where(ConnectorInstallation.tenant_id == ctx.tenant)).all())
     out = []
-    for r in ctx.db.execute(select(SourceRun).where(SourceRun.tenant_id == ctx.tenant).order_by(SourceRun.started_at.desc())).scalars():
-        d = to_dict(r)
-        ie = ipe_engine.bound_evaluation(ctx.db, r)
+    for r in rows:
+        d, ie = to_dict(r), bound.get(r.source_run_id)
         d["ipe"] = {k: getattr(ie, k) for k in ("completeness_result", "accuracy_result", "overall_result", "reason_codes")} if ie else None
-        inst = ctx.db.get(ConnectorInstallation, r.installation_id)
-        d["connector"] = ctx.db.get(ConnectorDefinition, inst.connector_id).name
+        d["connector"] = names[r.installation_id]
         out.append(d)
-    return out
+    return {**page, "items": out} if page else out
 
 
 @router.get("/ipe/source-runs/{run_id}")

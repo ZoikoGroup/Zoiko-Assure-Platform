@@ -10,7 +10,7 @@ import { LINK, PANEL, PANEL_TITLE, codeWords, countriesOf, entitiesOf, plural, s
 /* A. Organisation information. The organisation record (GET /org/tenant: status, contracting region, isolation tier,
    registration date) is read only for the roles it is served to; everyone who sees the Overview gets the name and
    identifier from their own session and the legal entities from GET /dashboard. Assure keeps an assurance period per
-   obligation snapshot, so the period shown is the one the latest snapshots cover, never an organisation-wide claim. */
+   obligation snapshot, so the period shown is the one containing today that they cover, never an organisation-wide claim. */
 
 const pending = <span role="status" aria-label="Loading" className="skeleton inline-block h-3.5 w-24 align-middle" />;
 const muted = (text: string) => <span className="text-slate-500">{text}</span>;
@@ -44,11 +44,11 @@ export function OrganisationCard({ r, me, opens }: { r: Reads; me: Me | null; op
     </>)],
     ["Jurisdictions", fromEntities(countries.length ? countries.join(", ") : "—")],
     ["Home cells", fromEntities(homes.length ? homes.map((h) => (regions.get(h) ? `${h} · ${regions.get(h)}` : h)).join(", ") : "—")],
-    ["Assurance snapshot period", !p ? (dash === "loading" ? pending : muted("Unavailable"))
+    ["Current assurance period", !p ? (dash === "loading" ? pending : muted("Unavailable"))
       : p.adopted === 0 ? "No adopted obligations"
-      : p.covered === 0 ? "No assurance snapshot yet"
+      : p.covered === 0 ? "No snapshot of a period containing today"
       : (
-        <span title="The period each adopted obligation's latest assurance snapshot covers. Periods are kept per obligation; there is no organisation-wide reporting period.">
+        <span title="The period containing today that each adopted obligation has an assurance snapshot of. Periods are kept per obligation; there is no organisation-wide reporting period.">
           {p.distinct.length === 1 ? fmtRange(p.distinct[0]) : `${fmtDate(p.earliest)} → ${fmtDate(p.latest)}`}
           <span className="block text-[12px] text-slate-500">
             {p.distinct.length > 1 ? `${p.distinct.length} different periods · ` : ""}{p.covered} of {plural(p.adopted, "obligation")}

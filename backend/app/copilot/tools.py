@@ -49,10 +49,10 @@ def _validate(t: Tool) -> None:
 # name -> the platform READ route it wraps. Resolved from the real route table, so a rename or a removed guard fails loudly.
 WRAPPED = {"/dashboard": "dashboard", "/dashboard/attention": "attention", "/obligations": "obligations", "/controls": "controls",
            "/issues": "issues", "/evidence": "evidence", "/fact-requests": "fact_requests", "/evidence-conflicts": "evidence_conflicts"}
-# The pinned value of every non-ctx parameter, per tool (checked by _validate). T2-13 gave these three lists an opt-in page:
+# The pinned value of every non-ctx parameter, per tool (checked by _validate). These four lists have an opt-in page (T2-13):
 # limit and cursor both None is the unpaged register they answered before, so each tool reads exactly what it read then.
 PINNED = {"obligations": {"limit": None, "cursor": None}, "controls": {"limit": None, "cursor": None},
-          "issues": {"limit": None, "cursor": None}}
+          "issues": {"limit": None, "cursor": None}, "evidence": {"limit": None, "cursor": None}}
 TOOLS: dict[str, Tool] = {}
 _LOAD_LOCK = threading.Lock()
 

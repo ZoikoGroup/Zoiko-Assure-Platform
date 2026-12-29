@@ -1,0 +1,18 @@
+# Nothing enters the frontend build unless it is named here: .env files, node_modules and .next stay out.
+*
+!package.json
+!package-lock.json
+!next.config.ts
+!postcss.config.mjs
+!tsconfig.json
+!app
+!components
+!lib
+!public
+
+# Never, not even inside the folders above.
+**/*.test.mjs
+**/.env*
+**/*.pem
+**/*.key
+**/*.log

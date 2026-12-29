@@ -65,15 +65,28 @@ class AuditReceipt(Base):
     recorded_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
 
 
+class WrongDatabase(RuntimeError):
+    """The database given is not one to work on here. Says why, and never which one: a URL can hold a password."""
+
+    def __init__(self, why: str):
+        super().__init__(f"{why}. Nothing was changed.")
+
+
 class Store:
     def __init__(self, url: str):
         kw = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {"pool_pre_ping": True}
-        self.engine = create_engine(url, **kw)
+        self.engine = create_engine(url, hide_parameters=True, **kw)  # what a visitor wrote stays out of its errors
         self._sessionmaker = sessionmaker(self.engine, expire_on_commit=False)
 
     def create_schema(self) -> None:
-        """Mock/integration only. Production schema is created by reviewed migrations, never by the API process."""
-        Base.metadata.create_all(self.engine)
+        """The tables of a mock database: an SQLite file that is new or holds nothing but Evidox's. Any other schema is
+        created by reviewed migrations, never by a command or the API process."""
+        from .installation import holds_evidox
+        if self.engine.dialect.name != "sqlite":
+            raise WrongDatabase("Evidox makes its own tables only in a local SQLite file; elsewhere reviewed migrations do")
+        with self.engine.begin() as conn:
+            holds_evidox(conn)  # refuses a file that is not Evidox's
+            Base.metadata.create_all(conn)
 
     def session(self) -> Session:
         return self._sessionmaker()

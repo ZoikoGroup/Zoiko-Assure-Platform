@@ -5,6 +5,7 @@ import type { ComponentProps } from "react";
 import { SearchX } from "lucide-react";
 import { A, Badge, Button, DataTable, EmptyState } from "@/components/ui";
 import type { Column } from "@/components/ui";
+import { AssurancePeriod, AssuranceStatus } from "@/components/obligations/AssuranceStatus";
 import { codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { ASSURANCE_MEANING, LIFECYCLE_MEANING, assessmentRank, keyOf, scheduleLabel, subjectNameOf, timeOf, titleOf } from "./model";
@@ -54,20 +55,21 @@ function ObligationCell({ o }: { o: ObligationRecord }) {
 }
 
 function AssessmentCell({ o }: { o: ObligationRecord }) {
-  const s = o.latest_snapshot;
-  if (!s) return <Badge code="NOT_EVALUATED" label="Not assessed" title="No period snapshot has been frozen for this obligation yet." />;
-  const meaning = ASSURANCE_MEANING[s.state];
+  const s = o.latest_snapshot, now = o.current_assurance, state = now?.state;
+  const meaning = state ? ASSURANCE_MEANING[state] : undefined;
+  const badge = <AssuranceStatus current={o.current_assurance} hasSnapshot={!!s} title={meaning ? `${state}: ${meaning}` : undefined} />;
+  if (!s && !now?.snapshot_id) return badge;
   return (
     <>
-      <Badge code={s.state} title={meaning ? `${s.state}: ${meaning}` : undefined} />
-      <div className="mt-1 text-[11px] text-slate-600 sm:whitespace-nowrap">{fmtDate(s.period_from)} → {fmtDate(s.period_to)}</div>
-      {s.perspective && <div className="text-[11px] text-slate-500" title={`Recorded as ${s.perspective}`}>{codeLabel(s.perspective)}</div>}
+      {badge}
+      <div className="mt-1 text-[11px] text-slate-600 sm:whitespace-nowrap"><AssurancePeriod current={now} last={s} /></div>
+      {now?.perspective && <div className="text-[11px] text-slate-500" title={`Recorded as ${now.perspective}`}>{codeLabel(now.perspective)}</div>}
     </>
   );
 }
 
 /** The register's rows (already searched and filtered), sorted in the browser by the column headers. Columns appear as
- *  the width allows: phones show the obligation and its latest assessment, wider screens add the rest. */
+ *  the width allows: phones show the obligation and its current assurance, wider screens add the rest. */
 export function RegisterTable({ rows, onClear }: { rows: ObligationRecord[]; onClear: () => void }) {
   const columns = useMemo<Column<ObligationRecord>[]>(() => [
     { key: "obligation", header: "Obligation", sortValue: (o) => textKey(titleOf(o) ?? keyOf(o)), render: (o) => <ObligationCell o={o} /> },
@@ -81,7 +83,7 @@ export function RegisterTable({ rows, onClear }: { rows: ObligationRecord[]; onC
     { key: "lifecycle", header: "Lifecycle", className: "hidden sm:table-cell", sortValue: (o) => o.lifecycle, render: (o) => <LifecycleBadge code={o.lifecycle} /> },
     { key: "valid", header: "Valid", className: "hidden xl:table-cell", sortValue: (o) => timeOf(o.valid_from),
       render: (o) => <><div className="whitespace-nowrap text-xs text-slate-700">{fmtDate(o.valid_from)}</div><div className="whitespace-nowrap text-[11px] text-slate-500">→ {validTo(o)}</div></> },
-    { key: "assessment", header: "Latest assessment", sortValue: assessmentRank, render: (o) => <AssessmentCell o={o} /> },
+    { key: "assessment", header: "Current assurance", sortValue: assessmentRank, render: (o) => <AssessmentCell o={o} /> },
     { key: "exceptions", header: "Exceptions", className: "hidden xl:table-cell", sortValue: (o) => exceptionsOf(o) ?? -1,
       render: (o) => { const n = exceptionsOf(o); return n == null ? "—" : n > 0 ? <ExceptionsBadge n={n} /> : <span className="text-xs text-slate-500">None</span>; } },
   ], []);

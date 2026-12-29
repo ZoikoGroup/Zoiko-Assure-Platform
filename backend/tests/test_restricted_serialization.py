@@ -365,10 +365,9 @@ def test_a_row_cannot_be_written_by_the_other_json_writers(client, world):
 
 def test_no_other_code_writes_a_rows_columns():
     """to_dict is the one place a mapped row becomes a response. The uses below were reviewed and touch no restricted
-    table: a name list of fact value columns, a column list of assurance snapshots, and the cache's encoder, which is
-    given already serialised values."""
+    table: a name list of fact value columns, and the cache's encoder, which is given already serialised values."""
     app_dir = pathlib.Path(__file__).resolve().parent.parent / "app"
     writers = re.compile(r"__table__\.columns|jsonable_encoder|from_attributes|\bvars\(|\.__dict__\b")
     found = {p.relative_to(app_dir).as_posix() for p in app_dir.rglob("*.py")
              if "evidox" not in p.relative_to(app_dir).parts and writers.search(p.read_text(encoding="utf-8"))}
-    assert found == {"platform.py", "engines/facts.py", "routers/assurance.py", "cache.py"}, found
+    assert found == {"platform.py", "engines/facts.py", "cache.py"}, found

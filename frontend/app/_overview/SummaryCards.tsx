@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import { codeLabel } from "@/lib/codes";
+import { NOT_ASSESSED, NOT_ASSESSED_MEANING, OUT_OF_DATE, PERIOD_UNCLEAR } from "@/lib/currentAssurance";
 import { Badge, LoadingSkeleton } from "@/components/ui";
 import {
   LINK, PANEL, PANEL_TITLE, evidenceGaps, list, monthLabel, plural, stateOf, tally,
-  type Dashboard, type Open, type Read, type Reads,
+  type AssuranceState, type Dashboard, type Open, type Read, type Reads,
 } from "./types";
 
 /* B. Key figures. Each figure is a count the backend records, opens the screen where it is worked (pre-filtered where
@@ -89,7 +90,7 @@ export function keyFigures(r: Reads, open: Open): { key: Kpi[]; more: Kpi[] } {
       value: d?.open_fact_requests, ...dash,
       detail: d ? `Open fact requests raised by evaluations that could not decide applicability (uncertain): ${d.open_fact_requests}` : undefined },
     { key: "adopted", label: "Adopted obligations", hint: "applicable, in scope", tone: "ink", href: "/obligations", value: adopted, ...dash,
-      detail: totals ? `By latest assurance state: ${list(Object.entries(totals).map(([k, v]): [string, number] => [codeLabel(k).toLowerCase(), v]))}. ${d?.denominator_rule ?? ""}` : undefined },
+      detail: totals ? `By current assurance: ${list(Object.entries(totals).map(([k, v]): [string, number] => [(NO_STATE[k as AssuranceState]?.label ?? codeLabel(k)).toLowerCase(), v]))}. ${d?.denominator_rule ?? ""}` : undefined },
     { key: "tests", label: "Test runs (6 months)", tone: "ink", href: "/controls",
       value: runs ? runs.PASS + runs.FAIL + runs.OTHER : undefined, ...dash,
       hint: runs ? `${runs.PASS} pass · ${runs.FAIL} fail${runs.OTHER ? ` · ${runs.OTHER} other` : ""}` : "control tests",
@@ -173,7 +174,14 @@ function FigureRow({ k, link }: { k: Kpi; link: boolean }) {
   ) : <div title={k.detail} className="flex items-center gap-3 py-3">{body}</div>;
 }
 
-/** Adopted obligations by their latest assurance state (GET /dashboard `assurance_totals`). Not a score. */
+/** The counts of `assurance_totals` that are not an assurance state, in words. */
+const NO_STATE: Partial<Record<AssuranceState, { label: string; meaning: string }>> = {
+  NOT_CURRENT: { label: OUT_OF_DATE, meaning: "Newer records have overtaken the current period's snapshot, so there is no current state until a new one is frozen." },
+  NO_SNAPSHOT: { label: NOT_ASSESSED, meaning: NOT_ASSESSED_MEANING },
+  PERIOD_AMBIGUOUS: { label: PERIOD_UNCLEAR, meaning: "More than one assessed period contains today, and no rule says which one is current, so there is no current state." },
+};
+
+/** Adopted obligations by their current assurance (GET /dashboard `assurance_totals`). Not a score. */
 export function AssurancePosition({ dash, opens }: { dash: Read<Dashboard>; opens: (href: string) => boolean }) {
   const d = dash.data;
   const s = stateOf(dash);
@@ -181,12 +189,12 @@ export function AssurancePosition({ dash, opens }: { dash: Read<Dashboard>; open
   return (
     <section aria-labelledby="coverage-h" className={`${PANEL} px-6 pb-5 pt-5`}>
       <h2 id="coverage-h" className="text-[18px] font-semibold leading-6 text-slate-900">Obligation assurance</h2>
-      <p className="mt-0.5 text-[12px] text-slate-500" title={d?.denominator_rule}>Adopted obligations by latest assurance state. Not a score.</p>
+      <p className="mt-0.5 text-[12px] text-slate-500" title={d?.denominator_rule}>Adopted obligations by current assurance, each for its period that contains today. Not a score.</p>
       {totals ? (
         <dl className="mt-3 space-y-2 text-[14px]">
-          {(["PROVEN", "NOT_PROVEN", "FAILING", "REQUIRES_REVIEW", "NO_SNAPSHOT"] as const).map((k) => (
+          {(["PROVEN", "NOT_PROVEN", "FAILING", "REQUIRES_REVIEW", "NOT_CURRENT", "NO_SNAPSHOT", "PERIOD_AMBIGUOUS"] as const).filter((k) => k !== "PERIOD_AMBIGUOUS" || totals[k] > 0).map((k) => (
             <div key={k} className="flex items-center justify-between gap-2">
-              <dt>{k === "NO_SNAPSHOT" ? <span className="text-[13px] text-slate-600">No period snapshot yet</span> : <Badge code={k} />}</dt>
+              <dt>{NO_STATE[k] ? <span className="text-[13px] text-slate-600" title={NO_STATE[k].meaning}>{NO_STATE[k].label}</span> : <Badge code={k} />}</dt>
               <dd className="font-semibold tabular-nums text-slate-900">{totals[k] ?? 0}</dd>
             </div>
           ))}

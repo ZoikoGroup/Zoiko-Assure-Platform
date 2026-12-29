@@ -155,7 +155,7 @@ export const FINDINGS: { title: string; detail: string; icon: LucideIcon }[] = [
   { title: "Evidence ledger is separate", icon: Link2Off, detail: "The evidence ledger is a separate store with its own chain mechanism. It does not cover these audit records." },
   { title: "Application-server clock", icon: Clock, detail: "recorded_at is taken from the application server's clock, in UTC." },
   { title: "Cell-wide record sequence", icon: ListOrdered, detail: "record_seq is one sequence for the whole cell, shared with other record types, so the audit records alone show gaps between numbers." },
-  { title: "Correlation ID not populated", icon: Hash, detail: "The correlation_id field exists but is not populated consistently. In the current code the audit writer does not set it." },
+  { title: "Correlation ID", icon: Hash, detail: "correlation_id holds the ID of the request that made the record. Records made outside a request, or before 28 December 2026, have none." },
   { title: "No retention or export", icon: FileDown, detail: "Retention rules and audit export are not implemented." },
   { title: "Partial redaction", icon: EyeOff, detail: "Redaction is partial rather than governed by a complete general policy. For example, a registry read records which filters were applied but not the search text, while an Organisation Admin appointment records the admin's e-mail address in full." },
 ];

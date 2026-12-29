@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from .. import codes
 from ..engines import applicability as appl
-from ..engines import catalog, keys, rules, selection
+from ..engines import catalog, custody, keys, rules, selection
 from ..engines.corrections import shadow_summary_for as _shadow_for
 from ..models import (ApplicabilityEvaluation, ContentRelease, ObligationDefinition, RuleDraft, RuleVersion, Subject,
                       new_id, utcnow)
@@ -24,9 +24,9 @@ CONTENT_STAFF = ("content_author", "content_peer_review", "content_legal_review"
 
 
 # ZA-RUL-001 §14 change classes (the only values a draft may carry; RUL §15 legal approval "approves interpretation and
-# change classification"). Which of them need a shadow impact before release is unchanged (publish): the three below may
-# publish without one; every other value, including a stored value that is not a §14 class, needs one (fail closed,
-# RUL-REQ-020).
+# change classification"). The three below may be released without a shadow impact, but only while the executable is
+# the one of the version they supersede (publish): the class is the author's own statement and proves nothing. Every
+# other value, including a stored value that is not a §14 class, always needs one (fail closed, RUL-REQ-020).
 CHANGE_CLASSES = ("EDITORIAL_METADATA", "SOURCE_MAPPING", "EXECUTABLE_NON_OUTCOME", "EXECUTABLE_OUTCOME", "TEMPORAL",
                   "DEPENDENCY", "CORRECTION")
 SHADOW_OPTIONAL_CHANGE_CLASSES = ("EDITORIAL_METADATA", "SOURCE_MAPPING", "EXECUTABLE_NON_OUTCOME")
@@ -560,11 +560,13 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
         raise HTTPException(409, {"error": "CORRECTION_TARGET_MISSING",
                                   "message": "A CORRECTION must correct a published release of this obligation "
                                              "definition; none exists."})
-    # ZA-RUL-001 §14: EDITORIAL_METADATA is a "Label/help text typo with no executable/source interpretation change",
-    # treated as one "only if executable artifact/hash unaffected". Its shadow exemption above therefore holds only when
-    # this release's executable artifact hash (h: the hash stored and signed below) equals that of the version it
-    # supersedes. A release that changes it, or that supersedes nothing, is an executable change whatever its declared
-    # class and needs its shadow impact like any other (RUL-REQ-019; RUL-REQ-020 fail closed). Nothing is written yet.
+    # The shadow exemption above holds only when this release's executable artifact hash (h: the hash stored and signed
+    # below) equals that of the version it supersedes. ZA-RUL-001 §14 says so of EDITORIAL_METADATA ("only if executable
+    # artifact/hash unaffected") and of SOURCE_MAPPING ("may be waived only ... because result hash unchanged"), and
+    # asks of EXECUTABLE_NON_OUTCOME "equivalence evidence", which nothing records: a shadow impact without transitions
+    # is that evidence. A release that changes the executable, or that supersedes nothing, is a rule change whatever its
+    # declared class (APP-REQ-013 "Rule changes MUST be shadow-evaluated before publication"; RUL-REQ-019, -020 fail
+    # closed). Nothing is written yet.
     # ZA-APP-001 §10: a shadow impact compares "current released outcome vs candidate outcome", and the "signed content
     # release records shadow summary" (step 7). A recorded report is therefore accepted only for the executable it
     # evaluated (h) against the version this release supersedes: after another release of this definition, or for any
@@ -576,10 +578,10 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
         raise HTTPException(409, "Shadow impact required before publication: the recorded shadow impact is not for "
                                  "this executable against the version this release supersedes (ZA-APP-001 §10); run "
                                  "it again.")
-    if d.change_class == "EDITORIAL_METADATA" and not d.shadow_report and (prev is None or prev.ast_hash != h):
-        raise HTTPException(409, "Shadow impact required before publication: an EDITORIAL_METADATA release must leave "
-                                 "the executable artifact of the version it supersedes unchanged (ZA-RUL-001 §14), "
-                                 "and this one does not.")
+    if not d.shadow_report and (prev is None or prev.ast_hash != h):
+        raise HTTPException(409, f"Shadow impact required before publication: a release declared {d.change_class} is "
+                                 "exempt only while it leaves the executable artifact of the version it supersedes "
+                                 "unchanged (ZA-RUL-001 §14), and this one does not.")
     # Impact targets, read and locked BEFORE the record sequence is taken (lock order: engines/applicability.
     # lock_decisions). The rule scope is held exclusively first, so an evaluation of this definition in progress
     # commits before the targets are read (and is re-evaluated), and none can start until this release commits.
@@ -632,7 +634,7 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     manifest = json.loads(canonical_json(manifest))
     mb = canonical_json(manifest)
     cr = ContentRelease(content_release_id=cr_id, label=body.label, manifest=manifest, manifest_hash=sha256_hex(mb),
-                        signature=keys.sign(mb),
+                        signature=custody.sign(ctx.db, mb),
                         signer_key_id=keys.signer_key_id(), changelog=body.changelog, shadow_summary=d.shadow_report,
                         released_by=ctx.actor.actor_id, cell_received_seq=seq,
                         correction_of_release_id=prev.content_release_id if (prev and d.change_class == "CORRECTION") else None)

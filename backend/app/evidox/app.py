@@ -25,8 +25,10 @@ from . import admin_api, corpus, events, flags, pipeline, readiness
 from . import handoff as handoff_mod
 from .sink import build_sink
 from .model_adapter import Gateway
+from .. import logs
 from ..limits import BodyLimit
 from .config import MAX_BODY_BYTES, MAX_TEXT_CHARS, Settings, key_digest
+from .installation import named_database, verify_database
 from .ratelimit import SlidingWindow
 from .schemas import (AnswerRequest, AnswerResponse, DisableGenerationRequest, FeedbackRequest, HandoffRequest, SessionLimits,
                       SessionRequest, SessionResponse)
@@ -57,11 +59,16 @@ class ApiError(Exception):
 
 def create_app(settings: Settings | None = None, store: Store | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    logs.configure()  # as for the platform's API: what visitors write or leave as a contact is no matter for a log
     if problems := readiness.startup_problems(settings):
         raise RuntimeError("Evidox refuses to start: " + "; ".join(problems))
+    # Refused in any of these lines, there is no app, so nothing is served or written.
+    named_database(settings, store, changes=True)  # mode, environment and address, as for a command that changes something
     store = store or Store(settings.database_url)
     if settings.mode == "mock":
-        store.create_schema()
+        store.create_schema()  # in a local file with no tables but Evidox's
+    else:
+        verify_database(store)
     window = SlidingWindow()
     gateway = Gateway(settings)
     sink = build_sink(settings)

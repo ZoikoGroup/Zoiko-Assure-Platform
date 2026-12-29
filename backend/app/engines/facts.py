@@ -191,6 +191,25 @@ def overlapping_current_revisions(db: Session, *, tenant_id: str, subject: Subje
     return sorted(hit, key=lambda a: (ensure_utc(a.valid_from), a.revision_id))
 
 
+MACHINE_PROVENANCE = ("P1_SYSTEM_DIRECT", "P2_SYSTEM_DERIVED")
+
+
+def _replaces(cur: FactAssertion, provenance_class: str, source_ref: str | None, change_kind: str) -> bool:
+    """Whether a write closes the revision ``cur`` it overlaps. A change (correction, supersession, withdrawal) is about
+    the recorded knowledge and closes it, whoever recorded it; its reason is mandatory. A new assertion (CREATE) replaces
+    only what its own source said before: ZA-APP-001 §04 step 6 "Latest record wins is prohibited" (APP-REQ-005) and
+    ZA-DOM-001 "Conflicting authoritative feeds must become UNKNOWN/CONFLICT, not be silently resolved", so another
+    source's revision stays current and resolve_fact decides between them. The sources are the customer's attestations
+    together and each system source_ref by itself. An AI proposal (P5, "proposal only") never closes anything but an
+    earlier proposal, and gives way to every other assertion."""
+    if provenance_class == "P5_INFERRED_AI" or cur.provenance_class == "P5_INFERRED_AI":
+        return cur.provenance_class == "P5_INFERRED_AI"
+    if change_kind != "CREATE":
+        return True
+    return cur.provenance_class == provenance_class and (provenance_class not in MACHINE_PROVENANCE
+                                                         or cur.source_ref == source_ref)
+
+
 def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefinition, value,
                 valid_from: datetime, valid_to: datetime | None, provenance_class: str,
                 source_ref: str | None, actor_id: str, change_kind: str = "CREATE",
@@ -201,8 +220,6 @@ def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefini
         raise HTTPException(422, "Invalid change_kind")
     if change_kind != "CREATE" and not reason:
         raise HTTPException(422, "change_reason is mandatory for non-create changes")
-    if provenance_class == "P5_INFERRED_AI" and change_kind != "CREATE":
-        pass
     valid_from, valid_to = ensure_utc(valid_from), ensure_utc(valid_to)
     if valid_to is not None and valid_to <= valid_from:
         raise HTTPException(422, "Empty/negative valid range prohibited")
@@ -219,7 +236,8 @@ def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefini
     created: list[FactAssertion] = []
     corrected_ids = []
     for cur in current:
-        if not overlaps(cur.valid_from, cur.valid_to, valid_from, valid_to):
+        if not overlaps(cur.valid_from, cur.valid_to, valid_from, valid_to) \
+                or not _replaces(cur, provenance_class, source_ref, change_kind):
             continue
         cur.record_to_seq = seq  # close record slice — history preserved, never overwritten
         corrected_ids.append(cur.revision_id)
@@ -240,6 +258,12 @@ def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefini
             actor_id=actor_id))
     for c in created:
         db.add(c)
+    if corrected_ids:  # a conflict one of whose candidates is no longer current has been decided (the record stays)
+        for conflict in db.execute(select(FactConflict).where(
+                FactConflict.tenant_id == tenant_id, FactConflict.subject_id == subject.subject_id,
+                FactConflict.fact_definition_id == fd.fact_definition_id, FactConflict.status == "OPEN")).scalars():
+            if set(corrected_ids) & set(conflict.candidate_revision_ids or []):
+                conflict.status = "RESOLVED"
     db.flush()
     emit(db, event_type="fact.changed", aggregate_type="FactAssertion", aggregate_id=lineage, tenant_id=tenant_id,
          entity_id=subject.entity_id, record_seq=seq,
@@ -314,6 +338,9 @@ def resolve_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefin
         reason = rejected[0]["reason"] if rejected else "MISSING_REQUIRED_FACT"
         return {"known": False, "reason": reason, "rejected": rejected}
     values = {str(assertion_value(a)) for a in admissible}
+    # FactDefinition.conflict_policy: "ERROR_TO_UNKNOWN by default; rare deterministic precedence only where legally/
+    # content-reviewed" (§04). No precedence rule has been approved or implemented, so a definition that names any other
+    # policy resolves to UNKNOWN as well: it is never read as permission to pick a value.
     if len(values) > 1:
         if create_conflicts:
             ids = sorted(a.revision_id for a in admissible)

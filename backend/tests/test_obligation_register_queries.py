@@ -10,6 +10,9 @@ memory. Pinned here:
     exception states; another organisation's rows naming the same obligation lineage;
   * the number of SQL statements does not grow with the number of obligations;
   * the order stays the record order (record_from_seq, then revision ID), ties included;
+  * `current_assurance`, added since (H-A), is the exact per-snapshot answer; what it may state is in
+    test_current_assurance.py, and which period it is of in test_current_period.py (the snapshots here are of one period,
+    which contains the day the register is read on);
   * at the API, an organisation sees only its own obligations and counts, and a caller without dossier read is refused.
 
 Synthetic rows are written inside a transaction that is rolled back and the route function is called on it; the API
@@ -28,6 +31,7 @@ import pytest
 from sqlalchemy import event, select
 
 from conftest import H, add_principal
+from key_evidence_support import today_is
 
 TAG = secrets.token_hex(3).lower()
 AT = datetime(2026, 3, 4, 5, 6, 7, 123456, tzinfo=timezone.utc)
@@ -38,6 +42,11 @@ LARGE = 400
 def _app(client):
     """The schema and the seeded catalogue (obligation definitions) exist once the application has started."""
     return client
+
+
+@pytest.fixture(autouse=True)
+def within_the_period(monkeypatch):
+    today_is(monkeypatch, 2026, 3, 20)
 
 
 @contextmanager
@@ -65,9 +74,11 @@ def _count(db, fn):
 
 
 def _reference(db, tenant):
-    """The register as the per-row reads built it (the route before this change), for comparison only."""
+    """The register as the per-row reads built it (the route before this change), for comparison only, with each row's
+    current assurance as the exact check of its snapshot gives it (engines/assurance.py not_current_because)."""
+    from app.engines.assurance import not_current_because
     from app.models import AssuranceSnapshot, ExceptionRecord, ObligationDefinition, ObligationInstance, Subject
-    from app.platform import to_dict
+    from app.platform import current_watermark, to_dict, utc_instants
     from app.routers.assurance import _missing
     out = []
     for o in db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant,
@@ -86,6 +97,15 @@ def _reference(db, tenant):
                           .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())
                           ).scalars().first()
         d["latest_snapshot"] = {k: v for k, v in to_dict(snap).items() if k not in ("segments", "dependency_manifest")} if snap else None
+        why = not_current_because(db, snap, "probe") if snap else None
+        shown = {k: getattr(snap, k) if snap else None for k in ("snapshot_id", "period_from", "period_to", "perspective",
+                                                                 "record_cutoff_seq", "created_at")}
+        now = current_watermark(db)
+        d["current_assurance"] = utc_instants({
+            "status": "NO_SNAPSHOT" if snap is None else "NOT_CURRENT" if why else snap.state,
+            "state": snap.state if snap and not why else None, **shown, "not_current_because": why,
+            "valid_at": datetime(2026, 3, 20, 12, tzinfo=timezone.utc),
+            "record_watermark": {"cell_id": now["cell_id"], "record_seq": now["record_seq"]}})
         d["open_exceptions"] = db.query(ExceptionRecord).filter(ExceptionRecord.tenant_id == tenant,
                                                                 ExceptionRecord.target_id == o.lineage_id,
                                                                 ExceptionRecord.state == "APPROVED").count()
@@ -273,11 +293,11 @@ def test_the_statement_count_does_not_grow_with_the_register(n):
         before, old = _measure(db, _reference, t)
         _same(got, old)
         assert len(got) == n
-        assert statements == 5, statements  # obligations, definitions, subjects, latest snapshots, exception counts
+        assert statements == 6, statements  # obligations, definitions, subjects, watermark, snapshots, exception counts
         assert before >= 1 + 2 * n          # the per-row reads: at least a snapshot and a count per obligation
 
 
-def test_a_larger_register_is_the_same_and_stays_at_five_statements(capsys):
+def test_a_larger_register_is_the_same_and_stays_at_six_statements(capsys):
     with _session() as db:
         w = _World(db, "large")
         t = w.tenant()
@@ -291,7 +311,7 @@ def test_a_larger_register_is_the_same_and_stays_at_five_statements(capsys):
                 runs.append(time.perf_counter() - start)
             timings[name] = (statements, min(runs), out)
         _same(timings["batched"][2], timings["per_row"][2])
-        assert timings["batched"][0] == 5 and len(timings["batched"][2]) == LARGE
+        assert timings["batched"][0] == 6 and len(timings["batched"][2]) == LARGE
         with capsys.disabled():
             print(f"\n[obligation register, {LARGE} obligations] batched: {timings['batched'][0]} statements, "
                   f"{timings['batched'][1] * 1000:.1f} ms; per-row: {timings['per_row'][0]} statements, "

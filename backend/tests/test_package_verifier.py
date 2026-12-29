@@ -18,12 +18,11 @@ OK = ("PASS", "PASS_WITH_WARNINGS")
 
 
 @pytest.fixture(scope="module")
-def package(client) -> bytes:
+def package(client, demo_assurance) -> bytes:
     from app.engines.evidence import PACKAGE_DIR
-    obls = client.get("/api/obligations", headers=H("actor-cco")).json()
     pkg = client.post("/api/packages", headers=H("actor-audit"), json={
         "entity_id": "entity-eu", "period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z",
-        "obligation_lineage_ids": [o["lineage_id"] for o in obls if o["latest_snapshot"]]}).json()
+        "obligation_lineage_ids": demo_assurance}).json()
     return (PACKAGE_DIR / pkg["file_ref"]).read_bytes()
 
 

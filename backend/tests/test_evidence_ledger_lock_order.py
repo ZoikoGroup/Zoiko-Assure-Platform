@@ -42,6 +42,8 @@ from test_lock_order_concurrency import (LEDGER_HEAD, REASON, SEQUENCE, Gate, Re
                                          _session, _stored, _waits_for_row_of, api, deadlocks, pg)
 
 TAG = secrets.token_hex(3)
+HOLD = {**REASON, "authority": "General Counsel"}
+PERIOD = datetime(2026, 7, 1, tzinfo=timezone.utc), datetime(2026, 10, 1, tzinfo=timezone.utc)  # of snapshot and package
 _n = iter(range(100_000))
 ROUNDS = 5
 
@@ -131,10 +133,12 @@ def _organisation(api) -> SimpleNamespace:
     return o
 
 
+COVERED_FROM = datetime.now(timezone.utc)  # one period for the module: the same upload sent again states the same coverage
+
+
 def _upload(api, o, headers: dict, title: str, key: str | None = None):
-    now = datetime.now(timezone.utc)
-    data = {"entity_id": o.entity, "title": title, "coverage_from": now.isoformat(),
-            "coverage_to": (now + timedelta(days=1)).isoformat()}
+    data = {"entity_id": o.entity, "title": title, "coverage_from": COVERED_FROM.isoformat(),
+            "coverage_to": (COVERED_FROM + timedelta(days=1)).isoformat()}
     if key:
         data["idempotency_key"] = key
     content = f"evidence {title}"
@@ -288,7 +292,7 @@ def test_each_ledger_write_takes_the_record_sequence_before_the_head(t, route):
     o = _organisation(api)
     eid = o.existing
     if route == "release-hold":
-        assert api.post(f"/api/evidence/{eid}/hold", headers=o.cco_h, json=REASON).status_code == 200
+        assert api.post(f"/api/evidence/{eid}/hold", headers=o.cco_h, json=HOLD).status_code == 200
     if route == "supersede":
         successor = _upload(api, o, o.h1, f"Successor {TAG} {next(_n)}")().json()["evidence_id"]
     call = {"upload": _upload(api, o, o.h1, f"Traced {TAG} {next(_n)}"),
@@ -296,7 +300,7 @@ def test_each_ledger_write_takes_the_record_sequence_before_the_head(t, route):
             "supersede": lambda: api.post(f"/api/evidence/{eid}/supersede", headers=o.h1,
                                           json={**REASON, "successor_evidence_id": successor}),
             "invalidate": _invalidate(api, o, eid),
-            "hold": lambda: api.post(f"/api/evidence/{eid}/hold", headers=o.cco_h, json=REASON),
+            "hold": lambda: api.post(f"/api/evidence/{eid}/hold", headers=o.cco_h, json=HOLD),
             "release-hold": lambda: api.post(f"/api/evidence/{eid}/release-hold", headers=o.cco_h, json=REASON),
             "erase": lambda: api.post(f"/api/evidence/{eid}/erase", headers=o.cco_h, json=REASON),
             "checkpoint": lambda: api.post("/api/ledger/checkpoint", headers=o.auditor_h)}[route]
@@ -351,8 +355,8 @@ def test_ledger_writes_answer_as_before(client):
     assert r.status_code == 200 and r.json()["lifecycle"] == "INVALIDATED", r.text
     r = client.post(f"/api/evidence/{second}/verify", headers=o.auditor_h)
     assert r.status_code == 200 and r.json()["result"] == "VERIFIED", r.text
-    for step in ("hold", "release-hold"):
-        assert client.post(f"/api/evidence/{second}/{step}", headers=o.cco_h, json=REASON).status_code == 200
+    for step, body in (("hold", HOLD), ("release-hold", REASON)):
+        assert client.post(f"/api/evidence/{second}/{step}", headers=o.cco_h, json=body).status_code == 200
     r = client.post(f"/api/evidence/{eid}/erase", headers=o.cco_h, json=REASON)
     assert r.status_code == 200 and r.json()["payload_available"] is False, r.text
     ledger = _ledger(o)
@@ -367,36 +371,61 @@ def test_ledger_writes_answer_as_before(client):
 
 # ====================================================================================================== package build
 def _packaged_organisation(api) -> SimpleNamespace:
-    """`_organisation`, with what a package build needs: an adopted obligation and a frozen assurance snapshot whose
-    dependency manifest names the organisation's existing evidence (stored below the API, as a snapshot leaves them;
-    its digest computed as engines/assurance.py computes it, which the offline verifier checks)."""
+    """`_organisation`, with what a package build needs: an adopted obligation, with the attestation, determination and
+    evaluation behind it (copies of the seeded organisation's), and a frozen assurance snapshot whose dependency manifest
+    names it and the organisation's existing evidence (stored below the API, as a snapshot leaves them; its digest
+    computed as engines/assurance.py computes it, which the offline verifier checks)."""
     from app.db import AdminSession
-    from app.models import AssuranceSnapshot, ObligationInstance, new_id
+    from app.models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
+                            ObligationInstance, Subject, new_id)
     from app.platform import digest, next_record_seq
     o = _organisation(api)
-    o.lineage, now = new_id(), datetime.now(timezone.utc)
-    deps = {"evidence": [o.existing]}
+    o.lineage, subject = new_id(), new_id()
     with AdminSession() as db:
+        def copy(row, key: str, **values):
+            """The seeded row as this organisation's own."""
+            held = {c.key: getattr(row, c.key) for c in row.__table__.columns}
+            new = type(row)(**{**held, key: new_id(), "tenant_id": o.id, "record_seq" if "record_seq" in held else
+                               "record_from_seq": seq, **values})
+            db.add(new)
+            db.flush()
+            return new
         seq = next_record_seq(db)
-        db.add(ObligationInstance(lineage_id=o.lineage, tenant_id=o.id, entity_id=o.entity, subject_id=new_id(),
-                                  obligation_definition_id=new_id(), determination_revision_id=new_id(),
-                                  attestation_id=new_id(), owner_actor_id=o.cco.id, valid_from=now - timedelta(days=90),
-                                  record_from_seq=seq))
-        db.add(AssuranceSnapshot(tenant_id=o.id, entity_id=o.entity, obligation_lineage_id=o.lineage,
-                                 obligation_revision_id=new_id(), period_from=now - timedelta(days=30), period_to=now,
+        # The subject the copies are about. An evaluation always has one: without it, a later publication of the same
+        # obligation definition (another module's, in the same run) finds a target that does not exist.
+        db.add(Subject(subject_id=subject, tenant_id=o.id, entity_id=o.entity, subject_type="AI_ASSET",
+                       display_name=subject[:8]))
+        known, det, att, ev = db.execute(
+            select(ObligationInstance, ApplicabilityDetermination, AdoptionAttestation, ApplicabilityEvaluation)
+            .join(ApplicabilityDetermination, ApplicabilityDetermination.revision_id == ObligationInstance.determination_revision_id)
+            .join(AdoptionAttestation, AdoptionAttestation.attestation_id == ObligationInstance.attestation_id)
+            .join(ApplicabilityEvaluation, ApplicabilityEvaluation.evaluation_id == ApplicabilityDetermination.evaluation_id)
+            .where(ObligationInstance.tenant_id == "tenant-zoiko-group")).first()
+        ev = copy(ev, "evaluation_id", subject_id=subject)
+        det = copy(det, "revision_id", lineage_id=new_id(), evaluation_id=ev.evaluation_id, subject_id=subject)
+        att = copy(att, "attestation_id")
+        obligation = copy(known, "revision_id", lineage_id=o.lineage, entity_id=o.entity, subject_id=subject,
+                          determination_revision_id=det.revision_id, attestation_id=att.attestation_id, owner_actor_id=o.cco.id)
+        deps = {"obligation_revisions": [obligation.revision_id], "expression_versions": [], "control_implementations": [],
+                "control_evaluation_digests": [], "test_runs": [], "evidence": [o.existing]}
+        o.snapshot = new_id()
+        db.add(AssuranceSnapshot(snapshot_id=o.snapshot, tenant_id=o.id, entity_id=o.entity, obligation_lineage_id=o.lineage,
+                                 obligation_revision_id=obligation.revision_id, period_from=PERIOD[0], period_to=PERIOD[1],
                                  record_cutoff_seq=seq, perspective="CURRENT", expression_version_id=new_id(),
                                  rollup_engine_version="lock-order", state="PROVEN", segments=[],
                                  dependency_manifest=deps, dependency_digest=digest(deps),
-                                 snapshot_hash=digest({"state": "PROVEN", "segments": [], "deps": digest(deps)}),
+                                 snapshot_hash=digest({"state": "PROVEN", "segments": [], "deps": digest(deps),
+                                                       "period": list(PERIOD), "cutoff": seq}),
                                  created_by=o.cco.id))
         db.commit()
     return o
 
 
 def _package(api, o):
+    """The snapshot is named: nothing here could compute it again, so it is packaged as a historical one."""
     return lambda: api.post("/api/packages", headers=o.auditor_h, json={
-        "entity_id": o.entity, "period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z",
-        "obligation_lineage_ids": [o.lineage]})
+        "entity_id": o.entity, "period_from": PERIOD[0].isoformat(), "period_to": PERIOD[1].isoformat(),
+        "obligation_lineage_ids": [o.lineage], "snapshot_ids": [o.snapshot]})
 
 
 def _in_state(api, o, state: str) -> None:
@@ -416,9 +445,9 @@ def _in_state(api, o, state: str) -> None:
             UNCOVERED: checkpointed < current}[state], (state, current, checkpointed, verified)
 
 
-def _check_package(api, o, pkg: dict) -> None:
-    """The package holds the existing evidence and its payload, anchored at ledger position 1 by the organisation's own
-    checkpoint, and verifies offline: stored, uploaded and with the standalone verifier."""
+def _check_package(api, o, pkg: dict, head: int = 1) -> None:
+    """The package holds the existing evidence and its payload, anchored at ledger position `head` by the organisation's
+    own checkpoint, and verifies offline: stored, uploaded and with the standalone verifier."""
     from app.db import AdminSession
     from app.engines import keys
     from app.engines.evidence import PACKAGE_DIR, read_payload
@@ -432,7 +461,8 @@ def _check_package(api, o, pkg: dict) -> None:
     with AdminSession() as db:
         assert z.read(f"evidence/{o.existing}") == read_payload(db.get(EvidenceArtifact, o.existing))
     chain = json.loads(z.read("ledger-proofs/tenant-chain.json"))
-    assert chain["checkpointed_head"]["head_seq"] == 1 and [e["ledger_seq"] for e in chain["events"]] == [1]
+    assert chain["checkpointed_head"]["head_seq"] == head
+    assert [e["ledger_seq"] for e in chain["events"]] == list(range(1, head + 1))
     stored = api.post(f"/api/packages/{pkg['package_id']}/verify", headers=o.auditor_h)
     uploaded = api.post("/api/packages/verify-upload", files={"file": ("package.zip", raw, "application/zip")})
     assert stored.status_code == uploaded.status_code == 200, (stored.text, uploaded.text)
@@ -464,7 +494,9 @@ def test_package_build_and_upload_forced_overlap(t, first, second, gate):
     behind it): `first` is held right after it takes its `gate` lock, holding the record sequence, and the ledger head
     only if held there; `second` waits for it at the record sequence (pg_locks), holding no ledger head. Then both are
     answered with no deadlock; the ledger holds each event once, in order, and verifies; the upload's payload is stored
-    once; the package holds the existing evidence and verifies offline."""
+    once; the package holds the existing evidence and verifies offline. A build that waited for the upload reads nothing
+    until the upload is committed, so its ledger proof covers the upload too: what the package states is one state of the
+    records (it used to checkpoint first and wait afterwards)."""
     o = _packaged_organisation(t.api)
     _in_state(t.api, o, COVERED)
     o.title = f"New {TAG} {next(_n)}"
@@ -492,7 +524,7 @@ def test_package_build_and_upload_forced_overlap(t, first, second, gate):
     assert r[UPLOAD].json()["ledger_seq"] == (2 if first == UPLOAD else 3)
     assert _new_evidence(o) == [new] and _objects() == objects + 1
     assert _outbox("evidence.captured", new) == 1 and _outbox("evidence.package_signed", pkg["package_id"]) == 1
-    _check_package(t.api, o, pkg)
+    _check_package(t.api, o, pkg, head=2 if first == UPLOAD else 1)
 
 
 @pytest.mark.parametrize("state", PACKAGE_STATES)

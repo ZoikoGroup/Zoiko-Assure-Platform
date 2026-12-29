@@ -145,8 +145,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/release/backend-src.tar.gz" -C "$RUNNER_TEMP/backend-release"
           test -f "$RUNNER_TEMP/backend-release/backend/migrations/baseline_schema.json"
           python -m venv "$RUNNER_TEMP/migrate-venv"
-          "$RUNNER_TEMP/migrate-venv/bin/python" -m pip install --no-deps --disable-pip-version-check \
-            -r "$RUNNER_TEMP/release/backend-requirements.lock.txt"
+          # Only the files CI tested, by their hashes; no package is built here.
+          "$RUNNER_TEMP/migrate-venv/bin/python" -m pip install --no-deps --require-hashes --only-binary :all: \
+            --disable-pip-version-check -r "$RUNNER_TEMP/release/backend-requirements.lock.txt"
           "$RUNNER_TEMP/migrate-venv/bin/python" -m pip check
 
       # The release's own check (app/environment.py), the one the API runs at start-up: which environment this is, and that
@@ -227,6 +228,9 @@ jobs:
           # snapshot, or `pg_dump --format=custom` to protected storage), confirm it completed, and record its
           # identifier in the deployment record. Migrations never run without it: recovery from a failed or wrong
           # release is a restore or a forward fix, not a downgrade (docs/database-migrations.md).
+          # Before the backup, `python -m app.recovery manifest` writes down what it must contain; keep that file and the
+          # evidence storage with it. `verify --manifest` then tells whether a restore is whole
+          # (docs/backup-and-recovery.md).
           echo "::error title=DEPLOYMENT TARGET REQUIRED::No pre-migration backup is implemented for $ZA_ENVIRONMENT (docs/database-migrations.md)."
           exit 1
 
@@ -300,9 +304,11 @@ jobs:
           # ZA_STEP_UP_MAX_AGE_SECONDS where set), persistent ZA_DATA_DIR storage, and without
           # ZA_DEV_IDENTITY_HEADER. Deploy to an inactive
           # slot / new revision and keep it out of traffic until the verification below passes.
-          # The API refuses to start unless the schema is at this release's head revision, and never changes it. It
-          # still needs DATABASE_ADMIN_URL at start-up (read-only schema and role checks, one-time account bootstrap);
-          # removing the owner credential from the API process is an open item (docs/ci-cd.md).
+          # The API refuses to start unless the schema is at this release's head revision, and never changes it. Never
+          # give it DATABASE_ADMIN_URL: it needs the runtime role only, and would use the owner's if it were set
+          # (docs/ci-cd.md, "Current deployment blockers").
+          # Behind a proxy it also needs FORWARDED_ALLOW_IPS with the proxy's own addresses (docs/ci-cd.md, "Limits on
+          # requests"): with everybody trusted it does not start, with nobody it counts all visitors as one address.
           echo "::error title=DEPLOYMENT TARGET REQUIRED::No backend deployment target is implemented (docs/ci-cd.md)."
           exit 1
 

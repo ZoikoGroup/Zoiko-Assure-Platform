@@ -2,7 +2,8 @@
 
 The schema itself is no longer built here: tables, row-level security and grants are versioned migrations applied by
 ``python -m app.migrate`` (``ensure_runtime_role`` runs inside that transaction, with the owner role). API start-up
-only calls the read-only ``verify_runtime_role`` and ``verify_context_key``, as the runtime role itself.
+only calls the read-only ``verify_environment``, ``verify_runtime_role`` and ``verify_context_key``, as the runtime role
+itself.
 
 From revision 0007 (ZA-DAT-001 §13) the runtime login holds its privileges through exactly one membership,
 ``assure_app_rw`` (INHERIT, without SET or ADMIN), and that group role is itself a member of nothing: the runtime
@@ -19,6 +20,7 @@ from sqlalchemy.exc import DBAPIError
 
 from . import environment
 from .db import ADMIN_DATABASE_URL, DATABASE_URL, _make_engine, describe_url
+from .environment import RECORD as ENVIRONMENT_RECORD, recorded_environment  # noqa: F401  (app/migrate.py asks here)
 
 RUNTIME_ROLE = "assure_app"  # the runtime login (DATABASE_URL); its privileges come from APP_RW_ROLE since 0007
 APP_RW_ROLE = "assure_app_rw"  # ZA-DAT-001 §13 "Approved DML under RLS; no BYPASSRLS; no DDL" (migration 0007)
@@ -34,6 +36,10 @@ class RuntimeRoleError(RuntimeError):
 
 class RuntimePasswordMismatch(RuntimeRoleError):
     """DATABASE_URL does not sign in as the runtime role that is there; the role was left as it is."""
+
+
+class WrongEnvironment(RuntimeError):
+    """The server records the database as one of another environment than ZA_ENVIRONMENT names; nothing was changed."""
 
 
 class DifferentDatabaseError(RuntimeError):
@@ -205,6 +211,18 @@ def ensure_runtime_role(conn) -> None:
         # a runtime login (re)created after revision 0007 gets its one membership (0007 grants it on first upgrade)
         _role_ddl(conn, f'GRANT {APP_RW_ROLE} TO {conn.dialect.identifier_preparer.quote(app_url.username)} '
                         "WITH INHERIT TRUE, SET FALSE", app_url.username)
+
+
+def verify_environment(conn) -> None:
+    """Start-up check, and /health's: raises WrongEnvironment if the server records the database that `conn`, a connection
+    of the API's own, is on as one of another environment, or of one this build does not know. The database's name is not
+    looked at. One without a record passes, as before: whether each must have one, and an identity beyond its environment,
+    is not decided. Read-only: the record is never written here."""
+    if conn.dialect.name != "postgresql":
+        return  # an isolated test run on SQLite, which has no such record
+    if another := environment.another_environment(recorded_environment(conn)):
+        raise WrongEnvironment(f"Refusing to start: {another}. Nothing was changed. DATABASE_URL and "
+                               f"{environment.SETTING} must be those of one installation.")
 
 
 def verify_context_key(conn) -> None:

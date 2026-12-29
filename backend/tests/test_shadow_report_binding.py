@@ -214,16 +214,16 @@ def test_a_report_without_a_basis_is_refused(client, world):
 
 def test_a_stale_report_is_refused_whatever_the_change_class(client, world):
     """A recorded summary is signed into the release, so a stale one is refused even for a class the gate does not
-    require a shadow impact for (its waiver itself is unchanged: see the next test)."""
+    require a shadow impact for (without a report its waiver needs an unchanged executable: see the next test)."""
     did = _reviewed(client, _body(True, "EXECUTABLE_NON_OUTCOME"))
     assert _publish(client, _reviewed(client, _body(False))).status_code == 200  # a newer release
     _refused_and_nothing_written(client, did)
 
 
-def test_a_draft_without_a_report_is_judged_as_before(client, world):
-    did = _reviewed(client, _body(True, "EXECUTABLE_NON_OUTCOME"), shadow=False)
-    r = _publish(client, did)  # the declared-class waiver (an open RUL owner decision) is not changed here
-    assert r.status_code == 200 and r.json()["content_release"]["shadow_summary"] is None, r.text
-    did = _reviewed(client, _body(False), shadow=False)  # a class that needs one, without one: the existing refusal
-    r = _publish(client, did)
-    assert r.status_code == 409 and "Shadow impact required before publication" in r.text
+def test_a_draft_without_a_report_needs_one_when_its_executable_changed(client, world):
+    """APP-REQ-013, RUL-REQ-019/-020: neither the class that always needs a shadow impact nor a declared class whose
+    waiver rests on an unchanged executable (RUL §14) releases a new executable without one."""
+    for change_class in ("EXECUTABLE_NON_OUTCOME", "EXECUTABLE_OUTCOME"):
+        did = _reviewed(client, _body(True, change_class), shadow=False)
+        r = _publish(client, did)
+        assert r.status_code == 409 and "Shadow impact required before publication" in r.text, (change_class, r.text)

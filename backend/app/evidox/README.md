@@ -4,10 +4,16 @@ Plan: `docs/Assistant/IMPLEMENTATION_PLAN.md`. Controlling specs: `docs/Assistan
 
 Run locally (mock mode, synthetic only):
 
+    set ZA_ENVIRONMENT=development
     set EVIDOX_PUBLIC_V1_ENABLED=true & set EVIDOX_ALLOWED_ORIGINS=http://localhost:5173
     uvicorn app.evidox.main:app --port 8081
 
-Test: `python -m pytest tests/evidox -q`
+Test: `python -m pytest tests/evidox tests/test_evidox_cli_isolation.py tests/test_evidox_startup_environment_guard.py tests/test_evidox_startup_configuration_guard.py -q`
+
+The service, and every command below that changes something (the drills too), needs `ZA_ENVIRONMENT`, which must fit
+`EVIDOX_MODE`: mock belongs to development, test or staging, integrated to staging, production to production. Both are
+refused on a database that is not Evidox's own, and on one that the server records as another environment's. The checks are
+in `installation.py`; "Evidox commands" and "Evidox API start-up" in `docs/ci-cd.md` list them.
 
 Rules that tests enforce: no import from the tenant app (own process and database); flags default OFF and are checked
 server-side; the kill switch can only disable and survives restarts; production refuses to start while any ADR

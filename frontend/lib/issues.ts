@@ -109,10 +109,12 @@ export type VerificationRow = { state: string; record_cutoff_seq: number };
 
 /** Splits the records a closure could cite into those the server can accept and those it refuses for a reason visible
  *  here: the wrong result (VERIFICATION_NOT_PROVEN / VERIFICATION_NOT_OPERATING), no recorded remediation cycle
- *  (REMEDIATION_NOT_RECORDED) or a record cutoff before remediation started (VERIFICATION_PREDATES_REMEDIATION). The
- *  server also requires a TestRun or evidence recorded after remediation started (RETEST_REQUIRED), which these rows do
- *  not show, so it can still refuse an eligible one. */
-export function partitionVerification<T extends VerificationRow>(rows: readonly T[], kind: "SNAPSHOT" | "EVALUATION", startedSeq: number | null) {
+ *  (REMEDIATION_NOT_RECORDED), a record cutoff before remediation started (VERIFICATION_PREDATES_REMEDIATION), or a
+ *  snapshot that `notCurrent` (lib/currentAssurance.ts notCurrentReason) says is not current (VERIFICATION_NOT_CURRENT).
+ *  The server also requires a TestRun or evidence recorded after remediation started
+ *  (RETEST_REQUIRED), refuses any other result that newer records have overtaken, and one whose period ends before the
+ *  condition does (VERIFICATION_WRONG_PERIOD). These rows do not show that, so it can still refuse an eligible one. */
+export function partitionVerification<T extends VerificationRow>(rows: readonly T[], kind: "SNAPSHOT" | "EVALUATION", startedSeq: number | null, notCurrent: (row: T) => string | null = () => null) {
   const required = kind === "SNAPSHOT" ? "PROVEN" : "OPERATING";
   const eligible: T[] = [];
   const excluded: { row: T; reasons: string[] }[] = [];
@@ -121,6 +123,8 @@ export function partitionVerification<T extends VerificationRow>(rows: readonly 
     if (row.state !== required) reasons.push(`${row.state}, not ${required}`);
     if (startedSeq === null) reasons.push("no remediation cycle is recorded for this issue");
     else if (row.record_cutoff_seq < startedSeq) reasons.push(`record cutoff #${row.record_cutoff_seq} is before remediation started (#${startedSeq})`);
+    const overtaken = notCurrent(row);
+    if (overtaken) reasons.push(overtaken);
     if (reasons.length) excluded.push({ row, reasons });
     else eligible.push(row);
   }

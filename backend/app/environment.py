@@ -15,7 +15,7 @@ key files are never used there, nor anywhere in place of a provider that is name
 (ZA-ADR-001 OPEN-01) or built: MANAGED_PROVIDERS is empty, and staging and production cannot start until one is.
 
 The deployment runs the same check from the release before it changes anything (``python -m app.environment``,
-.github/workflows/deploy-environment.yml). Only the standard library is imported, so it runs without a database.
+.github/workflows/deploy-environment.yml). That imports only the standard library, so it runs without a database.
 """
 from __future__ import annotations
 
@@ -46,6 +46,35 @@ def problem(environ: Mapping[str, str] | None = None) -> str | None:
 def deployed(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the rules of a deployed environment apply: everywhere except in development and test."""
     return (os.environ if environ is None else environ).get(SETTING) not in LOCAL
+
+
+RECORD = "zoiko_assure.environment"  # what tests/database_guard.py requires of a test database
+
+
+def recorded_environment(conn) -> str | None:
+    """The environment that the server records for the database `conn` is on, or None: a setting of the database itself,
+    which only a superuser can write (README.md, Tests on PostgreSQL). Read from the catalog: current_setting() would also
+    answer what the connection was told to say. The server ignores the case of a setting's name but keeps it as it was
+    written, so one setting can stand there twice: two different answers are both given, which is no environment's name.
+    Read-only, and nothing in the application ever writes it."""
+    from sqlalchemy import text
+    settings = conn.execute(text(
+        "SELECT s.setconfig FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase "
+        "WHERE d.datname = pg_catalog.current_database() AND s.setrole = 0")).scalar()
+    found = {value for name, _, value in (s.partition("=") for s in settings or ()) if name.lower() == RECORD}
+    return ", ".join(sorted(found)) if found else None
+
+
+def another_environment(recorded: str | None) -> str | None:
+    """Why a database that the server records as `recorded` (`recorded_environment`) is none for ZA_ENVIRONMENT, or None.
+    Without a record it is not refused: whether every database must have one is not decided. A name this build does not
+    know is no environment, not even where both say the same, and is not repeated: it may be anything."""
+    here, known = os.environ.get(SETTING), recorded in LOCAL + DEPLOYED
+    if recorded is None or (known and recorded == here):
+        return None
+    return ("the server records this database as " +
+            (f"a {recorded} database" if known else "one of an environment this build does not know") +
+            ", and " + (problem() or f"{SETTING} is {here}"))
 
 
 def key_provider(environ: Mapping[str, str] | None = None) -> str:

@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import mfa_pause
+from . import mfa_pause, ratelimit
 from .db import capability, get_db, set_principal, set_system_scope, set_tenant_scope
 from .models import (ACCOUNT_ACTIVE, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor, AuthCredential, AuthIdentity,
                      AuthSession, Tenant)
@@ -308,7 +308,7 @@ def _login_failed(db: Session, reason_class: str, *, actor: Actor | None = None,
 # else in the API holds it (migration 0007).
 @router.post("/login")
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
-    with capability(db, "auth"):
+    with ratelimit.failures(request, "login"), capability(db, "auth"):
         out = _login(body, request, db)
     # The answer carries the new session's bearer token: no browser or proxy cache keeps it, as for the step-up answer
     # and the recovery code (app/step_up.py).
@@ -425,6 +425,10 @@ class PasswordIn(BaseModel):
     new_password: str
 
 
+PASSWORD_LOCKED = {"error": "PASSWORD_LOCKED", "message": "Too many incorrect passwords. Wait a few minutes, then try "
+                                                          "again."}
+
+
 @router.post("/password")
 def change_password(body: PasswordIn, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
     with capability(db, "auth"):
@@ -449,10 +453,25 @@ def _change_password(body: PasswordIn, authorization: str | None, db: Session):
     set_tenant_scope(db, actor.tenant_id)
     # Locked first, so two concurrent changes for one account cannot interleave their session revocations.
     cred = db.get(AuthCredential, actor.actor_id, with_for_update=True)
-    if not cred or not check_password(body.current_password, cred.password_hash):
+    # Wrong passwords count towards the account's lockout as they do at sign-in: a session left open or stolen is no way
+    # to try out passwords without a limit. The answer names the lock, as the person is signed in.
+    now = datetime.now(timezone.utc)
+    if cred and cred.locked_until and ensure_utc(cred.locked_until) > now:
         audit(db, action="auth.password_change_failed", object_type="Actor", object_id=actor.actor_id, actor=actor,
-              tenant_id=actor.tenant_id, reason="BAD_CURRENT_PASSWORD")
+              tenant_id=actor.tenant_id, reason="LOCKED")
         db.commit()
+        raise HTTPException(403, PASSWORD_LOCKED)
+    if not cred or not check_password(body.current_password, cred.password_hash):
+        locked = False
+        if cred:
+            cred.failed_attempts += 1
+            if locked := cred.failed_attempts >= MAX_FAILURES:
+                cred.locked_until, cred.failed_attempts = now + timedelta(minutes=LOCK_MINUTES), 0
+        audit(db, action="auth.password_change_failed", object_type="Actor", object_id=actor.actor_id, actor=actor,
+              tenant_id=actor.tenant_id, new="LOCKED" if locked else None, reason="BAD_CURRENT_PASSWORD")
+        db.commit()
+        if locked:
+            raise HTTPException(403, PASSWORD_LOCKED)
         raise HTTPException(403, "Current password is incorrect")
     pw = body.new_password
     if not password_policy_ok(pw):
@@ -460,6 +479,7 @@ def _change_password(body: PasswordIn, authorization: str | None, db: Session):
     if check_password(pw, cred.password_hash):
         raise HTTPException(422, "Choose a new password that differs from the current one")
     cred.password_hash, cred.must_change, cred.updated_at = hash_password(pw), False, datetime.now(timezone.utc)
+    cred.failed_attempts, cred.locked_until = 0, None
     # revoke every other session for this actor
     revoked = 0
     for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,

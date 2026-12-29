@@ -5,7 +5,8 @@ Uses only endpoints the backend already exposes; it does not need, and never sen
 
   backend   health          GET  {api}/health               200 and status "ok"
             api reachable   GET  {api}/dictionary           200 JSON
-            database        GET  {api}/watermark            200 with an integer record_seq (reads the database)
+            database        GET  {api}/health               component postgresql "healthy" (a live query)
+            evidence        GET  {api}/health               component evidence_storage "healthy" (keys and folders)
             auth boundary   GET  {api}/me                   401 with no credentials
                             GET  {api}/me  (bad bearer)     401
                             GET  {api}/me  (X-Actor-Id)     401 "Sign in required": dev identity header disabled
@@ -86,10 +87,16 @@ def backend_checks(api: str) -> None:
         s, _, b = http("GET", f"{api}/dictionary")
         return s == 200 and isinstance(as_json(b), dict), f"HTTP {s}"
 
-    def database():
-        s, _, b = http("GET", f"{api}/watermark")
-        d = as_json(b) or {}
-        return s == 200 and isinstance(d.get("record_seq"), int), f"HTTP {s} record_seq={d.get('record_seq')!r}"
+    def component(name: str):
+        # From the public health report: every endpoint that reads records needs a sign-in, which this check never has.
+        def run():
+            s, _, b = http("GET", f"{api}/health")
+            d = as_json(b)
+            found = d.get("components") if isinstance(d, dict) else None
+            found = found.get(name) if isinstance(found, dict) else None
+            state = found.get("state") if isinstance(found, dict) else None
+            return s == 200 and state == "healthy", f"HTTP {s} {name}={state!r}"
+        return run
 
     def boundary(headers: dict, expect_detail: str | None = None):
         def run():
@@ -110,7 +117,8 @@ def backend_checks(api: str) -> None:
                 f"health HTTP {s} demo_mode={reported!r} (must be false); demo-accounts HTTP {s2} (must be 404)")
 
     check("backend api reachable", reachable)
-    check("database connectivity", database)
+    check("database connectivity", component("postgresql"))
+    check("evidence storage", component("evidence_storage"))
     check("auth boundary: no credentials", boundary({}))
     check("auth boundary: invalid bearer token", boundary({"Authorization": "Bearer deploy-check-invalid-token"}))
     check("auth boundary: dev identity header disabled",

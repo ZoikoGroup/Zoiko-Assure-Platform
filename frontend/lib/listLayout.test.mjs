@@ -47,10 +47,11 @@ test("Assurance Periods: filters sit in the list's toolbar and states read as wo
   const src = read("components/obligations/AssurancePeriods.tsx");
   assert.match(src, /<ToolbarSelect label="Filter by legal entity"/);
   assert.match(src, /<ToolbarSelect label="Filter by state"/);
-  assert.match(src, /label="Not assessed"/);
+  assert.match(src, /<AssuranceStatus current=\{o\.current_assurance\}/);  // the shared badge says "Not assessed"
+  assert.match(read("lib/currentAssurance.ts"), /NOT_ASSESSED = "Not assessed"/);
   assert.match(src, /label=\{`\$\{o\.open_exceptions\} approved`\}/);
   assert.doesNotMatch(src, /NOT ASSESSED|APPROVED`|end exclusive/);
-  assert.match(src, /codeLabel\(o\.latest_snapshot\.perspective\)/);
+  assert.match(src, /codeLabel\(o\.current_assurance\.perspective\)/);
 });
 
 const RULES = read("app/rules/page.tsx");

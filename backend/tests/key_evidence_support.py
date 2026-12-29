@@ -1,6 +1,6 @@
 """Shared set-up for the key-safety and evidence-integrity tests (test_key_and_evidence_integrity.py,
 test_evidence_key_provisioning.py, test_signing_key_integrity.py, test_key_storage_provider.py and
-test_key_custody_requirements.py). It holds no tests.
+test_key_custody_requirements.py), and for those of evidence and packages. It holds no tests.
 
 Every key these tests use lies in pytest's temporary folders. The evidence modules import key material only through
 app.engines.keys, whose folder is redirected here; the session's own (already temporary, tests/conftest.py) key folder is
@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -191,18 +192,132 @@ def upload(client, o, content: bytes, **data):
                                   files={"file": ("e.txt", content, "text/plain")})
 
 
-def captured(client, o) -> SimpleNamespace:
+def captured(client, o, **data) -> SimpleNamespace:
     """A newly captured item: its ID, its plaintext and the stored object."""
     from app.db import AdminSession
     from app.engines.evidence import OBJECT_DIR
     from app.models import EvidenceArtifact
     content = b"KEI-PLAINTEXT-" + secrets.token_hex(24).encode()
-    r = upload(client, o, content)
+    r = upload(client, o, content, **data)
     assert r.status_code == 200, r.text
     evidence_id = r.json()["evidence_id"]
     with AdminSession() as db:
         path = OBJECT_DIR / f"{db.get(EvidenceArtifact, evidence_id).object_key}.bin"
     return SimpleNamespace(id=evidence_id, content=content, path=path, stored=path.read_bytes())
+
+
+QUARTER = ("2026-07-01T00:00:00Z", "2026-10-01T00:00:00Z")
+
+
+def today_is(monkeypatch, *at) -> datetime:
+    """The UTC instant at which the dashboard, the register and the dossier are read: a day (its noon) or a time. It alone
+    decides which of an obligation's periods contains today (engines/current_assurance.py); records keep the real time."""
+    from app.engines import current_assurance
+    from app.routers import assurance, dashboard
+    at = datetime(*(at if len(at) > 3 else (*at, 12)), tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at
+    for module in (current_assurance, assurance, dashboard):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return at
+
+
+def proven_obligation(client, o) -> SimpleNamespace:
+    """An adopted obligation of the organisation's own with everything a package carries behind it, PROVEN for QUARTER:
+    its attestation, determination and evaluation (copies of the seeded organisation's), and one control whose one test
+    passed on one captured item. Its ``freeze``, ``test``, ``build`` and ``members`` act through the API."""
+    import io
+    import json
+    import zipfile
+    from app.db import AdminSession
+    from app.models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, ControlTestPolicy,
+                            ObligationInstance, SatisfactionExpressionVersion, Subject, TestDefinition, new_id)
+    from app.platform import digest, next_record_seq
+    start, end = QUARTER
+    x = SimpleNamespace(lineage=new_id(), subject=new_id())
+    with AdminSession() as db:
+        def copy(row, key: str, **values):
+            held = {c.key: getattr(row, c.key) for c in row.__table__.columns}
+            new = type(row)(**{**held, key: new_id(), "tenant_id": o.tenant,
+                               "record_seq" if "record_seq" in held else "record_from_seq": next_record_seq(db), **values})
+            db.add(new)
+            db.flush()
+            return new
+        db.add(Subject(subject_id=x.subject, tenant_id=o.tenant, entity_id=o.entity, subject_type="AI_ASSET",
+                       display_name=x.subject[:8]))
+        known, det, att, ev = db.execute(
+            select(ObligationInstance, ApplicabilityDetermination, AdoptionAttestation, ApplicabilityEvaluation)
+            .join(ApplicabilityDetermination, ApplicabilityDetermination.revision_id == ObligationInstance.determination_revision_id)
+            .join(AdoptionAttestation, AdoptionAttestation.attestation_id == ObligationInstance.attestation_id)
+            .join(ApplicabilityEvaluation, ApplicabilityEvaluation.evaluation_id == ApplicabilityDetermination.evaluation_id)
+            .where(ObligationInstance.tenant_id == "tenant-zoiko-group", ObligationInstance.lifecycle == "ADOPTED",
+                   ObligationInstance.valid_to.is_(None), ObligationInstance.record_to_seq.is_(None))).first()
+        ev = copy(ev, "evaluation_id", subject_id=x.subject, evaluation_key=secrets.token_hex(32))
+        det = copy(det, "revision_id", lineage_id=new_id(), evaluation_id=ev.evaluation_id, subject_id=x.subject)
+        att = copy(att, "attestation_id")
+        x.revision = copy(known, "revision_id", lineage_id=x.lineage, entity_id=o.entity, subject_id=x.subject,
+                          valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc), attestation_id=att.attestation_id,
+                          determination_revision_id=det.revision_id, owner_actor_id=o.cco).revision_id
+        ast = {"node_type": "CONTROL", "node_id": "n0", "control_key": "C_ICT_INCIDENT_PROCESS"}
+        db.add(SatisfactionExpressionVersion(tenant_id=o.tenant, obligation_lineage_id=x.lineage, version=1, ast=ast,
+                                             ast_hash=digest(ast), rationale="probe", record_seq=next_record_seq(db),
+                                             valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        db.commit()
+    r = client.post("/api/controls", headers=H(o.owner), json={
+        "control_key": ast["control_key"], "subject_id": x.subject, "method": "probe", "valid_from": "2026-01-01T00:00:00Z",
+        "automation_requirement": "NONE", "tests": [{"name": "probe", "source_class": "MANUAL"}]})
+    assert r.status_code == 200, r.text
+    with AdminSession() as db:
+        td = db.execute(select(TestDefinition.test_definition_id).join(
+            ControlTestPolicy, ControlTestPolicy.policy_version_id == TestDefinition.policy_version_id).where(
+            ControlTestPolicy.control_implementation_id == r.json()["control_implementation_id"])).scalar_one()
+
+    def test(result: str, evidence=(), window=QUARTER) -> dict:
+        r = client.post("/api/test-runs", headers=H(o.owner), json={
+            "test_definition_id": td, "occurred_at": window[0], "window_from": window[0], "window_to": window[1],
+            "result": result, "source_system": "probe", "evidence_ids": list(evidence)})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def freeze(**body) -> dict:
+        r = client.post(f"/api/obligations/{x.lineage}/snapshots", headers=H(o.cco),
+                        json={"period_from": start, "period_to": end, **body})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def build(expect: int = 200, **body):
+        """The answer to a package request; a stored package with ``members``, the files it holds."""
+        r = answering(client).post("/api/packages", headers=H(o.auditor), json={
+            "entity_id": o.entity, "period_from": start, "period_to": end, "obligation_lineage_ids": [x.lineage], **body})
+        assert r.status_code == expect, r.text
+        return r.json()
+
+    def members(package: dict) -> dict:
+        r = client.get(f"/api/packages/{package['package_id']}/download", headers=H(o.auditor))
+        assert r.status_code == 200, r.text
+        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+            return {n: z.read(n) for n in z.namelist()}
+
+    x.definition, x.test, x.freeze, x.build, x.members = td, test, freeze, build, members
+    x.manifest = lambda package: json.loads(members(package)["package-manifest.json"])
+    x.item = captured(client, o, coverage_from=start, coverage_to=end, validity_days="400")
+    test("PASS", [x.item.id])
+    return x
+
+
+@contextmanager
+def under_another_key():
+    """What an installation may hold from before a capture asked whose key it uses (app/engines/custody.py): evidence
+    captured here, under whatever key is stored, is accepted."""
+    from app.engines import custody
+    asked, custody.require_own_master_key = custody.require_own_master_key, lambda db, tenant_id: None
+    try:
+        yield
+    finally:
+        custody.require_own_master_key = asked
 
 
 def fetch(client, o, item):
@@ -218,7 +333,8 @@ def assert_not_served(r, item) -> None:
 
 # ------------------------------------------------------------------------------------------------ what was recorded
 def records(evidence_id: str) -> SimpleNamespace:
-    """Everything on record about one item: audit actions, outbox events, ledger events and issues."""
+    """Everything on record about one item: audit actions, outbox events and ledger events, in the order in which they
+    were recorded, and issues."""
     from app.db import AdminSession
     with AdminSession() as db:
         return records_in(db, evidence_id)
@@ -226,11 +342,12 @@ def records(evidence_id: str) -> SimpleNamespace:
 
 def records_in(db, evidence_id: str) -> SimpleNamespace:
     from app.models import AuditEvent, EvidenceLedgerEvent, Issue, OutboxEvent
-    column = lambda c, where: list(db.execute(select(c).where(where)).scalars())  # noqa: E731
+    column = lambda c, where, *order: list(db.execute(select(c).where(where).order_by(*order)).scalars())  # noqa: E731
     return SimpleNamespace(
-        audit=column(AuditEvent.action, AuditEvent.object_id == evidence_id),
-        outbox=column(OutboxEvent.event_type, OutboxEvent.aggregate_id == evidence_id),
-        ledger=column(EvidenceLedgerEvent.event_type, EvidenceLedgerEvent.evidence_id == evidence_id),
+        audit=column(AuditEvent.action, AuditEvent.object_id == evidence_id, AuditEvent.record_seq),
+        outbox=column(OutboxEvent.event_type, OutboxEvent.aggregate_id == evidence_id, OutboxEvent.record_seq),
+        ledger=column(EvidenceLedgerEvent.event_type, EvidenceLedgerEvent.evidence_id == evidence_id,
+                      EvidenceLedgerEvent.ledger_seq),
         issues=column(Issue.issue_type, Issue.source_ref_id == evidence_id))
 
 

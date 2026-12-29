@@ -570,6 +570,45 @@ def test_health_distinguishes_application_postgresql_and_redis(client, monkeypat
         redis_client.manager.close()
 
 
+def test_health_checks_during_an_outage_do_not_each_wait_for_redis(client, monkeypatch):
+    """Anybody may ask /api/health. Ten callers at once, and a Redis that takes a second to fail: one waits for it, the
+    others get the last known state; until RECHECK_SECONDS have passed nobody waits, and a recovery is then seen."""
+    import threading
+    import time
+
+    from app import redis_client
+    pings, up = [], [False]
+
+    class Slow:
+        def ping(self):
+            pings.append(1)
+            if not up[0]:
+                time.sleep(1)
+                raise ConnectionError("no answer")
+            return True
+    manager = redis_client.manager
+    manager.use_client(Slow())
+    try:
+        took = []
+
+        def ask():
+            t0 = time.monotonic()
+            manager.status()
+            took.append(time.monotonic() - t0)
+        threads = [threading.Thread(target=ask) for _ in range(10)]
+        [t.start() for t in threads], [t.join(30) for t in threads]
+        assert len(pings) == 1 and sum(t > 0.5 for t in took) == 1, took
+        assert client.get("/api/health").json()["components"]["redis"]["state"] == "unavailable" and len(pings) == 1
+        up[0] = True
+        assert manager.status()["state"] == "unavailable"
+        monkeypatch.setattr(manager, "_checked_at", time.monotonic() - manager.RECHECK_SECONDS - 1)
+        assert manager.status()["state"] == "healthy" and len(pings) == 2
+        up[0] = False  # while it is healthy, every check is a live one
+        assert manager.status()["state"] == "unavailable" and len(pings) == 3
+    finally:
+        manager.close()
+
+
 # ------------------------------------------------------------------------------------------------ API lifespan
 @pytest.mark.parametrize("up", [True, False], ids=["redis-up", "redis-down"])
 def test_the_api_lifespan_starts_and_closes_the_shared_pool(client, monkeypatch, up):

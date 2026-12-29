@@ -15,6 +15,8 @@ from sqlalchemy import event, func, select
 
 from conftest import H
 
+pytestmark = pytest.mark.usefixtures("demo_assurance")  # what is packaged is current
+
 AUDITOR = "actor-audit"
 
 

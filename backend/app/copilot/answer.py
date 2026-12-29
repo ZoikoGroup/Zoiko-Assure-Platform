@@ -51,7 +51,9 @@ def overview(d: dict, att: dict | None) -> list[Claim]:
     t = d.get("assurance_totals", {})
     out = [Claim("Assurance state of adopted obligations: "
                  f"{t.get('PROVEN', 0)} proven, {t.get('NOT_PROVEN', 0)} not proven, {t.get('FAILING', 0)} failing, "
-                 f"{t.get('REQUIRES_REVIEW', 0)} requiring review, {t.get('NO_SNAPSHOT', 0)} with no period snapshot yet.",
+                 f"{t.get('REQUIRES_REVIEW', 0)} requiring review, {t.get('NO_SNAPSHOT', 0)} not assessed for the current period, "
+                 f"{t.get('NOT_CURRENT', 0)} whose snapshot of it is out of date, "
+                 f"{t.get('PERIOD_AMBIGUOUS', 0)} with more than one current period.",
                  [Ref("overview", "overview", "Overview", "/")])]
     if att is not None:
         out.append(Claim(f"Open work: {_plural(att.get('open_issues', 0), 'issue')} and {_plural(att.get('open_fact_requests', 0), 'fact request')}.",
@@ -61,6 +63,13 @@ def overview(d: dict, att: dict | None) -> list[Claim]:
     if ec:
         out.append(Claim(f"Evidence: {ec.get('CURRENT', 0)} current and {ec.get('STALE', 0)} stale.", [Ref("evidence", "evidence", "Evidence", "/evidence")]))
     return out
+
+
+# What is said of an obligation with no current state (engines/current_assurance.py), by its status.
+NO_CURRENT_STATE = {
+    "NO_SNAPSHOT": "not assessed for the current period, so it has no current state.",
+    "NOT_CURRENT": "no current state, its snapshot of the current period is out of date.",
+    "PERIOD_AMBIGUOUS": "no current state, more than one assessed period contains today."}
 
 
 def _want_state(q: str) -> str | None:
@@ -80,8 +89,12 @@ def obligations(d: dict, q: str) -> list[Claim]:
     if want and not filtered:
         sel = [o for o in items if o.get("state") == want]
         if not sel:
-            return [Claim(f"No obligations are currently recorded as {want.replace('_', ' ').lower()}.", [Ref("obligations", "obligations", "Obligations", "/obligations")])]
-    out = [Claim(f"{o.get('title')} ({o.get('subject')}): recorded state {str(o.get('state')).replace('_', ' ').lower()}.",
+            unknown = sum(o.get("state") is None for o in items)  # said too: they are not known to be in another state
+            return [Claim(f"No obligations are currently recorded as {want.replace('_', ' ').lower()}"
+                          + (f", but {unknown} of {len(items)} have no current state." if unknown else "."),
+                          [Ref("obligations", "obligations", "Obligations", "/obligations")])]
+    out = [Claim(f"{o.get('title')} ({o.get('subject')}): " + (NO_CURRENT_STATE.get(o.get("status"))
+                 or f"recorded state {str(o.get('state')).replace('_', ' ').lower()}."),
                  [Ref("obligation", str(o["lineage_id"]), str(o.get("title")), f"/obligations/{o['lineage_id']}")]) for o in sel[:LIMIT]]
     if len(sel) > LIMIT:
         out.append(Claim(f"{len(sel) - LIMIT} more are on the obligations register.", [Ref("obligations", "obligations", "Obligations", "/obligations")]))

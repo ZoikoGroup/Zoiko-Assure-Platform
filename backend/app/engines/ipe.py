@@ -21,6 +21,7 @@ from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionCont
 from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex
 from ..security import Requirement
 from . import evidence as evd
+from .test_results import CLOCK_SKEW
 
 V, F, I, NR = "VERIFIED", "FAILED", "INCONCLUSIVE", "NOT_REQUIRED"
 REEVALUATE_IPE = Requirement(("reevaluate_ipe",), human=True)
@@ -40,6 +41,18 @@ def bound_evaluation(db: Session, run: SourceRun | None) -> IPEEvaluation | None
     return db.execute(select(IPEEvaluation).where(IPEEvaluation.source_run_id == run.source_run_id,
                                                   IPEEvaluation.ipe_policy_version_id == run.ipe_policy_version_id)
                       .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)).scalars().first()
+
+
+def bound_evaluations(db: Session, runs: list[SourceRun]) -> dict[str, IPEEvaluation]:
+    """bound_evaluation() of many runs, by run ID, in one query for each 1,000 of them: for list views."""
+    out: dict[str, IPEEvaluation] = {}
+    for i in range(0, len(runs), 1000):
+        policy = {r.source_run_id: r.ipe_policy_version_id for r in runs[i:i + 1000]}
+        for e in db.execute(select(IPEEvaluation).where(IPEEvaluation.source_run_id.in_(policy))
+                            .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)).scalars():
+            if e.ipe_policy_version_id == policy[e.source_run_id]:
+                out.setdefault(e.source_run_id, e)
+    return out
 
 
 def schema_fingerprint(fields) -> str:
@@ -147,6 +160,25 @@ def derive_overall(policy: IPEPolicyVersion, comp: str, acc: str) -> str:
     return "IPE_VERIFIED"
 
 
+def _coverage(payload: dict, now: datetime) -> tuple[datetime, datetime]:
+    """The period the extraction covers, as the source stated it. It becomes the coverage of the evidence and the period
+    the test result assesses (TIM §08), so it has to be a real period that is over: a source cannot have extracted
+    records of a time that has not come. Checked before anything is written."""
+    out = []
+    for field, default in (("coverage_from", now - timedelta(days=1)), ("coverage_to", now)):
+        value = payload.get(field)
+        try:
+            out.append(ensure_utc(datetime.fromisoformat(value.replace("Z", "+00:00"))) if value else default)
+        except (AttributeError, ValueError, OverflowError):
+            raise HTTPException(422, f"payload.{field} is not an instant") from None
+    start, end = out
+    if end <= start:
+        raise HTTPException(422, "payload.coverage_to must be later than payload.coverage_from")
+    if end > now + CLOCK_SKEW:
+        raise HTTPException(422, "payload.coverage_to is in the future: an extraction covers only what has already happened")
+    return start, end
+
+
 def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorInstallation, payload: dict,
                        actor_id: str, ipe_policy: IPEPolicyVersion, test_definition_id: str | None = None) -> dict:
     connector = db.get(ConnectorDefinition, installation.connector_id)
@@ -158,8 +190,7 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
         raise HTTPException(409, "Connector lacks certified extraction/mapping contracts")
     pages = payload.get("pages", [])
     now = datetime.now(timezone.utc)
-    cov_from = ensure_utc(datetime.fromisoformat(payload["coverage_from"].replace("Z", "+00:00"))) if payload.get("coverage_from") else now - timedelta(days=1)
-    cov_to = ensure_utc(datetime.fromisoformat(payload["coverage_to"].replace("Z", "+00:00"))) if payload.get("coverage_to") else now
+    cov_from, cov_to = _coverage(payload, now)
     boundary = payload.get("consistency_boundary")
     actual_scopes = payload.get("actual_scopes", installation.granted_scopes)
     params = payload.get("parameters", {})
@@ -317,7 +348,8 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     run.evidence_ids = [art.evidence_id]
     run.lifecycle = "COMPLETED"
     run.completed_at = datetime.now(timezone.utc)
-    installation.last_run_at = run.completed_at
+    if outcome == "SUCCESS":  # IPE §17: a failed or partial run raises the freshness risk, it does not refresh anything
+        installation.last_run_at = run.completed_at
     test_run = None
     if test_definition_id:
         td = db.get(TestDefinition, test_definition_id)
@@ -325,6 +357,11 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
             result, detail = evaluate_criterion(td.criterion, mapped_sorted)
             if outcome == "FAILED":
                 result, detail = "ERROR", "source extraction error"
+            elif outcome == "PARTIAL" and result == ("PASS" if td.criterion.get("quantifier", "ALL") == "ALL" else "FAIL"):
+                # The part that arrived does not decide it: the rest may hold the exception to an ALL criterion, or the
+                # one record an ANY criterion looks for (IPE §05 PARTIAL "only part of the intended extraction"; EVD
+                # §11 "cannot silently be treated as PASS"). An exception found, or the record found, is decisive.
+                result, detail = "INCONCLUSIVE", f"{detail}; the extraction was partial"
             test_run = TestRun(tenant_id=tenant_id, test_definition_id=td.test_definition_id, occurred_at=now,
                                window_from=cov_from, window_to=cov_to, result=result, source_system=connector.key,
                                source_run_id=run.source_run_id, evidence_ids=[art.evidence_id], detail=detail,

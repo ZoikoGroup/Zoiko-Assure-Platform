@@ -36,7 +36,7 @@ from ..models import (
     ObligationOccurrenceEvent,
     SatisfactionExpressionVersion,
 )
-from ..platform import audit, digest, emit, ensure_utc, next_record_seq
+from ..platform import audit, digest, emit, ensure_utc, lock_record_seq, next_record_seq
 
 
 # ==============================================================================
@@ -420,6 +420,24 @@ def _refuse(problems: list[tuple[int, str, str]]) -> None:
                                      "problems": [{"code": c, "message": m} for _, c, m in problems]})
 
 
+def _refuse_own_compensation(db: Session, c: Compensation, actor_id: str) -> None:
+    """Whoever proposed a compensation does not approve it (ZA-IAM-001 §10 "Compensation designer/control owner vs.
+    final assurance approval: Independent assurance/risk review"; IAM-REQ-034: enforced at approval time from immutable
+    history). As for an exception, whatever the materiality: IAM §10 leaves that to a policy nobody has set, and until
+    then every one counts as material. The proposer is the actor of the append-only SUBMITTED event; a compensation
+    without one (recorded before those events existed) cannot show that its approver is independent, so it is refused
+    too and has to be proposed again."""
+    proposer = db.execute(select(CompensationEvent.actor_id).where(
+        CompensationEvent.compensation_id == c.compensation_id, CompensationEvent.tenant_id == c.tenant_id,
+        CompensationEvent.event_type == "SUBMITTED").order_by(CompensationEvent.record_seq)).scalars().first()
+    if proposer is None:
+        raise HTTPException(409, {"error": "COMPENSATION_PROPOSER_UNKNOWN",
+                                  "message": "Who proposed this compensation is not on record, so an independent "
+                                             "approval cannot be shown. Reject it and propose it again."})
+    if proposer == actor_id:
+        raise HTTPException(403, "Proposer cannot approve own compensation")
+
+
 def _wrap_comp_node(node: dict, key: str, comp: Compensation) -> dict:
     if node.get("node_type") == "CONTROL" and node.get("control_key") == key:
         return {"node_type": "COMPENSATION", "node_id": f"compensation_{comp.compensation_id[:8]}", "primary": node,
@@ -459,6 +477,7 @@ def decide_compensation(
                                       primary_control_key=c.primary_control_key,
                                       compensating_expression=c.compensating_expression, valid_from=c.valid_from,
                                       valid_to=c.valid_to))
+        _refuse_own_compensation(db, c, actor_id)
         from .assurance import expression_problems
         # The base the validation above checked (same selection, same locked transaction): the version in force over
         # the compensation interval, and the valid range the compensated version takes over from it.
@@ -703,7 +722,14 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
       2. know about the remediation (record cutoff at or after the start of the current remediation cycle);
       3. depend on a TestRun or evidence recorded after remediation started (the new test/evidence cycle);
       4. show the obligation PROVEN (proof now exists; a FAILING, REQUIRES_REVIEW or NOT_PROVEN result does not
-         confirm that the condition was remediated)."""
+         confirm that the condition was remediated);
+      5. be the obligation's current assurance for its period ("the actual updated state"): intact, never a look-back,
+         and not overtaken by a record made since, such as a failing retest after the passing one;
+      6. be of a period that reaches past the condition, as the snapshot that raised the issue and the obligation's
+         newest results record it (_verifying_period_problem): a period that had ended by then says nothing about it, so
+         an earlier period's PROVEN never closes an issue of the current one;
+      7. rest on tests that verify what failed: every failed control the obligation needs satisfies its test policy by
+         the tests recorded since remediation started (engines/closure_verification.py)."""
     from ..models import AssuranceSnapshot, EvidenceArtifact, TestRun
     out: list[tuple[int, str, str]] = []
     source = db.get(AssuranceSnapshot, issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
@@ -733,7 +759,57 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
                                             "remediation started; a new test/evidence cycle is required."))
     if snap.state != "PROVEN":
         out.append((409, "VERIFICATION_NOT_PROVEN", f"The verification snapshot is {snap.state}, not PROVEN."))
-    return out
+    if out:
+        return out
+    from .current_assurance import not_current_because
+    why_not = not_current_because(db, snap)
+    if why_not:
+        out.append((409, "VERIFICATION_NOT_CURRENT", "The verification snapshot is not the obligation's current "
+                                                     f"assurance for its period: {why_not}. Verify with a new snapshot."))
+    problem = _verifying_period_problem(db, source, snap)
+    if problem:
+        out.append((409, "VERIFICATION_WRONG_PERIOD", problem))
+    return out or _retest_problems(db, issue, source, snap, started)
+
+
+def _retest_problems(db: Session, issue: Issue, source, result, started: int) -> list[tuple[int, str, str]]:
+    """Asked last, so that whatever another check refuses keeps its code."""
+    from .closure_verification import not_verified_because
+    why = not_verified_because(db, issue, source, result, started)
+    return [(409, "RETEST_REQUIRED", why)] if why else []
+
+
+def _verifying_period_problem(db: Session, source, snap) -> str | None:
+    """Why the period of ``snap`` cannot show that the condition ``source`` recorded was remediated, or None.
+
+    A later period may verify closure: a new test/evidence cycle usually is one (STA §17). An earlier one may not: the
+    period must reach past the time for which the condition is recorded, by ``source`` itself, whatever a newer result of
+    its period says since, or by the newest result of any other period that states the same condition. This issue is what
+    covers that result ("unless an existing open issue already covers", STA §17), so closing it would leave a known
+    condition that no open issue covers. A look-back that raised the issue records what was known, not a condition that
+    still has to be covered; the newest results decide alone then."""
+    from ..models import AssuranceSnapshot as S
+    from .assurance import CURRENT_PERSPECTIVES
+    newest: dict[tuple, tuple[str, str]] = {}
+    for a, b, sid, state in db.execute(select(S.period_from, S.period_to, S.snapshot_id, S.state).where(
+            S.tenant_id == snap.tenant_id, S.obligation_lineage_id == snap.obligation_lineage_id,
+            S.lifecycle == "FROZEN", S.perspective.in_(CURRENT_PERSPECTIVES), S.period_to > snap.period_to)
+            .order_by(S.record_cutoff_seq.desc(), S.created_at.desc(), S.snapshot_id.desc())):
+        newest.setdefault((ensure_utc(a), ensure_utc(b)), (sid, state))
+    recorded_by = {sid for sid, state in newest.values() if state == source.state}
+    if source.perspective in CURRENT_PERSPECTIVES:
+        recorded_by.add(source.snapshot_id)
+    until = [_instant(seg["segment_range"][1]) for sid in sorted(recorded_by)
+             for seg in db.get(S, sid).segments if seg["assurance_state"] == source.state]
+    if not until or max(until) <= ensure_utc(snap.period_to):
+        return None
+    return (f"The verification snapshot's period ends {ensure_utc(snap.period_to):%Y-%m-%d}, but the obligation is recorded "
+            f"{source.state} until {max(until):%Y-%m-%d}, which this issue covers. Verify with a snapshot of a period that "
+            "reaches past it.")
+
+
+def _instant(v: str) -> datetime:
+    return ensure_utc(datetime.fromisoformat(v.replace("Z", "+00:00")))
 
 
 def _new_inputs_after(db: Session, tenant_id: str, run_ids, evidence_ids, started: int) -> bool:
@@ -754,7 +830,11 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
     provides the actual updated state"; STA-REQ-023; GLS CLOSED. The verifying ControlEvaluation must be of the same
     control implementation (control + scope) in this organisation, computed at a record cutoff at or after the start of
     the current remediation cycle, from a TestRun or evidence recorded after remediation started, and OPERATING
-    (STA §06: DEGRADED and NOT_EVALUATED are not affirmative proof; FAILING and REQUIRES_REVIEW are not remediated)."""
+    (STA §06: DEGRADED and NOT_EVALUATED are not affirmative proof; FAILING and REQUIRES_REVIEW are not remediated). As
+    for a snapshot (closure_problems), it must still be what the records say now, and the control must not have been
+    evaluated in the state the issue was raised for at a time after its window: an earlier window's result never closes an
+    issue of a later one, such as the current one. And the tests recorded since remediation started satisfy the control's
+    test policy by themselves (engines/closure_verification.py)."""
     from ..models import ControlEvaluation
     source = db.get(ControlEvaluation, issue.source_ref_id) if issue.source_ref_type == "ControlEvaluation" else None
     if source is None or source.tenant_id != issue.tenant_id:
@@ -777,7 +857,28 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
                                             "remediation started; a new test/evidence cycle is required."))
     if ce.state != "OPERATING":
         out.append((409, "VERIFICATION_NOT_OPERATING", f"The verification evaluation is {ce.state}, not OPERATING."))
-    return out
+    if out:
+        return out
+    from .current_assurance import control_not_current_because
+    why_not = control_not_current_because(db, ce)
+    if why_not:
+        out.append((409, "VERIFICATION_NOT_CURRENT", "The verification evaluation is not the control's current result for "
+                                                     f"its window: {why_not}. Verify with a new evaluation."))
+    # As for a snapshot (_verifying_period_problem): a failure of this control already evaluated for a time after the
+    # window, or a conflict in its evidence, is one this issue covers. One not evaluated yet raises its own issue when it
+    # is. It lasts as long as the test runs that show it: the failed ones, or those of a test in conflict.
+    until = [_instant(run["window"][1]) for inputs in db.execute(select(ControlEvaluation.inputs).where(
+        ControlEvaluation.tenant_id == issue.tenant_id, ControlEvaluation.state == source.state,
+        ControlEvaluation.control_implementation_id == ce.control_implementation_id,
+        ControlEvaluation.window_to > ce.window_to)).scalars()
+        for test in inputs.get("tests") or [] for run in test["runs"]
+        if (run["result"] == "FAIL" if source.state == "FAILING" else test["status"] == "CONFLICT")]
+    if until and max(until) > ensure_utc(ce.window_to):
+        out.append((409, "VERIFICATION_WRONG_PERIOD",
+                    f"The verification evaluation's window ends {ensure_utc(ce.window_to):%Y-%m-%d}, but the control is "
+                    f"recorded {source.state} until {max(until):%Y-%m-%d}, which this issue covers. Verify with an evaluation "
+                    "that reaches past it."))
+    return out or _retest_problems(db, issue, source, ce, started)
 
 
 def control_issue_identity(ci, evaluation) -> tuple[str | None, str | None]:
@@ -961,7 +1062,11 @@ def close_issue(db: Session, *, tenant_id: str, actor: Any, issue_id: str, verif
     AssuranceSnapshot for obligation issues (closure_problems), a new ControlEvaluation for control issues
     (control_closure_problems). Closure changes the issue only: no control, obligation, snapshot, test or evidence
     record is written (STA-REQ-023). The verifying result is recorded in the event, the audit record and the catalogued
-    ``issue.closed`` outbox event."""
+    ``issue.closed`` outbox event, in the one transaction that closes the issue.
+
+    The verifying result is compared with the records as they are when the issue closes: from the check to the commit the
+    record sequence is held, which every test run, evidence item or other record takes, so none can be recorded in
+    between (lock order: issue-raising lock, issue row, record-sequence row)."""
     lock_issue_raising(db, tenant_id)
     i = _lock_issue(db, tenant_id, issue_id)
     if i.issue_type in SNAPSHOT_VERIFIED_ISSUE_TYPES:
@@ -976,6 +1081,8 @@ def close_issue(db: Session, *, tenant_id: str, actor: Any, issue_id: str, verif
                                   "message": f"{i.issue_type} issues are verified by a {kind}."})
     if i.state != "PENDING_VERIFICATION":
         raise HTTPException(409, f"Invalid transition {i.state} -> CLOSED")
+    lock_record_seq(db)
+    db.expire_all()  # and nothing read before the lock is used after it
     problems = closure_problems(db, i, ref) if kind == "AssuranceSnapshot" else control_closure_problems(db, i, ref)
     if problems:
         status = 404 if any(p[0] == 404 for p in problems) else 422 if any(p[0] == 422 for p in problems) else 409
@@ -1174,11 +1281,12 @@ def release_legal_hold(
     actor_id: str,
     reason: str,
 ) -> tuple[LegalHold, LegalHoldEvent]:
+    lock_record_seq(db)  # before the hold is read: of two releases at one moment, the second finds none active
     h = db.execute(select(LegalHold).where(
         LegalHold.tenant_id == tenant_id,
         LegalHold.evidence_id == evidence_id,
         LegalHold.status == "ACTIVE",
-    )).scalars().first()
+    ).execution_options(populate_existing=True)).scalars().first()
     if not h:
         raise HTTPException(409, "No active hold")
     seq = next_record_seq(db)

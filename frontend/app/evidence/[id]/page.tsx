@@ -9,10 +9,11 @@ import { codeText, DATA_CLASS_CODES, codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, GuardedButton, Hash, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, useAction } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, FieldError, GuardedButton, Hash, KV, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, useAction } from "@/components/ui";
 import { ConflictTable, useConflictWorkflow, type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { filterConflicts } from "@/lib/evidenceConflicts";
+import { holdAuthority, holdAuthorityProblem } from "@/lib/legalHold";
 import { GovernanceHistoryDrawer, HistoryButton, HoldStatusBadge } from "@/components/GovernanceHistory";
 
 export default function EvidenceRecord() {
@@ -145,18 +146,22 @@ function ActionModal({ kind, id, evidenceTitle, onClose, onDone }: { kind: strin
   const [tt, setTt] = useState("OBLIGATION");
   const [tried, setTried] = useState(false);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const extraRef = useRef<HTMLInputElement>(null);
   const a = useAction();
   const fid = useId();
   // Every action except bind requires a reason (the backend's ReasonIn); a blank or whitespace-only one is not sent.
   const reasonRequired = kind !== "bind";
   const reasonText = reason.trim();
   const reasonMissing = reasonRequired && !reasonText;
+  // A hold names the authority it rests on; the server refuses one without it (lib/legalHold.ts).
+  const authorityProblem = kind === "hold" ? holdAuthorityProblem(extra) : null;
+  const showAuthority = tried && authorityProblem;
   const titles: Record<string, string> = { supersede: "Supersede with successor", invalidate: "Invalidate evidence", hold: "Place legal hold", "release-hold": "Release legal hold", erase: "Erase payload (crypto-shred)", bind: "Bind evidence" };
   const submit = () => {
-    if (reasonMissing) { setTried(true); reasonRef.current?.focus(); return; }
+    if (authorityProblem || reasonMissing) { setTried(true); (authorityProblem ? extraRef : reasonRef).current?.focus(); return; }
     a.run(async () => {
       if (kind === "bind") await api(`/evidence/${id}/bindings`, { method: "POST", json: { target_type: tt, target_id: extra, rationale: reasonText || null } });
-      else await api(`/evidence/${id}/${kind}`, { method: "POST", json: { reason: reasonText, authority: kind === "hold" ? extra || null : null, successor_evidence_id: kind === "supersede" ? extra : null } });
+      else await api(`/evidence/${id}/${kind}`, { method: "POST", json: { reason: reasonText, authority: kind === "hold" ? holdAuthority(extra) : null, successor_evidence_id: kind === "supersede" ? extra : null } });
       onDone();
     });
   };
@@ -170,7 +175,8 @@ function ActionModal({ kind, id, evidenceTitle, onClose, onDone }: { kind: strin
       <ErrorBox error={a.error} />
       <div className="mt-3 grid gap-3">
         {kind === "bind" && <div><label className="label" htmlFor={`${fid}-type`}>Target type</label><select id={`${fid}-type`} className="input" value={tt} onChange={(e) => setTt(e.target.value)}>{["OBLIGATION", "CONTROL_IMPLEMENTATION", "TEST_RUN", "OCCURRENCE"].map((x) => <option key={x}>{x}</option>)}</select></div>}
-        {["supersede", "hold", "bind"].includes(kind) && <div><label className="label" htmlFor={`${fid}-extra`}>{kind === "supersede" ? "Successor evidence id" : kind === "hold" ? "Authority" : "Target id"}</label><input id={`${fid}-extra`} className="input" value={extra} onChange={(e) => setExtra(e.target.value)} /></div>}
+        {["supersede", "hold", "bind"].includes(kind) && <div><label className="label" htmlFor={`${fid}-extra`}>{kind === "supersede" ? "Successor evidence id" : kind === "hold" ? "Authority (required)" : "Target id"}</label><input id={`${fid}-extra`} ref={extraRef} className="input" value={extra} onChange={(e) => setExtra(e.target.value)}
+          required={kind === "hold"} aria-invalid={Boolean(showAuthority)} aria-describedby={showAuthority ? `${fid}-extra-error` : undefined} /><FieldError id={`${fid}-extra`} message={showAuthority} /></div>}
         <ReasonField id={`${fid}-reason`} label={reasonRequired ? "Reason (required)" : "Rationale"} required={reasonRequired}
           value={reason} onChange={setReason} showError={tried && reasonMissing} inputRef={reasonRef} />
       </div>

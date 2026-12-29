@@ -8,7 +8,8 @@ production.
   * a runtime password that is there is replaced in development and test only, with a warning;
   * a downgrade runs in development and test only.
 
-They do not tell which environment a database belongs to. Schemas and roles are throwaway. The runtime role belongs to the
+What they make of the environment that the server records for a database: test_migration_environment_guard.py. Here it
+records none, and they do as they did before they asked. Schemas and roles are throwaway. The runtime role belongs to the
 whole server, so these tests change the password of a role of their own, never of the session's. Refusals change
 nothing, so their tests share one schema, one revision short of the head: every command would have something to do."""
 from __future__ import annotations
@@ -29,7 +30,7 @@ from sqlalchemy.exc import DBAPIError
 
 from test_authorization import db_fingerprint
 from test_context_key_protection import BACKEND, OTHER, OWN, Installation
-from test_installation_provisioning import _environment, context_file  # noqa: F401
+from test_installation_provisioning import _environment, _recorded, _without_record, context_file  # noqa: F401
 from test_migrations import DDL, executed_sql  # noqa: F401
 
 DEPLOYED, LOCAL = ("staging", "production"), ("development", "test")
@@ -57,7 +58,7 @@ class Target(Installation):
 
     def use(self, monkeypatch) -> "Target":
         from app import pg_bootstrap
-        self.monkeypatch = monkeypatch
+        self.monkeypatch, self.recorded = monkeypatch, None
         monkeypatch.setattr(pg_bootstrap, "RUNTIME_ROLE", self.role)
         self.give()
         return self
@@ -85,6 +86,7 @@ class Target(Installation):
     def downgrade(self, target: str, environment: str | None, confirm: bool = True):
         from app import migrate
         _environment(self.monkeypatch, environment)
+        _recorded(self.monkeypatch, self.recorded)
         return migrate.downgrade(target, confirm=confirm, schema=self.schema)
 
     def run(self, command: str, environment: str | None):
@@ -310,8 +312,8 @@ def test_a_downgrade_still_runs_in_development_and_test_with_its_confirmation(fr
 # ------------------------------------------------------------------------------------------------ the operator's command
 @pytest.fixture
 def operator(client, tmp_path):
-    """The command as a process of its own, on the session's database and the session's runtime role. Should it change
-    either after all, both are put back, so that only this test fails."""
+    """The command as a process of its own, on the session's database and the session's runtime role, without a record or
+    with the real one. Should it change either after all, both are put back, so that only this test fails."""
     from app import db
     if not db.IS_POSTGRES:
         pytest.skip("PostgreSQL-only")  # migrations
@@ -319,14 +321,15 @@ def operator(client, tmp_path):
     with db.admin_engine.connect() as c:
         key = dict(c.execute(text("SELECT * FROM assure_context_key")).mappings().one())
 
-    def run(*command: str, environment: str, url=runtime, context_key: str | None = None) -> subprocess.CompletedProcess:
+    def run(*command: str, environment: str, url=runtime, context_key: str | None = None,
+            real_record: bool = False) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ZA_", "REDIS_"))}
         env.update(DATABASE_ADMIN_URL=db.ADMIN_DATABASE_URL, DATABASE_URL=_render(url), ZA_ENVIRONMENT=environment,
                    ZA_DB_CONTEXT_KEY=context_key or db.context_key().hex(), ZA_DATA_DIR=str(tmp_path / "operator"),
                    ZA_SKIP_DOTENV="1", ZA_DEMO_MODE="0", ZA_BOOTSTRAP_SUPER_ADMIN_EMAIL="operator@guard.example",
                    ZA_BOOTSTRAP_SUPER_ADMIN_PASSWORD="Operator-" + secrets.token_hex(8))
-        return subprocess.run([sys.executable, "-m", "app.migrate", *command], cwd=BACKEND, env=env, capture_output=True,
-                              text=True, timeout=180)
+        start = [sys.executable, "-m", "app.migrate"] if real_record else _without_record("migrate")
+        return subprocess.run([*start, *command], cwd=BACKEND, env=env, capture_output=True, text=True, timeout=180)
     yield run
     from app import pg_bootstrap
     with db.admin_engine.begin() as c:
@@ -342,7 +345,7 @@ def _untouched(run) -> subprocess.CompletedProcess:
     runtime, owner = make_url(db.DATABASE_URL), make_url(db.ADMIN_DATABASE_URL)
     before = db_fingerprint()
     r = run()
-    assert r.returncode == 2 and r.stdout == "" and r.stderr.startswith("REFUSED "), r.stderr
+    assert r.returncode == 2 and r.stdout == "" and r.stderr.startswith(("REFUSED ", "REFUSED: ")), r.stderr
     assert not [s for s in (runtime.password, owner.password, OTHER, db.context_key().hex()) if s in r.stderr]
     assert db_fingerprint() == before
     assert pg_bootstrap._sign_in_problem(runtime.username, runtime.password) is None

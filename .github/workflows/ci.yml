@@ -3,7 +3,9 @@
 #   frontend          npm ci -> tsc --noEmit -> Team & Access unit tests -> next build  (public NEXT_PUBLIC_* config only)
 #   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL)
 #   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite
-#   security          repository hygiene (secrets / private runtime files) + npm advisories (report only)
+#   security          repository hygiene (secrets / private runtime files) + npm and Python advisories (report only)
+#   docker            build both images -> run the Compose stack on a database of its own -> remove it (nothing is pushed)
+#   restore           back up a disposable installation -> restore it on a second PostgreSQL 17 -> verify and use it
 #   ci-success        single required check: fails unless every job above succeeded
 #
 # CI references no repository or environment secrets. The PostgreSQL credentials are generated per run, masked,
@@ -90,6 +92,7 @@ jobs:
           lib/controlShortcut.test.mjs=8
           lib/copilot/copilot.test.mjs=12
           lib/crossOrgAppointments.test.mjs=15
+          lib/currentAssurance.test.mjs=11
           lib/errors.test.mjs=17
           lib/evidenceConflicts.test.mjs=17
           lib/evidox/evidox.test.mjs=21
@@ -102,6 +105,7 @@ jobs:
           lib/keyConfirmation.test.mjs=10
           lib/keyEnrolment.test.mjs=17
           lib/keyRecovery.test.mjs=15
+          lib/legalHold.test.mjs=5
           lib/listLayout.test.mjs=5
           lib/obligationIssues.test.mjs=13
           lib/platformAccess.test.mjs=13
@@ -274,15 +278,18 @@ jobs:
           echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install --report "$RUNNER_TEMP/pip-report.json" -r requirements.txt
 
       - name: Check dependency consistency (pip check)
         run: python -m pip check
 
+      # With the hash of every file installed here: a release installs these files and no others (deploy-environment.yml).
       - name: Record resolved dependency set
         run: |
           mkdir -p "$RUNNER_TEMP/lock"
-          python -m pip freeze > "$RUNNER_TEMP/lock/backend-requirements.lock.txt"
+          python -m pip freeze > "$RUNNER_TEMP/pip-freeze.txt"
+          python ../.github/scripts/dependency_lock.py --report "$RUNNER_TEMP/pip-report.json" \
+            --freeze "$RUNNER_TEMP/pip-freeze.txt" --out "$RUNNER_TEMP/lock/backend-requirements.lock.txt"
 
       # A container started here rather than a `services:` container: service containers take their environment
       # when the job starts, so they cannot receive a password generated inside the run. This one listens on the
@@ -627,7 +634,53 @@ jobs:
           --require test_evidence_package_integrity=18
           --require test_rls_coverage=10
           --require test_connection_reset=9
+          --require test_startup_environment_guard=40
           --require test_operator_command_guards=65
+          --require test_migration_environment_guard=67
+          --require test_database_isolation=69
+          --require test_operator_installation_guards=35
+          --require test_evidox_cli_isolation=64
+          --require test_evidox_startup_environment_guard=49
+          --require test_evidox_startup_configuration_guard=83
+          --require test_key_custody_at_use=25
+          --require test_request_protection=72
+          --require test_current_assurance=37
+          --require test_current_period=19
+          --require test_issue_closure_current_result=14
+          --require test_recovery_verification=27
+          --require test_logs=64
+          --require test_production_gate=20
+          --require test_dependency_lock=12
+          --require test_access_and_identifier_invariants=9
+          --require test_ai_governance_writes=42
+          --require test_commercial_access_rls=34
+          --require test_commercial_roles=10
+          --require test_compensation_separation_of_duties=5
+          --require test_connector_run_outcome=16
+          --require test_context_key_protection=38
+          --require test_cors_configuration=164
+          --require test_environment_startup=43
+          --require test_evidence_capture_retries=19
+          --require test_evidence_erasure_and_holds=35
+          --require test_evidence_key_provisioning=40
+          --require test_evidence_period_coverage=12
+          --require test_fact_source_conflicts=26
+          --require test_installation_provisioning=30
+          --require test_junit_gate=22
+          --require test_key_and_evidence_integrity=141
+          --require test_key_custody_requirements=2
+          --require test_key_storage_provider=66
+          --require test_outbox_and_ledger_pages=33
+          --require test_package_scope_and_chain=52
+          --require test_platform_audit_events=72
+          --require test_platform_org_read_refusal=2
+          --require test_platform_pending_appointments=11
+          --require test_provision_roles_hardening=4
+          --require test_record_time_and_state_codes=11
+          --require test_request_correlation=4
+          --require test_safe_value_errors=14
+          --require test_signing_key_integrity=48
+          --require test_super_admin_release_access=16
           --require test_platform=6
           --require test_platform_admin_security=26
           --require test_self_registration=54
@@ -733,6 +786,41 @@ jobs:
               print(f"::warning title=npm audit (non-blocking)::{counts['total']} advisory(ies); see the job summary")
           PY
 
+      # Report only, like the one above: whether an advisory may block a merge is not decided (docs/ci-cd.md). It reads the
+      # packages of the backend image; what CI itself installs is the newest that requirements.txt allows.
+      - name: Backend dependency advisories (pip-audit, non-blocking)
+        run: |
+          mkdir -p "$RUNNER_TEMP/security"
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/python" -m pip install --quiet pip-audit==2.10.1 || true
+          "$RUNNER_TEMP/audit-venv/bin/pip-audit" --disable-pip --require-hashes --progress-spinner off --format json \
+            -r backend/requirements.lock.txt > "$RUNNER_TEMP/security/pip-audit.json" || true
+          python3 - "$RUNNER_TEMP/security/pip-audit.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              packages = json.load(open(sys.argv[1], encoding="utf-8"))["dependencies"]
+          except (OSError, ValueError, KeyError, TypeError) as e:
+              print(f"::warning title=pip-audit::no audit result ({type(e).__name__}); the index may be unreachable")
+              sys.exit(0)
+          found = {(p["name"], p.get("version"), v["id"], ", ".join(v.get("fix_versions") or []) or "none")
+                   for p in packages for v in p.get("vulns", [])}
+          skipped = sorted(p["name"] for p in packages if p.get("skip_reason"))
+          text = "\n".join(["### Backend dependency advisories (pip-audit, non-blocking)", "",
+                            f"packages: {len(packages)}, advisories: {len(found)}", "",
+                            *(f"- `{name}` {version}: {i}, fixed in: {fix}" for name, version, i, fix in sorted(found)),
+                            *(f"- `{name}`: not checked" for name in skipped)])
+          print(text)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+                  fh.write(text + "\n\n")
+          if found or skipped:
+              print(f"::warning title=pip-audit (non-blocking)::{len(found)} advisory(ies), {len(skipped)} package(s) not "
+                    "checked; see the job summary")
+          PY
+
       - name: Upload advisory report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -742,10 +830,61 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  # The container images and docker-compose.yml (docs/docker.md): the Compose configuration, both image builds, a new
+  # installation on a disposable database, isolation, and evidence that outlives its containers. The passwords are generated
+  # by the script and end with the stack. No image is pushed, and no registry or repository secret is used.
+  docker:
+    name: docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images and check the stack
+        run: python3 .github/scripts/docker_smoke.py
+
+  # docs/backup-and-recovery.md carried out: back up an installation in use, restore it on a server that has never run Zoiko
+  # Assure, prove it whole with `python -m app.recovery verify`, use it, and prove that the same check refuses a damaged,
+  # outdated or incomplete copy. The script starts both servers itself, holds demo data only, takes no address of any other
+  # database, and removes everything at the end.
+  restore:
+    name: restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Create isolated virtualenv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Back up, restore, verify and use a disposable installation
+        run: python ../.github/scripts/restore_rehearsal.py
+
   ci-success:
     name: ci-success
     if: ${{ always() }}
-    needs: [frontend, backend-unit, backend-postgres, security]
+    needs: [frontend, backend-unit, backend-postgres, security, docker, restore]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from . import codes
+from . import codes, logs
 from .db import CELL_ID
 from .models import AuditEvent, OutboxEvent, RecordSequence, utcnow
 
@@ -98,12 +98,13 @@ def current_watermark(db: Session) -> dict:
 def emit(db: Session, *, event_type: str, aggregate_type: str, aggregate_id: str, payload: dict,
          tenant_id: str | None = None, entity_id: str | None = None, actor: dict | None = None,
          record_seq: int | None = None, correlation_id: str | None = None) -> OutboxEvent:
-    """Transactional outbox insert — same transaction as the state change (DAT-REQ-014)."""
+    """Transactional outbox insert — same transaction as the state change (DAT-REQ-014). ``correlation_id``: the
+    request the event was recorded in, unless the caller names another (ZA-EVT-001 "Workflow/request correlation")."""
     ev = OutboxEvent(tenant_id=tenant_id, entity_id=entity_id, cell_id=CELL_ID,
                      aggregate_type=aggregate_type, aggregate_id=aggregate_id, event_type=event_type,
                      dictionary_version=codes.DICTIONARY_VERSION, actor_ref=actor,
                      record_seq=record_seq if record_seq is not None else next_record_seq(db),
-                     correlation_id=correlation_id, payload=json.loads(canonical_json(payload)))
+                     correlation_id=correlation_id or logs.request_id(), payload=json.loads(canonical_json(payload)))
     db.add(ev)
     return ev
 
@@ -111,12 +112,15 @@ def emit(db: Session, *, event_type: str, aggregate_type: str, aggregate_id: str
 def audit(db: Session, *, action: str, object_type: str, object_id: str, actor=None,
           tenant_id: str | None = None, prior: str | None = None, new: str | None = None,
           reason: str | None = None, record_seq: int | None = None) -> None:
+    """An audit record, in the transaction of the action it records. It carries the request's own identifier
+    (app/logs.py) as its correlation (IAM-REQ-037), the one its events, its log lines and the X-Assure-Request-Id header
+    carry; work outside a request (a command, start-up) has none."""
     act_id = getattr(actor, "actor_id", actor if isinstance(actor, str) else None)
     act_type = getattr(actor, "actor_type", None)
     db.add(AuditEvent(tenant_id=tenant_id, actor_id=act_id,
                       actor_type=act_type, action=action,
                       object_type=object_type, object_id=object_id, prior_state=prior, new_state=new,
-                      reason=reason, record_seq=record_seq if record_seq is not None else next_record_seq(db)))
+                      reason=reason, correlation_id=logs.request_id(), record_seq=record_seq if record_seq is not None else next_record_seq(db)))
 
 
 # Columns of rows every organisation can read (no RLS, shared) whose values are not for every organisation: cross-

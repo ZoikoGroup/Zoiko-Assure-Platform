@@ -52,7 +52,7 @@ The consequences:
 | Revision 0009 | `0009_scoped_role_registry.py` | Scoped role registry (Stage 4b): `iam_role_assignment` (explicit TENANT / LEGAL_ENTITY / PLATFORM scope, validity window; only the closure columns can change) and append-only `iam_role_assignment_event`, both FORCE RLS. Backfills every `org_actor.roles` entry as an assignment valid from the migration (no invented history); `org_actor.roles` becomes a cache. Reversible (downgrade drops entity-scoped assignments; the cache keeps organisation-wide roles) |
 | Baseline fingerprint | `backend/migrations/baseline_schema.json` | Normalised description of the schema at 0002. Used only to validate databases created before Stage 1 |
 | Version record | table `alembic_version` | One row: the current revision. The runtime role has no privilege on it |
-| API start-up | `backend/app/main.py` | **Read-only.** Checks that both roles connect, the schema is at this build's head revision, and the runtime role is least-privilege. Otherwise it refuses to start |
+| API start-up | `backend/app/main.py` | **Read-only.** Checks that both roles connect, the server does not record the database as one of another environment ([Environment name](ci-cd.md#environment-name)), the schema is at this build's head revision, and the runtime role is least-privilege. Otherwise it refuses to start |
 
 Every `upgrade` runs as **one transaction** holding the same advisory lock (`724501`). That transaction covers provisioning the runtime role, validating the database, any stamp, and every pending revision. PostgreSQL DDL is transactional, so a failure anywhere rolls the whole run back.
 
@@ -86,9 +86,11 @@ SQLite exists only for isolated test runs (`ZA_ALLOW_SQLITE=1`). There, start-up
 
 ## Commands
 
-Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_ADMIN_URL` and `DATABASE_URL` from the environment or `backend/.env`. Output names `user@host:port/database` and never a password.
+Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_ADMIN_URL` and `DATABASE_URL` from the environment or `backend/.env`. Output names `user@host:port/database` and never a password. A refusal for the recorded environment (below) names neither.
 
 `upgrade` needs `ZA_ENVIRONMENT` (`development`, `test`, `staging` or `production`) and changes nothing without it. In staging and production it also refuses `ZA_DEMO_MODE=1`, and a missing `ZA_DB_CONTEXT_KEY` or key file: it never generates a key there. If the database already holds another context key, it refuses before anything is changed ([Database context key](ci-cd.md#database-context-key)).
+
+`upgrade` and `downgrade` also compare `ZA_ENVIRONMENT` with the environment that the PostgreSQL server records for the database (`zoiko_assure.environment`). If the record names another environment or none of the four, holds two different values, or cannot be read, they exit 2 before anything is changed, the runtime role and the version table included. A database without a record is migrated as before: whether each must have one is not decided. Neither command writes the record. The usual cause is another installation's `DATABASE_ADMIN_URL`: use that installation's settings, and do not change the record to get past the refusal.
 
 | Command | Changes the database? | Purpose |
 |---|---|---|
@@ -97,8 +99,8 @@ Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_
 | `python -m app.migrate check` | No | At head; no drift between `app/models.py` and the database (an autogenerate comparison); row-level security and a policy on every table carrying `tenant_id` (except `org_actor`, by design) |
 | `python -m app.migrate check-context-key` | No | Before a deployment's backup. Exit 0: the database holds the context key given here, or none yet; 2: another one; 1: could not be checked |
 | `python -m app.migrate downgrade REV --confirm` | Yes | **Disposable databases and rehearsals only.** 0002 → 0001 turns tenant isolation off. 0001 cannot be downgraded |
-| `python -m app.migrate provision-evidence-key --operator NAME`, `provision-signing-key --operator NAME` | Yes (one audit record) | Once per installation: create its evidence master key and its signing key. They never replace a key ([Keys of an installation](ci-cd.md#keys-of-an-installation)) |
-| the same two with `--check` | No | Report only. Exit 0: provisioned; 2: not; 1: could not be checked |
+| `python -m app.migrate provision-evidence-key --operator NAME`, `provision-signing-key --operator NAME` | Yes (one audit record) | Once per installation: create its evidence master key and its signing key. They never replace a key ([Keys of an installation](ci-cd.md#keys-of-an-installation)), and refuse an installation that these settings do not belong to ([Commands on an installation](ci-cd.md#commands-on-an-installation)) |
+| the same two with `--check` | No | Report only. Exit 0: provisioned; 2: not, or refused; 1: could not be checked |
 | `python -m app.migrate fingerprint` | No | Print the normalised schema description (maintainers) |
 
 The plain `alembic` command remains available for authoring and read-only commands: `revision --autogenerate`, `check`, `history`, `heads`, `current`.
@@ -261,10 +263,10 @@ There is no reset, `DROP`, test seed or Customer Zero seed anywhere in this path
 ```powershell
 # as the owner role; prompts for its password
 & "C:\Program Files\PostgreSQL\17\bin\createdb.exe" -h 127.0.0.1 -p 5433 -U assure assure_restored
-& "C:\Program Files\PostgreSQL\17\bin\pg_restore.exe" -h 127.0.0.1 -p 5433 -U assure -d assure_restored --no-owner <backup>.dump
+& "C:\Program Files\PostgreSQL\17\bin\pg_restore.exe" -h 127.0.0.1 -p 5433 -U assure -d assure_restored --exit-on-error <backup>.dump
 ```
 
-Then set both URLs to `assure_restored`, restore the matching `backend/var` copy, and run `status` and `check`.
+Do not add `--no-owner`: it makes the sign-in role `assure` the owner of every table again, which `check` reports. Then set both URLs to `assure_restored`, restore the matching `backend/var` copy, and run `python -m app.recovery verify`. [Backup and recovery](backup-and-recovery.md) is the whole procedure, also for a new server.
 
 ---
 

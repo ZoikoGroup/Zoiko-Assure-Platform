@@ -5,7 +5,7 @@ service key from the environment (EVIDOX_OPS_KEY), so every action goes through 
 
     python -m app.evidox.ops_cli --base https://... health
     python -m app.evidox.ops_cli --base https://... disable-generation --incident INC-0001 --reason provider_incident
-    python -m app.evidox.ops_cli metrics            # aggregate counters from the local database (needs the DB role)
+    python -m app.evidox.ops_cli metrics            # aggregate counters from the local database (needs the DB role; only reads)
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 
 def _http(method: str, url: str, headers: dict, body: dict | None):
@@ -30,6 +31,15 @@ def _http(method: str, url: str, headers: dict, body: dict | None):
             return e.code, None
 
 
+def _https_or_this_machine(base: str) -> bool:
+    """The key goes to this host. `http://localhost.example.org` and `http://localhost@example.org` are not this machine."""
+    try:
+        u = urlsplit(base)
+        return bool(u.hostname) and (u.scheme == "https" or u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))
+    except ValueError:
+        return False
+
+
 def run(argv, transport=_http, env=None) -> int:
     env = os.environ if env is None else env
     p = argparse.ArgumentParser(prog="evidox-ops")
@@ -42,17 +52,21 @@ def run(argv, transport=_http, env=None) -> int:
     a = p.parse_args(argv)
     if a.cmd == "metrics":
         from .config import Settings
-        from .store import Store
-        from . import telemetry
-        s = Settings.from_env()
-        with Store(s.database_url).session() as db:
-            print(json.dumps(telemetry.summary(db), indent=1))
+        from .store import WrongDatabase
+        from . import installation, telemetry
+        try:
+            with installation.database(Settings.from_env(), changes=False) as db:
+                out = telemetry.summary(db)
+        except WrongDatabase as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=1))
         return 0
     key = env.get("EVIDOX_OPS_KEY", "")
     if not a.base or not key:
         print("REFUSED: set --base (or EVIDOX_OPS_BASE) and EVIDOX_OPS_KEY", file=sys.stderr)
         return 2
-    if not a.base.startswith("https://") and not a.base.startswith("http://localhost") and not a.base.startswith("http://127.0.0.1"):
+    if not _https_or_this_machine(a.base):
         print("REFUSED: the operations base URL must be https", file=sys.stderr)
         return 2
     h = {"Authorization": f"Bearer {key}"}

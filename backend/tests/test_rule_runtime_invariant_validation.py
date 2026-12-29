@@ -156,8 +156,14 @@ def _subject(client, name: str, facts: dict) -> str:
 
 
 def _legacy_subject(client, monkeypatch, name: str, eu: bool | None, reported_at: str = NAIVE) -> str:
-    """A subject whose reported_at was stored before fact writes checked TIMESTAMP values: the branch as it was (any
-    string, kept as text)."""
+    """A subject whose reported_at was stored before fact writes checked TIMESTAMP values."""
+    sid = _subject(client, name, {EU: eu} if eu is not None else {})
+    _legacy_timestamp(client, monkeypatch, sid, reported_at)
+    return sid
+
+
+def _legacy_timestamp(client, monkeypatch, sid: str, reported_at: str = NAIVE, **extra) -> None:
+    """reported_at as the write path stored it before it checked TIMESTAMP values (any string, kept as text)."""
     from app.engines import facts
     real = facts.typed_columns
 
@@ -166,9 +172,9 @@ def _legacy_subject(client, monkeypatch, name: str, eu: bool | None, reported_at
             return real(fd, value)
         return {**real(fd, SINCE), "value_text": value}
     monkeypatch.setattr(facts, "typed_columns", legacy)
-    sid = _subject(client, name, {**({EU: eu} if eu is not None else {}), TS: reported_at})
+    r = _fact(client, sid, TS, reported_at, **extra)
     monkeypatch.undo()
-    return sid
+    assert r.status_code == 200, r.text
 
 
 def _evaluate(client, sid):
@@ -484,13 +490,16 @@ def test_shadow_counts_a_single_match_with_an_unknown_row_as_an_execution_error(
 
 
 def test_publication_impact_counts_an_uncomparable_timestamp_as_failed(client, world, monkeypatch):
-    """Runs last: it changes the rule in force. A release without a mandatory shadow (EXECUTABLE_NON_OUTCOME, RUL §14)
-    re-evaluates every evaluated subject (APP §10). The evaluator's TypeError aborted the whole publication; the target
-    is now counted as failed with its code, the impact is INCOMPLETE (never "no impact", RUL §15) and the counts add up."""
-    sid = _legacy_subject(client, monkeypatch, "impact", eu=False)
-    assert _evaluate(client, sid).json()["outcome"] == "DOES_NOT_APPLY"
-    did = _reviewed(client, _body(ast=_ts_rule(_tag(), ts_first=True), vectors=TS_VECTORS,
-                                  change_class="EXECUTABLE_NON_OUTCOME"))  # the same conditions, reordered
+    """Runs last: it changes the rule in force. A release exempt from the shadow (EXECUTABLE_NON_OUTCOME with the
+    executable of the version it supersedes, RUL §14) re-evaluates every evaluated subject (APP §10). The evaluator's
+    TypeError aborted the whole publication; the target is now counted as failed with its code, the impact is INCOMPLETE
+    (never "no impact", RUL §15) and the counts add up."""
+    sid = _subject(client, "impact", {EU: True, TS: REPORTED})
+    assert _evaluate(client, sid).json()["outcome"] == "APPLIES"
+    _legacy_timestamp(client, monkeypatch, sid, change_kind="CORRECTION", reason="probe")  # uncomparable since then
+    base = _draft_row(S["base_draft"])
+    did = _reviewed(client, {**_body(ast=base.ast, vectors=TS_VECTORS, change_class="EXECUTABLE_NON_OUTCOME"),
+                             "source_mappings": base.source_mappings})
     r = _publish(client, did)
     assert r.status_code == 200, r.text
     i = r.json()["impact"]
