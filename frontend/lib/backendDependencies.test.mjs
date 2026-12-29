@@ -99,11 +99,13 @@ test("BE-09: the audit read serves organisation users within their own organisat
   assert.match(backend("app/routers/platform.py"), /limit\(50\)/);
 });
 
-test("BE-10: audit records are written without a correlation ID or request context; renames and appointments take no reason", () => {
+test("BE-10: audit records carry the request's ID and no other request context; renames and appointments take no reason", () => {
   const platformCore = backend("app/platform.py");
   const auditFn = platformCore.slice(platformCore.indexOf("def audit("), platformCore.indexOf("\ndef ", platformCore.indexOf("def audit(") + 1));
   assert.match(backend("app/models.py"), /correlation_id: Mapped\[str \| None\]/, "the field exists");
-  assert.doesNotMatch(auditFn, /correlation_id|request|user_agent/, "audit() leaves it empty and records no request context");
+  // Since 28 December 2026 (IAM-REQ-037): it used to stay empty.
+  assert.match(auditFn, /correlation_id=logs\.request_id\(\)/, "audit() fills it with the request's own ID");
+  assert.doesNotMatch(auditFn, /user_agent|client_ip|headers/, "and records no other request context");
   const routes = backend("app/routers/platform.py");
   const model = (name) => routes.slice(routes.indexOf(`class ${name}(`), routes.indexOf("\n\n", routes.indexOf(`class ${name}(`)));
   assert.doesNotMatch(model("OrganisationEdit"), /reason/);

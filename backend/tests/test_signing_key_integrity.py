@@ -40,7 +40,7 @@ def _id_of(pem: bytes) -> str:
 
 # ------------------------------------------------------------------------------------------------ without a usable key
 @pytest.fixture(scope="module")
-def org(client):
+def org(client, demo_assurance):  # what _package packages is current
     return new_organisation()
 
 

@@ -82,3 +82,58 @@ def test_the_check_against_this_api(demo_check, client, monkeypatch):
     monkeypatch.setattr(auth, "DEMO_MODE", False)  # demo mode really off
     result = demo_check(via_app)
     assert result["ok"] is True, result["detail"]
+
+
+# ------------------------------------------------------------------------------------------------ the whole check
+# 28 December 2026: the database check read GET /watermark, which has needed a sign-in since the permission review. The
+# script never sends one, so it failed against every healthy API and no deployment could have been verified.
+@pytest.fixture
+def script(monkeypatch):
+    spec = importlib.util.spec_from_file_location("deploy_healthcheck_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.results.clear()
+    return module
+
+
+def test_every_backend_check_passes_against_an_api_configured_as_a_deployed_one(client, script, monkeypatch):
+    from app import auth, security
+    from app.db import IS_POSTGRES
+
+    def via_app(method, url, headers=None, timeout=15.0):
+        r = client.request(method, "/api" + url[len(API):], headers=headers or {})
+        return r.status_code, dict(r.headers), r.content
+    monkeypatch.setattr(script, "http", via_app)
+    script.backend_checks(API)
+    assert {r["check"] for r in script.results if not r["ok"]} == {  # what this test run really has switched on
+        "auth boundary: dev identity header disabled", "demo mode disabled"}, script.results
+    script.results.clear()
+    monkeypatch.setattr(security, "DEV_HEADER", False)
+    monkeypatch.setattr(auth, "DEMO_MODE", False)
+    assert script.wait_for_health(API, 1, 0)
+    script.backend_checks(API)
+    assert len(script.results) == 8 and all(r["ok"] for r in script.results), script.results
+    script.results.clear()
+    monkeypatch.setenv("ZA_ENVIRONMENT", "production")  # local key files are no key storage there (ZA-SEC-001 §14)
+    script.backend_checks(API)
+    # Nor is a database that the server records as `test`, as a PostgreSQL test database is, a production one.
+    assert [r["check"] for r in script.results if not r["ok"]] == [
+        *(["database connectivity"] if IS_POSTGRES else []), "evidence storage"], script.results
+
+
+@pytest.mark.parametrize("name, check", [("postgresql", "database connectivity"), ("evidence_storage", "evidence storage")])
+@pytest.mark.parametrize("answer, status, passes", [
+    ({"state": "healthy"}, 200, True), ({"state": "healthy"}, 503, False), ({"state": "unavailable"}, 200, False),
+    ({}, 200, False), (None, 200, False), ("healthy", 200, False), ("absent", 200, False)])
+def test_a_component_passes_only_when_the_api_says_healthy(script, monkeypatch, name, check, answer, status, passes):
+    components = {} if answer == "absent" else {name: answer}
+    monkeypatch.setattr(script, "http", lambda *a, **k: (status, {}, json.dumps({"components": components}).encode()))
+    script.backend_checks(API)
+    assert [r["ok"] for r in script.results if r["check"] == check] == [passes]
+
+
+@pytest.mark.parametrize("body", [b"[]", b'{"components": []}', b'{"components": null}', b"<html>", b""])
+def test_an_answer_that_is_no_health_report_fails_every_component(script, monkeypatch, body):
+    monkeypatch.setattr(script, "http", lambda *a, **k: (200, {}, body))
+    script.backend_checks(API)
+    assert not [r for r in script.results if r["check"] in ("database connectivity", "evidence storage") and r["ok"]]

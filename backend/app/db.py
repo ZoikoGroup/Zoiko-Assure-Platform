@@ -88,7 +88,7 @@ def describe_url(url: str) -> str:
 
 def _make_engine(url: str):
     if url.startswith("sqlite"):
-        eng = create_engine(url, connect_args={"check_same_thread": False}, future=True)
+        eng = create_engine(url, connect_args={"check_same_thread": False}, future=True, hide_parameters=True)
 
         @event.listens_for(eng, "connect")
         def _sqlite_pragmas(dbapi_conn, _):  # pragma: no cover - driver hook
@@ -98,7 +98,8 @@ def _make_engine(url: str):
             cur.close()
         return eng
     # Bounded connect: on Windows a connection to a stopped server can otherwise wait forever instead of failing.
-    eng = create_engine(url, future=True, pool_pre_ping=True, pool_size=10, max_overflow=10,
+    # hide_parameters: a failed statement's values (names, addresses, password hashes) stay out of its error and the log.
+    eng = create_engine(url, future=True, pool_pre_ping=True, pool_size=10, max_overflow=10, hide_parameters=True,
                         connect_args={"connect_timeout": int(os.environ.get("ZA_DB_CONNECT_TIMEOUT", "10"))})
 
     @event.listens_for(eng, "reset")

@@ -81,7 +81,8 @@ def test_evidence_integrity_package_and_offline_verifier(client):
 
 def test_hold_blocks_erasure(client):
     ev = client.get("/api/evidence", headers=H("actor-cco")).json()[0]
-    assert client.post(f"/api/evidence/{ev['evidence_id']}/hold", headers=H("actor-gc"), json={"reason": "litigation"}).status_code == 200
+    assert client.post(f"/api/evidence/{ev['evidence_id']}/hold", headers=H("actor-gc"),
+                       json={"reason": "litigation", "authority": "General Counsel"}).status_code == 200
     r = client.post(f"/api/evidence/{ev['evidence_id']}/erase", headers=H("actor-gc"), json={"reason": "DSR"})
     assert r.status_code == 409
 
@@ -188,7 +189,8 @@ def test_list_views_read_in_bulk_match_the_single_item_reads(client):
     from app.models import EvidenceArtifact
     evidence = client.get("/api/evidence", headers=H("actor-cco")).json()
     if not any(row["legal_hold"] for row in evidence):  # cover a held artifact even when this test runs on its own
-        client.post(f"/api/evidence/{evidence[0]['evidence_id']}/hold", headers=H("actor-gc"), json={"reason": "litigation"})
+        client.post(f"/api/evidence/{evidence[0]['evidence_id']}/hold", headers=H("actor-gc"),
+                    json={"reason": "litigation", "authority": "General Counsel"})
         evidence = client.get("/api/evidence", headers=H("actor-cco")).json()
     evaluations = client.get("/api/applicability/evaluations", headers=H("actor-cco")).json()
     assert evidence and evaluations and any(row["legal_hold"] for row in evidence)

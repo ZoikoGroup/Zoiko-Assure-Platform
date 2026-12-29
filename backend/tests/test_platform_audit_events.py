@@ -783,7 +783,8 @@ def test_the_read_record_is_a_platform_record_naming_the_filters_and_the_organis
     body = _page(client, sa, **_window(5), tenant_id=T_P, category="account", limit=5)
     rec = _reads(sa["id"])[-1]
     assert (rec.tenant_id, rec.actor_id, rec.actor_type, rec.object_type, rec.object_id, rec.prior_state,
-            rec.new_state, rec.correlation_id) == (None, sa["id"], "HUMAN", "PlatformAudit", CELL_ID, None, None, None)
+            rec.new_state) == (None, sa["id"], "HUMAN", "PlatformAudit", CELL_ID, None, None)
+    assert rec.correlation_id  # the request it was recorded in (tests/test_request_correlation.py)
     assert rec.reason == (f"{len(body['items'])} record(s) on the first page; filters: category, tenant_id, "
                           f"recorded_from, recorded_to; organisation {T_P}")
     _page(client, sa, **_window(5), limit=5)

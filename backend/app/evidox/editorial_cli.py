@@ -3,7 +3,8 @@
 Identity here is asserted on the command line (--actor/--role): it is a controlled operator surface, NOT an
 authentication boundary. Separation of duties is still enforced on the names. Binding actors to the existing admin IAM
 and exposing the workflow in the restricted admin UI needs a change request against the frozen six-endpoint contract.
-Every action is written to evx_editorial_audit.
+Every action is written to evx_editorial_audit. Every command except READS_ONLY changes the database, and is refused on any
+but this installation's own (installation.py); faq-show and status change nothing.
 """
 from __future__ import annotations
 
@@ -13,11 +14,12 @@ import json
 import sys
 from pathlib import Path
 
-from . import corpus, editorial
+from . import corpus, editorial, installation
 from .config import Settings
-from .store import FaqRevision, Store
+from .store import ActiveRelease, FaqRevision, Store, WrongDatabase
 
 SEED = Path(__file__).parent / "governance" / "seed_faq_draft.json"
+READS_ONLY = frozenset({"faq-show", "status"})
 
 
 def _parse(argv):
@@ -46,17 +48,14 @@ def _parse(argv):
 def run(argv, settings: Settings | None = None, store: Store | None = None) -> int:
     a = _parse(argv)
     settings = settings or Settings.from_env()
-    store = store or Store(settings.database_url)
-    if settings.mode == "mock":
-        store.create_schema()
     who = editorial.Actor(a.actor, a.role)
+    changes = a.cmd not in READS_ONLY
     try:
-        with store.session() as db:
+        with installation.database(settings, store, changes=changes, creates=changes) as db:
             out = _dispatch(db, settings, who, a)
-            db.commit()
         print(json.dumps(out, indent=1, default=str))
         return 0
-    except editorial.GovernanceError as e:
+    except (editorial.GovernanceError, WrongDatabase) as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 2
 
@@ -86,12 +85,13 @@ def _dispatch(db, settings, who, a):
     if c == "release-activate": corpus.activate_release(db, settings, who, a.release_id); return {"active": a.release_id}
     if c == "release-rollback": return {"active": corpus.rollback_release(db, settings, who)}
     if c == "status":
-        rel = corpus.active_release(db, settings)
+        # Asking for the active release writes its row when there is none yet, and this only reads.
+        rel = corpus.active_release(db, settings) if db.get(ActiveRelease, 1) else None
         counts: dict[str, int] = {}
         for f in db.query(FaqRevision):
             counts[f.state] = counts.get(f.state, 0) + 1
         return {"active_release": rel.release_id if rel else None, "faq_states": counts,
-                "servable_records": len(corpus.servable_records(db, settings))}
+                "servable_records": len(corpus.servable_records(db, settings)) if rel else 0}
 
 
 if __name__ == "__main__":

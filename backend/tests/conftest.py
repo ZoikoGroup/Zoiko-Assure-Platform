@@ -7,6 +7,10 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from database_guard import check_settings, refuse_unless_test_database
+
+if os.environ.get("ZA_TEST_DATABASE_URL"):  # as the caller gave them, before anything below sets its own
+    check_settings(os.environ)
 _tmp = tempfile.mkdtemp(prefix="za-test-")
 os.environ["ZA_DATA_DIR"] = _tmp
 os.environ["ZA_DEV_IDENTITY_HEADER"] = "1"  # tests simulate agents/services via the dev header
@@ -15,7 +19,8 @@ os.environ["ZA_SKIP_DOTENV"] = "1"          # never touch the real database conf
 os.environ.pop("REDIS_URL", None)           # nor a real Redis: tests that need one set their own (test_redis_cache.py)
 os.environ["ZA_DEMO_MODE"] = "1"            # tests run on the synthetic Customer Zero fixture
 os.environ["ZA_DEMO_PASSWORD"] = secrets.token_urlsafe(18)  # per-session test password; none is built into the app
-# Default: throwaway SQLite. To run against PostgreSQL + RLS, point these at a DISPOSABLE test database:
+# Default: throwaway SQLite. To run against PostgreSQL + RLS, set ZA_ENVIRONMENT=test and point these at a DISPOSABLE test
+# database, one its server records as such (tests/database_guard.py; README.md, Tests on PostgreSQL):
 #   ZA_TEST_DATABASE_URL=postgresql+psycopg://assure_app:...@host/assure_test
 #   ZA_TEST_DATABASE_ADMIN_URL=postgresql+psycopg://assure:...@host/assure_test
 if os.environ.get("ZA_TEST_DATABASE_URL"):
@@ -26,6 +31,8 @@ else:
     os.environ.pop("DATABASE_ADMIN_URL", None)
     os.environ["ZA_ALLOW_SQLITE"] = "1"  # explicit opt-in: the app never falls back to SQLite on its own
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if os.environ.get("ZA_TEST_DATABASE_URL"):  # before any test module or fixture: some change the database on their own
+    refuse_unless_test_database()
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -59,6 +66,14 @@ def _conforming_client_init(self, *args, **kwargs):
 TestClient.__init__ = _conforming_client_init
 
 
+@pytest.fixture(autouse=True)
+def _own_rate_limit():
+    """Each test starts with its own rate limit (app/ratelimit.py): they all come from one address, and the failed
+    sign-ins of one would otherwise count against the next."""
+    from app import ratelimit
+    ratelimit.reset()
+
+
 @pytest.fixture(scope="session")
 def client():
     from app.db import IS_POSTGRES
@@ -78,11 +93,23 @@ def _keys_for_a_reused_database():
     """A persistent PostgreSQL test database may hold evidence and signatures from an earlier session, whose keys went
     with that session's temporary folder. Provisioning rightly refuses new ones there (app/key_provisioning.py), so this
     session brings its own: the earlier evidence stays unreadable, as it was. On a new database both exist already."""
-    from app.engines import keys
+    from app.db import AdminSession
+    from app.engines import custody, keys
+    from app.models import EvidenceArtifact
+    # A key that is not the installation's own is refused where it is used (app/engines/custody.py). Here it is another one
+    # on purpose, so what the earlier sessions left does not count.
     if not keys.master_is_stored():
         keys.create_master()
+        with AdminSession() as db:
+            earlier = {e for e, in db.query(EvidenceArtifact.evidence_id)}
+        oldest = custody.oldest_keyed
+        custody.oldest_keyed = lambda db, tenant: [i for i in oldest(db, tenant) if i.evidence_id not in earlier]
     if not keys.signing_key_is_stored():
         keys.create_signing_key()
+        with AdminSession() as db:
+            theirs, signers = custody.release_signers(db), custody.release_signers
+        mine = keys.signer_key_id()  # as if it had signed the installation's releases
+        custody.release_signers = lambda db: signers(db) - theirs | {mine}
 
 
 def _reset_test_credentials():
@@ -170,6 +197,21 @@ def attest_pins_db(db, tenant_id, lineage_id) -> dict:
     if cur.state == "ADOPTED" and cur.needs_review:
         evaluation_id = appl.latest_evaluation(db, tenant_id, cur.subject_id, cur.obligation_definition_id).evaluation_id
     return {"expected_revision_id": cur.revision_id, "expected_evaluation_id": evaluation_id}
+
+
+@pytest.fixture(scope="module")
+def demo_assurance(client) -> list[str]:
+    """The obligations of the demo organisation that have a snapshot, each with its assurance for the third quarter of
+    2026 frozen again, for a module that packages them. The modules that ran before it in the session record test runs,
+    exceptions and compensations for these obligations, and POST /packages refuses a snapshot that newer records have
+    overtaken (tests/test_package_scope_and_chain.py)."""
+    lineages = [o["lineage_id"] for o in client.get("/api/obligations", headers=H("actor-cco")).json() if o["latest_snapshot"]]
+    assert lineages
+    for lineage in lineages:
+        r = client.post(f"/api/obligations/{lineage}/snapshots", headers=H("actor-cco"),
+                        json={"period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z"})
+        assert r.status_code == 200, r.text
+    return lineages
 
 
 def add_principal(db, **fields):

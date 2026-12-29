@@ -26,7 +26,8 @@ import pytest
 from conftest import H
 from key_evidence_support import (DAMAGE, MASTER, SIGNING, answering, artifacts, assert_not_served,  # noqa: F401
                                   captured, damaged, ed25519_pem, empty_keys, fetch, new_organisation, outcome,
-                                  private_pem, records, session_keys, unreadable, upload, verified)
+                                  private_pem, records, session_keys, under_another_key, unreadable,
+                                  upload, verified)
 
 
 @pytest.fixture(scope="module")
@@ -225,7 +226,9 @@ def test_a_refusal_that_cannot_be_recorded_is_still_a_refusal(client, org, item,
             m.setattr(routes, "audit", failing)
             unrecorded = fetch(client, org, item)
     assert_not_served(unrecorded, item)
-    assert (unrecorded.status_code, unrecorded.content) == (recorded.status_code, recorded.content)
+    # Alike but for each request's own reference (app/logs.py).
+    alike = [(r.status_code, r.text.replace(r.json()["request_id"], "")) for r in (unrecorded, recorded)]
+    assert alike[0] == alike[1]
     assert records(item.id) == before
     assert fetch(client, org, item).content == item.content
 
@@ -324,7 +327,7 @@ def _create_package(client):
 
 
 @pytest.fixture(scope="module")
-def package(client):
+def package(client, demo_assurance):
     r = _create_package(client)
     assert r.status_code == 200, r.text
     return r.json()
@@ -859,7 +862,8 @@ def test_an_item_that_alone_does_not_open_is_reported_with_both_possible_causes(
         _stored_key(item, STORED_KEY_DAMAGE["altered"](_stored_key(item), b""))
     else:
         session_keys.put(MASTER, bytes(b ^ 0xFF for b in original))
-        item = captured(client, o)
+        with under_another_key():
+            item = captured(client, o)
         session_keys.put(MASTER, original)
     captured(client, o)
     r = _verify(client, o, item)
@@ -881,7 +885,8 @@ def test_evidence_captured_before_and_after_a_replaced_master_key_is_not_called_
     replaced = bytes(b ^ 0xFF for b in original)
     under = {original: [captured(client, o) for _ in range(2)]}
     session_keys.put(MASTER, replaced)
-    under[replaced] = [captured(client, o) for _ in range(2)]
+    with under_another_key():
+        under[replaced] = [captured(client, o) for _ in range(2)]
     for in_use in (original, replaced):
         session_keys.put(MASTER, in_use)
         for key, items in under.items():
@@ -909,7 +914,8 @@ def test_one_item_captured_under_another_key_is_not_called_damaged(client, sessi
     another, item = bytes(b ^ 0xFF for b in original), None
     for key in {"only": [another], "first": [another, original], "last": [original, another]}[place]:
         session_keys.put(MASTER, key)
-        latest = captured(client, o)
+        with under_another_key():
+            latest = captured(client, o)
         item = latest if key == another else item
     session_keys.put(MASTER, original)
     v = verified(o, item)

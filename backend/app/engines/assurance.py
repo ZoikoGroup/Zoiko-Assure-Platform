@@ -309,7 +309,8 @@ def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTe
             manual_only = False
         ipe = _ipe_overall(db, art.source_run_id or run.source_run_id, cutoff_seq, ci) if td.ipe_required else None
         row = {"evidence_id": art.evidence_id, "condition": cond, "origin_class": art.origin_class,
-               "provenance_class": art.provenance_class, "ipe_result": ipe, "valid_until": art.valid_until}
+               "provenance_class": art.provenance_class, "ipe_result": ipe, "valid_until": art.valid_until,
+               "coverage": [ensure_utc(art.coverage_from), ensure_utc(art.coverage_to)]}
         if problem:
             row["history_problem"] = problem
             reasons.append(problem)
@@ -340,11 +341,16 @@ def require_control_window(a: datetime, b: datetime) -> None:
 
 
 def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: datetime, cutoff_seq: int,
-                     persist: bool = True, emit_event: bool = False) -> dict:
+                     persist: bool = True, emit_event: bool = False, evaluator: str | None = None) -> dict:
     """``emit_event``: write the control.evaluated outbox event for a newly stored evaluation (ZA-EVT-001 §17
     "Immutable ControlEvaluation completed"), after its issue hook so the lock order stays issue-raising lock ->
     record sequence. Never written when no evaluation is stored (no state derived for the window, a preview, or an
-    identical stored evaluation reused)."""
+    identical stored evaluation reused). ``evaluator``: an earlier evaluator's rules, for a reproduction only
+    (codes.EARLIER_ROLLUP_ENGINES); it stores nothing."""
+    evaluator = evaluator or codes.CONTROL_EVALUATOR_VERSION
+    by_coverage = evaluator not in codes.EARLIER_ROLLUP_ENGINES.values()
+    if persist and evaluator != codes.CONTROL_EVALUATOR_VERSION:
+        raise ValueError("an earlier evaluator never stores an evaluation")
     a, b = ensure_utc(a), ensure_utc(b)
     require_control_window(a, b)
     if ci.record_seq > cutoff_seq or not _in(ci.valid_from, ci.valid_to, a, b):
@@ -395,9 +401,20 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
                         # (exclusive) of that evidence; the days after it are uncovered. Snapshot segments already end
                         # at every valid_until (TIM §09 expiry boundary), so no segment result changes; a window that
                         # straddles an expiry is no longer OPERATING for days the evidence does not cover.
-                        end = min([ensure_utc(r.window_to)] + [ensure_utc(x["valid_until"]) for x in rows])
-                        covered.append((ensure_utc(r.window_from), end))
-                        claimed.append((ensure_utc(r.window_from), ensure_utc(r.window_to)))
+                        start, stop = ensure_utc(r.window_from), ensure_utc(r.window_to)
+                        end = min([stop] + [ensure_utc(x["valid_until"]) for x in rows])
+                        # The window is what the run says it assessed; its evidence says what it demonstrates (TIM §08
+                        # coverage_range "Period/population the evidence demonstrates. Primary period-proof coverage";
+                        # "A recent October screenshot ... is not automatically Q3 proof"; STA §04 rule 3 "required
+                        # coverage has a gap"). So the run proves the parts of its window that at least one of its
+                        # items covers; items may cover it between them.
+                        parts = [(max(start, f), min(stop, t)) for f, t in (x["coverage"] for x in rows)] \
+                            if by_coverage else [(start, stop)]
+                        parts = [(f, t) for f, t in parts if f < t]
+                        covered += [(f, min(t, end)) for f, t in parts if f < end]
+                        claimed += parts
+                        if not parts:
+                            reasons.append("COVERAGE_GAP")
                     elif st == "CONFLICT":
                         conflict = True
                         reasons += rs
@@ -418,7 +435,7 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
                     reasons.append("COVERAGE_GAP")
                 if not reasons:
                     reasons.append("COVERAGE_GAP")
-                if _covers(claimed, a, b):  # the PASS runs claim the whole window; their evidence expires inside it
+                if _covers(claimed, a, b):  # the PASS runs prove the whole window; their evidence expires inside it
                     reasons.append("STALE_EVIDENCE")
         test_rows.append({"test_definition_id": td.test_definition_id, "name": td.name, "required": td.required,
                           "primary": td.primary, "ipe_required": td.ipe_required, "status": status,
@@ -431,7 +448,7 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
     out = {"state": state, "reason_codes": reasons, "tests": test_rows, "precedence_rule": rule,
            "policy_version_id": policy.policy_version_id, "aggregation_mode": policy.aggregation_mode,
            "automation_requirement": policy.automation_requirement}
-    dep_digest = digest({**deps, "window": [a, b], "cutoff": cutoff_seq, "v": codes.CONTROL_EVALUATOR_VERSION})
+    dep_digest = digest({**deps, "window": [a, b], "cutoff": cutoff_seq, "v": evaluator})
     out["dependency_digest"] = dep_digest
     if persist:
         # Concurrent requests can store twins (nothing makes the digest unique); always reuse the earliest. The digest
@@ -760,26 +777,56 @@ def _leaf_implementation_candidates(db, tenant_id, subject: Subject, exprs, cuto
     return out
 
 
+def applicable_ranges(history: list[ObligationInstance], cutoff: int) -> tuple[list, list[ObligationInstance]]:
+    """When an obligation applied, as known at ``cutoff``: ([from, to) ranges, the revisions they come from).
+
+    ``history``: every revision of the lineage recorded by the cutoff, in record order. A closure ends the duty; it does
+    not say that the duty never was (DOM §6.3 CLOSED "Duty ended and no future occurrence remains; history retained";
+    TIM-REQ-009 "Prospective supersession MUST be distinguished from correction and MUST NOT imply prior error";
+    STA-REQ-015). So the obligation applied over the range of
+      * each current ADOPTED or CLOSED revision, and
+      * each CLOSED revision that a re-adoption followed, which is no longer current but was not corrected: the next
+        revision starts at or after its end. Where the next one reaches back into it, that one replaced it.
+    A CLOSED revision without an end states no range: none is assumed."""
+    def current(r) -> bool:
+        return r.record_to_seq is None or r.record_to_seq > cutoff
+    used = []
+    for i, r in enumerate(history):
+        if r.lifecycle not in ("ADOPTED", "CLOSED") or (r.lifecycle == "CLOSED" and r.valid_to is None):
+            continue
+        after = next((n for n in history[i + 1:] if n.record_from_seq == r.record_to_seq), None)
+        if current(r) or (r.lifecycle == "CLOSED" and after is not None
+                          and ensure_utc(after.valid_from) >= ensure_utc(r.valid_to)):
+            used.append(r)
+    return [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in used], used
+
+
 def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str, period_from: datetime,
                      period_to: datetime, record_cutoff_seq: int | None, perspective: str, actor_id: str,
-                     persist: bool = True, evaluated_at: datetime | None = None) -> dict:
+                     persist: bool = True, evaluated_at: datetime | None = None, engine: str | None = None) -> dict:
     """``evaluated_at``: the instant that decides whether an unfulfilled occurrence's due time has passed (MISSED) or
     not yet (PENDING). A reproduction passes the stored snapshot's ``created_at``, which a persisted snapshot sets to
     exactly this instant, so rebuilding it later gives the same result. Without it the request instant is used
     (``evaluation_instant_source`` REQUEST_TIME; a persisted snapshot stores it as created_at). No other wall-clock time
-    is read."""
+    is read.
+
+    ``engine``: the roll-up engine whose rules apply, for a reproduction only; None: the one that is running. An earlier
+    one (codes.EARLIER_ROLLUP_ENGINES) stores nothing."""
     from ..platform import current_watermark
+    engine = engine or codes.ROLLUP_ENGINE_VERSION
+    earlier = engine in codes.EARLIER_ROLLUP_ENGINES
+    if engine != codes.ROLLUP_ENGINE_VERSION and (persist or not earlier):
+        raise ValueError("an earlier roll-up engine only reproduces")
     now = ensure_utc(evaluated_at) if evaluated_at is not None else datetime.now(timezone.utc)
     period_from, period_to = ensure_utc(period_from), ensure_utc(period_to)
     if period_to <= period_from:
         raise HTTPException(422, "Assurance period must be a non-empty half-open interval")
     cutoff = record_cutoff_seq if record_cutoff_seq is not None else current_watermark(db)["record_seq"]
-    revs = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
-                                                       ObligationInstance.lineage_id == obligation_lineage_id,
-                                                       ObligationInstance.record_from_seq <= cutoff,
-                                                       or_(ObligationInstance.record_to_seq.is_(None),
-                                                           ObligationInstance.record_to_seq > cutoff))
-                       .order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
+    history = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
+                                                          ObligationInstance.lineage_id == obligation_lineage_id,
+                                                          ObligationInstance.record_from_seq <= cutoff)
+                         .order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
+    revs = [r for r in history if r.record_to_seq is None or r.record_to_seq > cutoff]
     if not revs:
         raise HTTPException(404, "Obligation not known at this record cutoff")
     obl = revs[-1]  # the most recently recorded revision known at the cutoff
@@ -830,7 +877,11 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                                                   expression_version_id=e.expression_version_id, version=e.version)
             checked.add(e.expression_version_id)
         return e
-    active_ranges = [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in revs if r.lifecycle == "ADOPTED"]
+    if earlier:
+        active_ranges = [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in revs if r.lifecycle == "ADOPTED"]
+    else:
+        active_ranges, used = applicable_ranges(history, cutoff)
+        revs = [r for r in history if r in revs or r in used]  # what this snapshot rests on, in record order
 
     # ---- boundary collection (ZA-TIM-001 §9)
     bounds = {period_from, period_to}
@@ -870,6 +921,8 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                             art = db.get(EvidenceArtifact, eid)
                             if art and art.tenant_id == tenant_id and art.record_seq <= cutoff:
                                 add(art.valid_until)
+                                if not earlier:  # TIM §09: "Evidence coverage start/end" is a boundary too
+                                    add(art.coverage_from, art.coverage_to)
     comps = db.execute(select(Compensation).where(Compensation.tenant_id == tenant_id,
                                                   Compensation.obligation_lineage_id == obligation_lineage_id,
                                                   Compensation.record_seq <= cutoff)
@@ -931,7 +984,8 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                 info = {"control_state": "NOT_EVALUATED", "reason_codes": ["CONTROL_NOT_IMPLEMENTED"], **exact}
                 leaves.append({"control_key": key, **info})
                 return UNK, info
-            ce = evaluate_control(db, ci, a, b, cutoff, persist=persist)
+            ce = evaluate_control(db, ci, a, b, cutoff, persist=persist,
+                                  evaluator=codes.EARLIER_ROLLUP_ENGINES.get(engine))
             deps["control_implementations"].add(ci.control_implementation_id)
             # Where the implementation is not in force for the segment (or has no test policy at the cutoff),
             # evaluate_control derives no state: NOT_EVALUATED, no stored evaluation, no digest. The leaf is then
@@ -1036,7 +1090,7 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
               "period": [period_from, period_to], "record_cutoff_seq": cutoff, "perspective": perspective, "state": period_state,
               "segment_count": len(segments), "segments": _jsonable(coalesced), "excluded_segments": _jsonable(excluded),
               "dependency_manifest": deps_json, "dependency_digest": dep_digest, "reason_codes": period_reasons,
-              "exception_treatments": _jsonable(treatments), "rollup_engine_version": codes.ROLLUP_ENGINE_VERSION,
+              "exception_treatments": _jsonable(treatments), "rollup_engine_version": engine,
               "precedence_explanation": _explain(period_state, segments),
               "legal_date_policy": "Assurance periods are UTC instants; legal dates convert at UTC start-of-day (explicit policy).",
               "evaluation_instant_source": "SNAPSHOT_CREATED_AT" if evaluated_at is not None else "REQUEST_TIME",
@@ -1059,18 +1113,24 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     snap = AssuranceSnapshot(tenant_id=tenant_id, entity_id=obl.entity_id, obligation_lineage_id=obligation_lineage_id,
                              obligation_revision_id=obl.revision_id, period_from=period_from, period_to=period_to,
                              record_cutoff_seq=cutoff, perspective=perspective, expression_version_id=segments[-1]["expression_version_id"],
-                             rollup_engine_version=codes.ROLLUP_ENGINE_VERSION, state=period_state,
+                             rollup_engine_version=engine, state=period_state,
                              segments=result["segments"], dependency_manifest=deps_json, dependency_digest=dep_digest,
-                             snapshot_hash=digest({"state": period_state, "segments": result["segments"], "deps": dep_digest,
-                                                   "period": [period_from, period_to], "cutoff": cutoff}),
+                             snapshot_hash=_snapshot_hash(period_state, result["segments"], dep_digest, period_from,
+                                                          period_to, cutoff),
                              exception_treatments=result["exception_treatments"], reason_codes=period_reasons, created_by=actor_id,
                              created_at=now)  # the evaluation instant, stored so /reproduce rebuilds with the same one
     db.add(snap)
     db.flush()
-    prior = db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == tenant_id,
-                                                       AssuranceSnapshot.obligation_lineage_id == obligation_lineage_id,
-                                                       AssuranceSnapshot.snapshot_id != snap.snapshot_id)
-                       .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())).scalars().first()
+    # ZA-EVT-001 §17 assurance.state_changed: "New comparable snapshot changes assurance state", of one assurance_period.
+    # Comparable: the newest earlier snapshot of the same period that also states what Assure knows now. A look-back at an
+    # earlier record changes no state, and another period's state is not this one's earlier state (STA-REQ-030).
+    prior = db.execute(select(AssuranceSnapshot).where(
+        AssuranceSnapshot.tenant_id == tenant_id, AssuranceSnapshot.obligation_lineage_id == obligation_lineage_id,
+        AssuranceSnapshot.period_from == period_from, AssuranceSnapshot.period_to == period_to,
+        AssuranceSnapshot.lifecycle == "FROZEN", AssuranceSnapshot.perspective.in_(CURRENT_PERSPECTIVES),
+        AssuranceSnapshot.snapshot_id != snap.snapshot_id)
+        .order_by(AssuranceSnapshot.record_cutoff_seq.desc(), AssuranceSnapshot.created_at.desc(),
+                  AssuranceSnapshot.snapshot_id.desc())).scalars().first() if perspective in CURRENT_PERSPECTIVES else None
     emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot", aggregate_id=snap.snapshot_id,
          tenant_id=tenant_id, entity_id=obl.entity_id, record_seq=seq,
          payload={"obligation_lineage_id": obligation_lineage_id, "state": period_state, "period": [period_from, period_to],
@@ -1083,6 +1143,66 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     result["snapshot_hash"] = snap.snapshot_hash
     result["created_at"] = snap.created_at
     return result
+
+
+def _snapshot_hash(state: str, segments: list, dep_digest: str, period_from: datetime, period_to: datetime,
+                   cutoff: int) -> str:
+    return digest({"state": state, "segments": segments, "deps": dep_digest,
+                   "period": [ensure_utc(period_from), ensure_utc(period_to)], "cutoff": cutoff})
+
+
+# ---- whether a stored snapshot is the obligation's current assurance
+# The perspectives that answer what Assure knows now about a period (ZA-TIM-001 §01). The other two, AS_KNOWN_THEN and
+# CUSTOM_BITEMPORAL, answer what it knew at another moment.
+CURRENT_PERSPECTIVES = ("CURRENT", "RECONSTRUCTED_NOW")
+
+
+def snapshot_intact(s: AssuranceSnapshot) -> bool:
+    """Whether the stored snapshot is still what was frozen (TIM §10 "snapshot_hash: Integrity proof")."""
+    return s.dependency_digest == digest(s.dependency_manifest) and s.snapshot_hash == _snapshot_hash(
+        s.state, s.segments, s.dependency_digest, s.period_from, s.period_to, s.record_cutoff_seq)
+
+
+def not_current_because(db: Session, s: AssuranceSnapshot, actor_id: str, evaluated_at: datetime | None = None) -> str | None:
+    """Why a stored snapshot is not the obligation's current assurance for its period, or None when it is: a snapshot
+    keeps its answer for ever, and newer knowledge supersedes it for the current view (TIM §10, STA §15
+    SUPERSEDED_FOR_CURRENT_VIEW; TIM §10 stale_indicator "Derived ... MUST NOT mutate historical snapshot").
+
+    Derived, never stored: the period is computed again from everything recorded now, and the snapshot is current when
+    the answer is the same one from the same records. Its record cutoff alone says nothing, since most records are about
+    something else. A computation that fails leaves the snapshot unconfirmed, so not current. Callers who act on the
+    answer hold the record sequence (platform.lock_record_seq), so nothing is recorded in between. ``evaluated_at``: the
+    instant to compute it at (None: now), which decides only whether an occurrence is due yet.
+
+    It says nothing about which of an obligation's periods is the current one (engines/current_assurance.py)."""
+    if s.perspective not in CURRENT_PERSPECTIVES:
+        return f"it states what was known at record {s.record_cutoff_seq} ({s.perspective})"
+    if s.lifecycle != "FROZEN":
+        return f"it is {s.lifecycle}"
+    if s.rollup_engine_version != codes.ROLLUP_ENGINE_VERSION:
+        return f"it was computed by an earlier engine ({s.rollup_engine_version})"
+    try:
+        now = compute_snapshot(db, tenant_id=s.tenant_id, obligation_lineage_id=s.obligation_lineage_id,
+                               period_from=s.period_from, period_to=s.period_to, record_cutoff_seq=None,
+                               perspective=s.perspective, actor_id=actor_id, persist=False, evaluated_at=evaluated_at)
+    except HTTPException:  # e.g. the obligation no longer applies in the period, or its configuration is invalid
+        return "its result cannot be computed from the records as they are now"
+    if now["state"] != s.state:
+        return f"the obligation is {now['state']} now, not {s.state}"
+    recorded = {"obligation_revision_id": s.obligation_revision_id, "reason_codes": s.reason_codes, "segments": s.segments,
+                "dependency_manifest": s.dependency_manifest, "exception_treatments": s.exception_treatments}
+    if any(_without_cutoff(now[k]) != _without_cutoff(v) for k, v in recorded.items()):
+        return "records it rests on have changed since"
+    return None
+
+
+def _without_cutoff(o):
+    """A snapshot part without the two values that name the record cutoff it was computed at, and so differ between any
+    two cutoffs: the ID and the input digests of its control evaluations (evaluate_control). The implementations, test
+    runs and evidence behind them are compared by their own IDs."""
+    if isinstance(o, dict):
+        return {k: _without_cutoff(v) for k, v in o.items() if k not in ("control_evaluation_id", "control_evaluation_digests")}
+    return [_without_cutoff(v) for v in o] if isinstance(o, list) else o
 
 
 def _compensation_status_at(db, tenant_id: str, comps, cutoff: int) -> dict:

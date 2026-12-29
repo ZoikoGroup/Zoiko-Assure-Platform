@@ -8,8 +8,7 @@ SUBJECT_APPLICABILITY_PAGE_MAX: a larger limit is refused with 422 exactly as ze
 Everything else is unchanged: the default, the newest-first ordering, the plain-list response shape, the tenant scope
 and who may read it.
 
-GET /outbox and GET /ledger are not changed here (see the T4-03 report): an existing caller of /outbox asks for more
-than 200, and /ledger belongs to the evidence area.
+GET /outbox and GET /ledger have the same maximum: tests/test_outbox_and_ledger_pages.py.
 """
 import itertools
 

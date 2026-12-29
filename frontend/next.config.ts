@@ -91,6 +91,9 @@ const nextConfig: NextConfig = {
   devIndicators: false,
   // The build stamp (SA4 · FE-08): inlined into the build for lib/buildStamp.ts.
   env: buildStamp(),
+  // Only the container image asks for the self-contained server (frontend/Dockerfile): `next start`, which every other
+  // build is made for, does not run one.
+  output: process.env.ZA_NEXT_STANDALONE === "1" ? "standalone" : undefined,
   async headers() {
     const dev = process.env.NODE_ENV !== "production";
     const api = apiOrigin(process.env.NEXT_PUBLIC_API_URL || DEFAULT_API_URL);

@@ -14,6 +14,7 @@ import pytest
 from fastapi import Depends, Query
 
 from conftest import H
+from key_evidence_support import today_is
 
 TURNS, STATUS = "/api/copilot/turns", "/api/copilot/status"
 Q_OVERVIEW = "What needs my attention today?"
@@ -102,7 +103,8 @@ def test_overview_restates_dashboard_values_and_links_in_app(client):
     ("What open issues do we have?", "issue", "/api/issues"),
     ("What facts are needed from us?", "fact_request", "/api/fact-requests"),
 ])
-def test_each_topic_cites_real_records(client, question, kind, rest):
+def test_each_topic_cites_real_records(client, monkeypatch, question, kind, rest):
+    today_is(monkeypatch, 2026, 8, 20)  # inside the one period the seeded obligations are assessed for
     b = ask(client, "actor-cco", question).json()
     assert b["answer_kind"] == "answer", b
     rows = client.get(rest, headers=H("actor-cco")).json()
@@ -111,7 +113,8 @@ def test_each_topic_cites_real_records(client, question, kind, rest):
     assert cited and all(c["id"] in ids for c in cited)                       # every cited record id was really returned to this user
 
 
-def test_named_obligation_is_found_and_states_are_not_rederived(client):
+def test_named_obligation_is_found_and_states_are_not_rederived(client, monkeypatch):
+    today_is(monkeypatch, 2026, 8, 20)
     d = client.get("/api/dashboard", headers=H("actor-cco")).json()
     o = next(x for x in d["obligations"] if x["state"] == "NOT_PROVEN")
     b = ask(client, "actor-cco", f"Why is {o['title']} not proven?").json()
@@ -294,9 +297,9 @@ def test_each_tool_applies_its_own_endpoints_requirement(client):
         db.close()
 
 
-# ---- T2-13 gave the obligation, control and issue lists an opt-in page (limit/cursor); the tools keep reading the whole register ----
+# ---- T2-13 gave the obligation, control and issue lists, and later the evidence list, an opt-in page (limit/cursor); the tools keep reading the whole register ----
 PAGED_LISTS = {"obligations": ("/api/obligations", "revision_id"), "controls": ("/api/controls", "control_implementation_id"),
-               "issues": ("/api/issues", "issue_id")}
+               "issues": ("/api/issues", "issue_id"), "evidence": ("/api/evidence", "evidence_id")}
 
 
 @pytest.fixture()
@@ -417,18 +420,18 @@ def test_no_tool_runs_after_a_failed_load(client, fresh_registry, monkeypatch):
 
 def test_an_unpinned_parameter_is_refused_on_every_call_and_never_reaches_the_endpoint(client, fresh_registry, monkeypatch):
     from app.security import DOSSIER_READ, Ctx, authorize
-    seen = []
+    seen = []  # a list that has no parameter of its own, so none is pinned for it
 
-    def evidence(limit: int = Query(100), ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    def conflicts(limit: int = Query(100), ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         seen.append(limit)                   # called directly, `limit` would be the Query(100) marker object, not 100
         return []
 
-    monkeypatch.setattr(_route("/evidence"), "endpoint", evidence)
+    monkeypatch.setattr(_route("/evidence-conflicts"), "endpoint", conflicts)
     db, ctx = _ctx_for("actor-cco")
     try:
         for _ in range(2):
-            with pytest.raises(RuntimeError, match=r"tool evidence: unpinned parameters \['limit'\]"):
-                fresh_registry.invoke(ctx, "evidence")
+            with pytest.raises(RuntimeError, match=r"tool evidence_conflicts: unpinned parameters \['limit'\]"):
+                fresh_registry.invoke(ctx, "evidence_conflicts")
     finally:
         db.close()
     assert seen == [] and fresh_registry.TOOLS == {}

@@ -1,40 +1,35 @@
-"""T1-12 (audit F-F04, threat T-09): after an obligation is closed or re-adopted, does period assurance of an earlier
-period, one in which the obligation applied, drop that obligation? Characterisation only, no fix: the result goes to
-DEC-24 (owners: Applicability owner, Data Architect), which is open.
+"""An obligation that was closed, or closed and adopted again, stays in the assurance of the periods in which it applied
+(audit F-F04 / T1-12, threat T-09).
 
-Result: YES, it drops out. Every assertion below pins TODAY'S behaviour so that a fix decided under DEC-24 changes these
-tests deliberately, not silently. None of them states what the behaviour should be.
+Until 28 December 2026 it dropped out, and this module recorded that: compute_snapshot took the obligation's valid
+ranges from the record-current ADOPTED revisions only, so a closure left none (409 NO_ACTIVE_ASSURANCE for a period in
+which the duty applied) and a re-adoption brought back only the second interval. The project's brief of that day directs
+the fix ("Preserve historical assurance results when obligations close. Ensure closed obligations do not hide previous
+assurance evidence"), as the CTO's recommendation D8 did ("PRESERVE PRIOR APPLICABLE SEGMENTS"). DEC-24's owners
+(Applicability owner, Data Architect) have not confirmed it; STA-REQ-032 asks for an ADR for the engine change
+(codes.ROLLUP_ENGINE_VERSION rollup-1.1).
 
-What happens (engines/assurance.compute_snapshot):
-  * It reads the obligation revisions that are record-current at the cutoff and takes the obligation's active valid
-    ranges from the ADOPTED ones only.
-  * A closure (engines/applicability._close_obligation) record-closes the ADOPTED revision and records a CLOSED
-    revision valid [start, closing date). At any cutoff after the closure, the only current revision is CLOSED, so
-    there is no active range at all.
-  * Every segment of a period before the closure is then excluded as OBLIGATION_NOT_APPLICABLE, even though the CLOSED
-    revision itself records that the obligation applied over that period. A period wholly before the closure gets
-    409 NO_ACTIVE_ASSURANCE.
-  * Re-adoption (_activate_obligation) starts the new ADOPTED revision at or after the closure. The earlier applicable
-    interval stays excluded, so a period spanning both keeps only the re-adopted part. This is a second mechanism:
-    after re-adoption the CLOSED revision is not record-current either, so counting a CLOSED revision's valid range as
-    applicable would change the closure cases below but not the re-adoption case (checked with an in-memory mutant).
-  * The same period read at a record cutoff before the closure (AS_KNOWN_THEN) still includes the obligation, and a
-    snapshot stored before the closure is unchanged and reproduces. Only new reads at a later cutoff drop it.
+What holds now (engines/assurance.applicable_ranges):
+  * a closure ends the duty at the closing date; the interval before it is assessed as before;
+  * a re-adoption adds an interval, it does not replace the closed one; the gap between them is excluded;
+  * a revision that reaches back into a closed interval replaces it (a correction, not a prospective change);
+  * a snapshot stored by the earlier engine is reproduced by that engine's rules.
 
-Controlling text (all "Proposed for G1 lock"; none is resolved here):
+Controlling text (all "Proposed for G1 lock"):
+  * ZA-DOM-001 §6.3 CLOSED: "Duty ended and no future occurrence remains; history retained."
+  * ZA-TIM-001 TIM-REQ-009: "Prospective supersession MUST be distinguished from correction and MUST NOT imply prior
+    error."
   * ZA-STA-001 STA-REQ-015: "Period assurance MUST use ZA-TIM-001 atomic temporal segments and MUST NOT sample only
     the current or period-end state."
   * ZA-TIM-001 TIM-REQ-013: "Period assurance MUST segment the requested period at every material dependency boundary
     and MUST NOT rely solely on period-end/current state."
   * ZA-STA-001 §12 Partial applicability: "Obligation applies only to part of requested reporting period | Roll-up
     covers only the active obligation valid range; report states applicable sub-period and non-applicable remainder."
-    It does not say whether a CLOSED revision's valid range is an "active obligation valid range" for periods before
-    the closure. That is the open question (DEC-24).
+    That sub-period is what a closure in the middle of a period leaves.
   * ZA-STA-001 §12 roll-up: "No segment because obligation not applicable for entire requested period | No active
     assurance state; return applicability/non-applicability context, not PROVEN."
 
-Ownership: AssuranceSnapshot and period handling belong to another developer (Work Split). This module only reads
-through the public preview and snapshot routes and changes no application code.
+Ownership: AssuranceSnapshot and period handling belong to another developer (Work Split), who still has to review it.
 """
 from __future__ import annotations
 
@@ -275,9 +270,8 @@ def test_before_the_closure_a_past_period_inside_the_adopted_interval_is_assesse
     _assessed(_preview(x, frm, to), frm, to)
 
 
-def test_after_a_closure_a_past_period_in_which_the_obligation_applied_drops_out(world):
-    """CURRENT BEHAVIOUR (DEC-24): the CLOSED revision records that the obligation applied over the whole period, yet
-    period assurance at the current cutoff excludes every segment of it and answers 409 NO_ACTIVE_ASSURANCE."""
+def test_after_a_closure_a_past_period_in_which_the_obligation_applied_is_still_assessed(world):
+    """The CLOSED revision records that the obligation applied over the whole period, so it is assessed as before."""
     x = _adopted()
     frm, to = x["start"] + timedelta(days=1), x["start"] + timedelta(days=10)
     before = _assessed(_preview(x, frm, to), frm, to)
@@ -288,31 +282,37 @@ def test_after_a_closure_a_past_period_in_which_the_obligation_applied_drops_out
     assert (adopted.lifecycle, closed.lifecycle) == ("ADOPTED", "CLOSED")
     assert _ts(closed.valid_from) <= frm and to <= _ts(closed.valid_to) == closing_at
 
-    _dropped(_preview(x, frm, to), frm, to)
+    after = _assessed(_preview(x, frm, to), frm, to)
+    assert after["obligation_revision_id"] == closed.revision_id
+    assert after["dependency_manifest"]["obligation_revisions"] == [closed.revision_id]
+    # A period wholly after the closure has no active assurance.
+    _dropped(_preview(x, closing_at, closing_at + timedelta(days=5)), closing_at, closing_at + timedelta(days=5))
 
-    # The same period as known before the closure is unchanged: only the later knowledge state drops it.
+    # The same period as known before the closure is unchanged.
     then = _preview(x, frm, to, cutoff=before["record_cutoff_seq"])
     assert then.status_code == 200, then.text
     assert then.json() == before
 
 
-def test_after_a_closure_a_period_spanning_it_loses_the_part_where_the_obligation_applied(world):
-    """CURRENT BEHAVIOUR (DEC-24): the part of the period before the closure, where the obligation applied, is excluded
-    as well as the part after it. ZA-STA-001 §12 reports an applicable sub-period and a non-applicable remainder; here
-    there is no applicable sub-period."""
+def test_after_a_closure_a_period_spanning_it_keeps_the_part_where_the_obligation_applied(world):
+    """ZA-STA-001 §12: the applicable sub-period up to the closure is assessed, the remainder is reported as not
+    applicable."""
     x = _adopted()
     frm = x["start"] + timedelta(days=1)
     to = NOW() + timedelta(days=1)
     before = _assessed(_preview(x, frm, to), frm, to)
     closing_at = _close(x)
     assert frm < closing_at < to
-    _dropped(_preview(x, frm, to), frm, to, at=closing_at)
+    r = _preview(x, frm, to)
+    assert r.status_code == 200, r.text
+    assert _ranges(r.json()["segments"]) == [(frm, closing_at)] and r.json()["state"] == "NOT_PROVEN"
+    assert _ranges(r.json()["excluded_segments"]) == [(closing_at, to)]
+    assert {e["reason"] for e in r.json()["excluded_segments"]} == {GONE}
     assert _preview(x, frm, to, cutoff=before["record_cutoff_seq"]).json() == before
 
 
-def test_a_snapshot_stored_before_the_closure_is_kept_but_a_new_one_of_the_same_period_is_refused(world):
-    """CURRENT BEHAVIOUR (DEC-24): the stored snapshot is immutable and still reproduces at its own cutoff; a new
-    snapshot of the same period after the closure is refused with 409 NO_ACTIVE_ASSURANCE and writes nothing."""
+def test_a_snapshot_stored_before_the_closure_is_kept_and_a_new_one_of_the_same_period_can_be_taken(world):
+    """The stored snapshot is immutable and reproduces at its own cutoff; the closure hides neither it nor its period."""
     x = _adopted()
     frm, to = x["start"] + timedelta(days=2), x["start"] + timedelta(days=12)
     client = S["client"]
@@ -330,17 +330,24 @@ def test_a_snapshot_stored_before_the_closure_is_kept_but_a_new_one_of_the_same_
     rep = client.get(f"/api/snapshots/{snap['snapshot_id']}/reproduce", headers=H(CCO))
     assert rep.status_code == 200, rep.text
     assert (rep.json()["status"], rep.json()["reproduced_state"]) == ("REPRODUCED", "NOT_PROVEN"), rep.text
+    new = client.post(f"/api/obligations/{x['obligation']}/snapshots", headers=H(CCO), json=_period(frm, to))
+    assert new.status_code == 200, new.text
+    assert (new.json()["state"], _ranges(new.json()["segments"])) == ("NOT_PROVEN", [(frm, to)])
+    assert new.json()["snapshot_id"] != snap["snapshot_id"]
+    rep = client.get(f"/api/snapshots/{new.json()['snapshot_id']}/reproduce", headers=H(CCO)).json()
+    assert rep["status"] == "REPRODUCED", rep
+    # A period in which it did not apply is still refused, and writes nothing.
+    after = NOW() + timedelta(days=1)
     before = db_fingerprint()
-    _dropped(client.post(f"/api/obligations/{x['obligation']}/snapshots", headers=H(CCO), json=_period(frm, to)),
-             frm, to)
+    _dropped(client.post(f"/api/obligations/{x['obligation']}/snapshots", headers=H(CCO),
+                         json=_period(after, after + timedelta(days=5))), after, after + timedelta(days=5))
     assert db_fingerprint() == before
 
 
 # ------------------------------------------------------------------------------------------------ re-adoption
-def test_after_re_adoption_the_earlier_applicable_interval_stays_out_of_period_assurance(world):
-    """CURRENT BEHAVIOUR (DEC-24): re-adoption starts at or after the closure (audit F-06), and the record-current
-    revisions no longer cover the first adopted interval. A period wholly inside that interval still drops out, and a
-    period spanning both intervals keeps only the re-adopted part."""
+def test_after_re_adoption_both_applicable_intervals_are_assessed(world):
+    """Re-adoption starts at or after the closure (audit F-06) and the first interval is on no current revision, yet the
+    obligation applied over it. A period inside it is assessed; one spanning both leaves out only the closed gap."""
     x = _adopted()
     old_from, old_to = x["start"] + timedelta(days=1), x["start"] + timedelta(days=10)
     span_to = NOW() + timedelta(days=1)
@@ -349,18 +356,95 @@ def test_after_re_adoption_the_earlier_applicable_interval_stays_out_of_period_a
     closing_at = _close(x)
     reopened_at = _reopen(x)
     assert [o.lifecycle for o in _obligations(x["sid"])] == ["ADOPTED", "CLOSED", "ADOPTED"]
-    assert old_to < closing_at <= reopened_at < span_to
+    assert old_to < closing_at < reopened_at < span_to
 
-    _dropped(_preview(x, old_from, old_to), old_from, old_to)
+    _assessed(_preview(x, old_from, old_to), old_from, old_to)
 
     r = _preview(x, old_from, span_to)
     assert r.status_code == 200, r.text
     body = r.json()
-    # The excluded part is the whole first adopted interval inside the period, not only the closed gap.
-    assert _ranges(body["excluded_segments"]) == [(old_from, reopened_at)], body
+    assert _ranges(body["excluded_segments"]) == [(closing_at, reopened_at)], body
     assert {e["reason"] for e in body["excluded_segments"]} == {GONE}
-    assert _ranges(body["segments"]) == [(reopened_at, span_to)] and body["state"] == "NOT_PROVEN", body
+    assert _ranges(body["segments"]) == [(old_from, closing_at), (reopened_at, span_to)], body
+    assert body["state"] == "NOT_PROVEN"
+    # The snapshot names what it rests on: the closed interval's revision and the current one, not the replaced one.
+    _, closed, reopened = _obligations(x["sid"])
+    assert body["dependency_manifest"]["obligation_revisions"] == sorted([closed.revision_id, reopened.revision_id])
 
     # As known before the closure, both periods are assessed in full.
     assert _preview(x, old_from, old_to, cutoff=before_old["record_cutoff_seq"]).json() == before_old
     assert _preview(x, old_from, span_to, cutoff=before_span["record_cutoff_seq"]).json() == before_span
+
+
+# ------------------------------------------------------------------------------------------------ what counts, and whose rules
+def _revision(lifecycle, valid_from, valid_to, record_from, record_to=None):
+    from app.models import ObligationInstance
+    d = lambda n: None if n is None else datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=n)  # noqa: E731
+    return ObligationInstance(lifecycle=lifecycle, valid_from=d(valid_from), valid_to=d(valid_to),
+                              record_from_seq=record_from, record_to_seq=record_to)
+
+
+A, C = "ADOPTED", "CLOSED"
+
+
+@pytest.mark.parametrize("history, cutoff, expected", [
+    pytest.param([(A, 0, None, 1)], 9, [(0, None)], id="adopted"),
+    pytest.param([(A, 0, None, 1, 5), (C, 0, 100, 5)], 9, [(0, 100)], id="closed"),
+    pytest.param([(A, 0, None, 1, 5), (C, 0, 100, 5)], 4, [(0, None)], id="closed later than the cutoff"),
+    pytest.param([(A, 0, None, 1, 5), (A, 0, None, 5)], 9, [(0, None)], id="attested again"),
+    pytest.param([(A, 0, None, 1, 3), (C, 0, 10, 3, 5), (A, 20, None, 5)], 9, [(0, 10), (20, None)], id="adopted again"),
+    pytest.param([(A, 0, None, 1, 3), (C, 0, 10, 3, 5), (A, 10, None, 5)], 9, [(0, 10), (10, None)], id="without a gap"),
+    pytest.param([(A, 0, None, 1, 3), (C, 0, 10, 3, 5), (A, 20, None, 5)], 4, [(0, 10)], id="adopted again after the cutoff"),
+    pytest.param([(A, 0, None, 1, 2), (C, 0, 10, 2, 3), (A, 20, None, 3, 4), (C, 20, 30, 4, 5), (A, 40, None, 5)], 9,
+                 [(0, 10), (20, 30), (40, None)], id="three times"),
+    pytest.param([(C, 0, 10, 1, 5), (A, 5, None, 5)], 9, [(5, None)], id="corrected: the next one reaches back into it"),
+    pytest.param([(C, 0, 10, 1, 5)], 9, [], id="ended without a successor"),
+    pytest.param([(C, 0, None, 1)], 9, [], id="closed without an end"),
+    pytest.param([("SUSPENDED", 0, None, 1)], 9, [], id="suspended"),
+])
+def test_when_an_obligation_applied(client, history, cutoff, expected):
+    from app.engines.assurance import applicable_ranges
+    ranges, used = applicable_ranges([_revision(*r) for r in history if r[3] <= cutoff], cutoff)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert [((f - start).days, None if t is None else (t - start).days) for f, t in ranges] == expected
+    assert len(used) == len(expected)
+
+
+def test_a_snapshot_of_the_earlier_engine_is_reproduced_by_its_own_rules(world):
+    """Stored after a re-adoption by rollup-1.0, which left the first interval out. The engine that runs now would answer
+    differently; the stored result is reproduced as what it was, not reported as a mismatch (TIM-REQ-015)."""
+    from app import codes
+    from app.db import AdminSession
+    from app.engines import assurance as asr
+    from app.models import AssuranceSnapshot
+    [old] = codes.EARLIER_ROLLUP_ENGINES
+    x = _adopted()
+    frm, to = x["start"] + timedelta(days=1), NOW() + timedelta(days=1)
+    _close(x)
+    reopened_at = _reopen(x)
+    r = S["client"].post(f"/api/obligations/{x['obligation']}/snapshots", headers=H(CCO), json=_period(frm, to))
+    assert r.status_code == 200, r.text
+    new = r.json()
+    assert new["rollup_engine_version"] == codes.ROLLUP_ENGINE_VERSION != old
+    with AdminSession() as db:
+        s = db.get(AssuranceSnapshot, new["snapshot_id"])
+        args = dict(tenant_id=TA, obligation_lineage_id=x["obligation"], period_from=s.period_from, period_to=s.period_to,
+                    record_cutoff_seq=s.record_cutoff_seq, perspective=s.perspective, actor_id=CCO,
+                    evaluated_at=s.created_at)
+        then = asr.compute_snapshot(db, **args, persist=False, engine=old)
+        assert _ranges(then["segments"]) == [(reopened_at, to)] and then["rollup_engine_version"] == old
+        db.rollback()
+        with pytest.raises(ValueError, match="only reproduces"):
+            asr.compute_snapshot(db, **args, engine=old)  # it never stores a new snapshot
+        db.rollback()
+        # A snapshot as that engine left it (snapshots are immutable: written here as a new row).
+        copy = AssuranceSnapshot(**{c.key: getattr(s, c.key) for c in AssuranceSnapshot.__table__.columns
+                                    if c.key != "snapshot_id"})
+        copy.rollup_engine_version, copy.dependency_digest = old, then["dependency_digest"]
+        copy.segments, copy.dependency_manifest = then["segments"], then["dependency_manifest"]
+        db.add(copy)
+        db.commit()
+        sid = copy.snapshot_id
+    rep = S["client"].get(f"/api/snapshots/{sid}/reproduce", headers=H(CCO)).json()
+    assert (rep["status"], rep["reproducible"], rep["dependency_digest_match"]) == ("REPRODUCED", True, True), rep
+    assert rep["rollup_engine_version"] == {"recorded": old, "running": codes.ROLLUP_ENGINE_VERSION}

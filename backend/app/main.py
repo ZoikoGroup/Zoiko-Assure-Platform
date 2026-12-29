@@ -8,15 +8,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import auth, cors, environment, federation, invitations, mfa_pause, registration, step_up, webauthn_config
+from . import auth, cors, environment, federation, invitations, logs, mfa_pause, ratelimit, registration, step_up, webauthn_config
 from .copilot import router as copilot_router
 from .db import check_database
-from .limits import BodyLimit
+from .limits import BodyLimit, default_limit
 from .routers import ai, applicability, assurance, catalog, core, dashboard, evidence, integration, platform, rules
 from .routers import iam as iam_routes
 from .routers import platform_audit
 from .security import assign_operation_ids, dev_header_violation, unguarded_operations
 from .codes import ClientSafeValueError
+
+logs.configure()  # first: whatever is said from here on is redacted (app/logs.py)
 
 # Roadmap 4d (I-08): the development identity header never runs outside an explicit development or test environment.
 if _dev_header := dev_header_violation():
@@ -37,11 +39,14 @@ if mfa_pause.paused():
         "%s=1: the Super Admin's security-key sign-in and action confirmations are PAUSED (local development only). "
         "Unset it and restart to restore them.", mfa_pause.FLAG)
 
+# Rate limits that any caller can step around by naming its own address (app/ratelimit.py).
+ratelimit.require_effective_limits()
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     from .db import IS_POSTGRES, Base, engine
     from .migrate import provision_data, require_current
-    from .pg_bootstrap import verify_context_key, verify_runtime_role
+    from .pg_bootstrap import verify_context_key, verify_environment, verify_runtime_role
     # ZA-SEC-001 §14: a deployed environment without managed key storage stops here, before anything else is touched. It
     # never runs on local key files (app/environment.py).
     if _keys := environment.provider_problem():
@@ -49,10 +54,13 @@ async def lifespan(_: FastAPI):
     # Start-up never creates or alters the schema (DAT-REQ-023) and holds no owner or migration credential (DAT-REQ-004,
     # DAT §13). `python -m app.migrate upgrade` migrates, provisions the runtime role and the context key, and creates
     # the bootstrap accounts and (ZA_DEMO_MODE=1) the demo fixture (docs/database-migrations.md). Here, read-only and as
-    # the runtime role: the schema is at this build's head revision, the runtime role is least-privilege and the
-    # database verifies this process's context key; otherwise stop.
+    # the runtime role: the server does not record the database as one of another environment, the schema is at this
+    # build's head revision, the runtime role is least-privilege and the database verifies this process's context key;
+    # otherwise stop.
     if IS_POSTGRES:
         database = check_database()
+        with engine.connect() as conn:  # before the automatic migration, the one step here that changes a database
+            verify_environment(conn)
         # Development only, opt-in (ZA_AUTO_MIGRATE): an approved disposable database is migrated by a separate operator
         # process (app/devmigrate.py), so this process still never holds the migration credential. Unset: no change.
         from .devmigrate import startup_auto_migrate
@@ -71,6 +79,12 @@ async def lifespan(_: FastAPI):
     else:  # isolated SQLite test runs only (ZA_ALLOW_SQLITE=1): one database, no roles, no RLS
         Base.metadata.create_all(engine)
         provision_data()
+    # Read-only: whether evidence could be captured and signed with what is stored here (app/engines/custody.py).
+    from .db import SessionLocal
+    from .engines import custody
+    from .engines.evidence import FOLDERS, MAX_UPLOAD_BYTES
+    with SessionLocal() as db:
+        custody.report_at_start_up(db, FOLDERS, MAX_UPLOAD_BYTES)
     # Optional Redis (app/redis_client.py): one shared pool, verified with PING. An outage or a missing REDIS_URL never
     # stops the API unless REDIS_REQUIRED=true; it is reported by /api/health and every cache read falls back to
     # PostgreSQL. Credentials are never logged.
@@ -86,9 +100,13 @@ app = FastAPI(lifespan=lifespan, title="Zoiko Assure API", version="1.0.0",
               description="Regulatory obligation and proof infrastructure — deterministic applicability, "
                           "bitemporal assurance, evidence integrity and IPE.")
 
-# Body cap for the public package verifier, enforced as the upload streams in. Added before CORS so CORS stays the outer
-# layer and a 413 still carries CORS headers the browser can read.
-app.add_middleware(BodyLimit, paths={"/api/packages/verify-upload": evidence.verify_upload_body_limit})
+# Every request body has a limit, enforced as it streams in: the two uploads their own, everything else ZA_MAX_REQUEST_BYTES
+# (anything but a number of bytes stops the API here). Added before CORS so CORS stays the outer layer and a 413 still
+# carries CORS headers the browser can read.
+app.add_middleware(BodyLimit, default=default_limit(), paths={
+    "/api/packages/verify-upload": evidence.verify_upload_body_limit,
+    "/api/evidence/upload": evidence.upload_body_limit})
+app.add_middleware(logs.RequestContext)  # around the body limit, whose 413 has a reference too; inside CORS, as above
 cors.install(app)  # exact ZA_CORS origins; anything else in it stops the API here (app/cors.py)
 
 ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,
@@ -121,7 +139,7 @@ async def value_error(request: Request, exc: ValueError):
     not a ValueError and keeps its own handler and response."""
     if isinstance(exc, ClientSafeValueError):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
-    reference = uuid.uuid4().hex
+    reference = logs.request_id() or uuid.uuid4().hex
     log.error("%s answered 422 without its message (request %s): %s %s", type(exc).__name__, reference,
               request.method, request.url.path, exc_info=(type(exc), exc, exc.__traceback__))
     return JSONResponse(status_code=422, content={"detail": f"{GENERIC_VALUE_ERROR} Reference: {reference}.",

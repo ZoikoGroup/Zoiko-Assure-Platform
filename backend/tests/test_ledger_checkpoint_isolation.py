@@ -255,11 +255,7 @@ def test_evidence_shows_only_an_own_checkpoint_and_a_cell_anchored_head_is_re_an
 
 
 # ----------------------------------------------------------------------------------------------------------- packages
-def _lineages(client) -> list[str]:
-    return [o["lineage_id"] for o in client.get("/api/obligations", headers=H(A_CCO)).json() if o["latest_snapshot"]]
-
-
-def test_a_package_carries_only_the_organisations_own_checkpoint_and_verifies(client, world):
+def test_a_package_carries_only_the_organisations_own_checkpoint_and_verifies(client, world, demo_assurance):
     from app.engines import keys
     from app.engines.evidence import PACKAGE_DIR, tenant_leaf
     from app.routers.evidence import _load_verifier
@@ -269,7 +265,7 @@ def test_a_package_carries_only_the_organisations_own_checkpoint_and_verifies(cl
     b_before = _head(TENANT_B)
     r = client.post("/api/packages", headers=H(A_AUDIT), json={
         "entity_id": ENTITY_A, "period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z",
-        "obligation_lineage_ids": _lineages(client)})
+        "obligation_lineage_ids": demo_assurance})
     assert r.status_code == 200, r.text
     pkg = r.json()
     assert not set(NEVER) & set(_walk_keys(pkg))

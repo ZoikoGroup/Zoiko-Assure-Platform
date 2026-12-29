@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import func, or_, select, text
 
 from .. import codes, pagination
 from ..db import CELL_ID
@@ -26,30 +26,39 @@ PRINCIPAL_TYPES = Literal["HUMAN", "EXTERNAL_AUDITOR", "AGENT", "SERVICE"]
 def health(response: Response):
     """Liveness and dependency health. ``status``: ``ok`` (every dependency in use is healthy), ``degraded`` (the API
     and PostgreSQL work but optional Redis is configured and unavailable or misconfigured: reads fall back to
-    PostgreSQL), or ``unavailable`` (PostgreSQL, or Redis with REDIS_REQUIRED=true, is down; HTTP 503). Redis that is
-    not configured is ``disabled`` and does not degrade the status. ``demo_mode`` is this process's ZA_DEMO_MODE, which
-    the post-deployment check requires to be false (.github/scripts/deploy_healthcheck.py). No URL, host or credential
-    is ever returned."""
+    PostgreSQL; or evidence cannot be stored or signed: `evidence_storage`, app/engines/custody.py), or
+    ``unavailable`` (PostgreSQL, or Redis with REDIS_REQUIRED=true, is down; HTTP 503). Redis that is not configured is
+    ``disabled`` and does not degrade the status. ``demo_mode`` is this process's ZA_DEMO_MODE, which the post-deployment
+    check requires to be false (.github/scripts/deploy_healthcheck.py). No URL, host or credential is ever returned."""
     from .. import auth, redis_client
     from ..db import engine
+    from ..engines import custody
+    from ..engines.evidence import FOLDERS, MAX_UPLOAD_BYTES
+    from ..pg_bootstrap import verify_environment
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
+            # Never healthy on a database that is recorded, by now, as one of another environment: start-up refuses it
+            # (app/main.py), but the record, or the server behind the address, can change while the API runs.
+            verify_environment(conn)
         postgres = {"state": "healthy"}
     except Exception as e:  # noqa: BLE001 - report the class only; never connection details
         postgres = {"state": "unavailable", "reason": type(e).__name__}
+    storage = custody.problem(FOLDERS, MAX_UPLOAD_BYTES)
     redis = redis_client.manager.status()
     redis_bad = redis["state"] in (redis_client.UNAVAILABLE, redis_client.MISCONFIGURED)
     if postgres["state"] != "healthy" or (redis_bad and redis.get("required")):
         status = "unavailable"
         response.status_code = 503
-    elif redis_bad:
+    elif redis_bad or storage:
         status = "degraded"
     else:
         status = "ok"
     return {"status": status, "cell_id": CELL_ID, "dictionary_version": codes.DICTIONARY_VERSION,
             "demo_mode": auth.DEMO_MODE,
-            "components": {"application": {"state": "healthy"}, "postgresql": postgres, "redis": redis}}
+            "components": {"application": {"state": "healthy"}, "postgresql": postgres,
+                           "evidence_storage": {"state": "unavailable", "reason": storage} if storage
+                           else {"state": "healthy"}, "redis": redis}}
 
 
 @router.get("/dictionary")
@@ -105,15 +114,27 @@ def watermark(ctx: Ctx = Depends(authorize(*DOSSIER_READ, *CONTENT_READERS))):
     return current_watermark(ctx.db)
 
 
+AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
+
+
 @router.get("/outbox")
-def outbox(limit: int = Query(100, ge=1), ctx: Ctx = Depends(authorize(*READ))):
+def outbox(limit: int = Query(100, ge=1, le=AUDIT_PAGE_MAX),
+           cursor: str | None = Query(None, min_length=1, max_length=2048), paged: bool = False,
+           event_type: str | None = Query(None, min_length=1, max_length=96, pattern=r"^[a-z][a-z0-9_.]*$"),
+           ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's latest domain events, newest first: 100 by default, at most 200 (a larger limit is refused
+    with 422, as on every list). A plain list, unchanged for existing consumers; with `paged=true`, or a `cursor` from
+    such a page, the ZA-API-001 §04 envelope, whose cursor reaches the older events (API-REQ-012). `event_type` is an
+    exact filter."""
     # The caller's organisation only. Cell-wide platform events (tenant_id NULL), including SECURITY_CRITICAL ones such
     # as security.content_signature_failed, are not customer-visible (ZA-EVT-001 §19); RLS enforces the same (0005).
     q = select(OutboxEvent).where(OutboxEvent.tenant_id == ctx.tenant)
-    return [to_dict(e) for e in ctx.db.execute(q.order_by(OutboxEvent.record_seq.desc()).limit(limit)).scalars()]
-
-
-AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
+    if event_type:
+        q = q.where(OutboxEvent.event_type == event_type)
+    out = pagination.newest_first(ctx.db, q, OutboxEvent.record_seq, OutboxEvent.event_id, limit=limit, cursor=cursor,
+                                  scope=f"outbox:{ctx.tenant}", filters={"event_type": event_type})
+    out["items"] = [to_dict(e) for e in out["items"]]
+    return out if paged or cursor else out["items"]
 
 
 @router.get("/audit")
@@ -146,10 +167,7 @@ def audit_events(limit: int = Query(AUDIT_PAGE_DEFAULT, ge=1, le=AUDIT_PAGE_MAX)
         raise HTTPException(422, "recorded_to must be later than recorded_from.")
     filters = {"action": action, "category": category, "actor_id": actor_id, "object_type": object_type,
                "object_id": object_id, "recorded_from": recorded_from and ensure_utc(recorded_from).isoformat(),
-               "recorded_to": recorded_to and ensure_utc(recorded_to).isoformat(), "sort": "record_seq:desc,id:desc",
-               "limit": limit}
-    fp, scope = pagination.query_fingerprint(filters), f"audit-events:{ctx.tenant}"
-    db = ctx.db
+               "recorded_to": recorded_to and ensure_utc(recorded_to).isoformat()}
     q = select(AuditEvent).where(AuditEvent.tenant_id == ctx.tenant)
     if action:
         q = q.where(AuditEvent.action == action)
@@ -165,24 +183,10 @@ def audit_events(limit: int = Query(AUDIT_PAGE_DEFAULT, ge=1, le=AUDIT_PAGE_MAX)
         q = q.where(AuditEvent.recorded_at >= ensure_utc(recorded_from))
     if recorded_to:
         q = q.where(AuditEvent.recorded_at < ensure_utc(recorded_to))
-    if cursor:
-        c = pagination.decode_cursor(cursor, scope=scope, query=fp)
-        pinned = c["watermark"]
-        try:
-            seq, last_id = int(c["position"][0]), str(c["position"][1])
-        except (TypeError, ValueError, IndexError):
-            raise HTTPException(400, {"error": "invalid_cursor", "message": "The cursor is not valid."}) from None
-        q = q.where(or_(AuditEvent.record_seq < seq, and_(AuditEvent.record_seq == seq, AuditEvent.id < last_id)))
-    else:
-        pinned = current_watermark(db)["record_seq"]
-    q = q.where(AuditEvent.record_seq <= pinned)
-    rows = db.execute(q.order_by(AuditEvent.record_seq.desc(), AuditEvent.id.desc()).limit(limit + 1)).scalars().all()
-    more = len(rows) > limit
-    rows = rows[:limit]
-    nxt = (pagination.encode_cursor(scope=scope, query=fp, position=[rows[-1].record_seq, rows[-1].id],
-                                    watermark=pinned) if more else None)
-    return pagination.page([to_dict(e) for e in rows], next_cursor=nxt, limit=limit,
-                           watermark={"cell_id": CELL_ID, "record_seq": pinned})
+    out = pagination.newest_first(ctx.db, q, AuditEvent.record_seq, AuditEvent.id, limit=limit, cursor=cursor,
+                                  scope=f"audit-events:{ctx.tenant}", filters=filters)
+    out["items"] = [to_dict(e) for e in out["items"]]
+    return out
 
 
 # ------------------------------------------------------------------ org / tenancy (ZA-TEN-001 baseline)

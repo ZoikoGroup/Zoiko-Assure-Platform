@@ -33,7 +33,7 @@ HUM, MON, INC, DEV = "C_HUMAN_OVERSIGHT", "C_AI_MONITORING_LOGS", "C_ICT_INCIDEN
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 T = datetime(2026, 10, 15, 12, tzinfo=timezone.utc)  # the fixed request instant
 DOSSIER_FIELDS = {"obligation", "definition", "subject", "provisions", "determination", "attestation", "revisions",
-                  "expression_versions", "controls", "snapshots", "exceptions", "compensations", "occurrences", "issues",
+                  "expression_versions", "controls", "current_assurance", "snapshots", "exceptions", "compensations", "occurrences", "issues",
                   "regulatory_provenance", "decision_history", "as_of_record_seq", "record_watermark",
                   "controls_valid_time", "historical_limitations"}
 IMPLEMENTATION_FIELDS = {"control_implementation_id", "tenant_id", "entity_id", "subject_id", "control_definition_id",
@@ -271,6 +271,10 @@ def test_the_response_shape_perspective_and_valid_time_are_unchanged(client, org
     seq = _seq()
     d = _dossier(client, lineage, **({"as_of_record_seq": k} if historical else {}))
     assert set(d) == DOSSIER_FIELDS
+    assert d["current_assurance"] == (None if historical else {
+        "status": "NO_SNAPSHOT", **dict.fromkeys(("state", "snapshot_id", "period_from", "period_to", "perspective",
+                                                  "record_cutoff_seq", "created_at", "not_current_because")),
+        "valid_at": _jsonable(T), "record_watermark": {k: v for k, v in _watermark(seq).items() if k != "perspective"}})
     assert d["as_of_record_seq"] == (k if historical else None)
     assert d["record_watermark"] == (_watermark(k, "AS_OF_RECORD_SEQ") if historical else _watermark(seq))
     assert d["controls_valid_time"] == _jsonable([T - timedelta(days=1), T])

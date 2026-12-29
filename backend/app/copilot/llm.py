@@ -114,7 +114,8 @@ def compact(results: dict) -> tuple[dict, dict[str, A.Ref]]:
         facts["obligations_in_scope"] = len(obs)
         for o in obs[:MAX_RECORDS]:
             add(A.Ref("obligation", str(o["lineage_id"]), str(o.get("title")), f"/obligations/{o['lineage_id']}"),
-                title=o.get("title"), subject=o.get("subject"), state=o.get("state"))
+                title=o.get("title"), subject=o.get("subject"),
+                state=o.get("status"))
     if isinstance(att, dict):
         facts["open_issues"], facts["open_fact_requests"] = att.get("open_issues"), att.get("open_fact_requests")
     if "controls" in results:
@@ -148,6 +149,8 @@ COMPOSE_SYSTEM = (
     "then one or two practical next steps naming the screen to open (Obligations, Controls, Evidence, Action queue, Fact requests). "
     "Be concise (under 170 words). Use short '- ' bullets and **bold** sparingly. Use only numbers that appear verbatim in DATA: never add, subtract or compute totals, percentages or dates. Never write the R-handles in the answer text, only in cites. "
     "If DATA does not contain what was asked, say exactly what is missing instead of guessing. "
+    "An obligation has no current state when its state is NO_SNAPSHOT (not assessed for the current period), NOT_CURRENT (its snapshot of that period is out of date) "
+    "or PERIOD_AMBIGUOUS (more than one assessed period contains today): say that, never an earlier state. "
     "You are read-only: never claim you changed or approved anything. Never say the organisation is or is not compliant, and never give legal advice; "
     "describe only recorded states.\n"
     'Reply with JSON only: {"answer": string, "cites": [ref handles like "R3" for every record you name]}.'

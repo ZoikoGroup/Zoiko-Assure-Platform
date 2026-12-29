@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,20 @@ COMMANDS = ("provision-evidence-key", "provision-signing-key")
 def _environment(monkeypatch, name: str | None, provider: str | None = None) -> None:
     for setting, value in (("ZA_ENVIRONMENT", name), ("ZA_KEY_PROVIDER", provider)):
         monkeypatch.delenv(setting, raising=False) if value is None else monkeypatch.setenv(setting, value)
+
+
+def _recorded(monkeypatch, environment) -> None:
+    """The server records the database as one of `environment`, or for None as none, as every database but the test ones
+    today. This session's is recorded as `test`, for real, which its own roles cannot change (database_guard.py)."""
+    from app import pg_bootstrap
+    monkeypatch.setattr(pg_bootstrap, "recorded_environment",
+                        environment if callable(environment) else lambda conn: environment)
+
+
+def _without_record(module: str) -> list[str]:
+    """`python -m app.<module>` in a process of its own, on a database without a record."""
+    return [sys.executable, "-c", f"import sys; from app import pg_bootstrap, {module} as m; "
+                                  "pg_bootstrap.recorded_environment = lambda conn: None; sys.exit(m.main())"]
 
 
 @pytest.fixture
@@ -127,6 +142,7 @@ def test_an_upgrade_without_the_demo_makes_neither_key(client, empty_keys, monke
     held = db.context_key()
     for name in ("test", "production"):  # in production with the API's key, supplied as a deployment supplies it
         _environment(monkeypatch, name)
+        _recorded(monkeypatch, name)
         monkeypatch.setenv("ZA_DB_CONTEXT_KEY", held.hex())
         assert migrate.main(["upgrade"]) == 0, capsys.readouterr().err
         assert "at the head revision" in capsys.readouterr().out and empty_keys.files() == {}
@@ -171,6 +187,7 @@ def test_a_deployment_never_replaces_the_key_the_running_api_signs_with(context_
         c.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
     try:
         _environment(monkeypatch, "production")
+        _recorded(monkeypatch, None)
         with pytest.raises(RuntimeError, match="None is generated"):
             deploy()
         assert verified() is None  # the whole run is rolled back: not half an installation

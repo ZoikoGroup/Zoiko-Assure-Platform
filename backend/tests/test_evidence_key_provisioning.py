@@ -22,7 +22,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from key_evidence_support import (MASTER, KeyFolder, at_each_step, empty_keys, outcome,  # noqa: F401
-                                  seen_while_created, split_interleavings)
+                                  seen_while_created, split_interleavings, under_another_key)
 
 T0 = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
@@ -239,8 +239,9 @@ def test_a_wrong_key_does_not_become_the_right_one_by_being_used(installation, o
     tenant, original = installation.organisation(), installation.keys.master.read_bytes()
     old = installation.capture(tenant)
     installation.keys.put(MASTER, secrets.token_bytes(32))
-    for _ in range(6):
-        installation.capture(tenant)
+    with under_another_key():
+        for _ in range(6):
+            installation.capture(tenant)
     assert installation.refused() == "KEY_CONFLICT"
     installation.keys.put(MASTER, original)  # the installation's own key, whatever was captured in between
     if on_record:

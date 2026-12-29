@@ -7,22 +7,43 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 
 from ..engines import governance as gov
-from ..engines import keys
+from ..engines import custody, keys
 from ..models import (AIAssetVersion, ApplicabilityEvaluation, AuthorityGrant, LegalEntity, ObligationDefinition,
                       ObligationInstance, PolicyDecisionReceipt, Subject)
-from ..platform import canonical_json, digest, emit, ensure_utc, to_dict
+from ..platform import audit, canonical_json, digest, emit, ensure_utc, to_dict
 from ..security import READ, Ctx, authorize, entity_of
 
 router = APIRouter(prefix="/ai")
 AGENT_SUBJECT = entity_of(Subject, "agent_subject_id", "agent")  # Stage 4: the agent subject's legal entity
 POLICY_VERSION = "za-agent-pdp:1.0"
 AUTHORITY = ["A0", "A1", "A2", "A3", "A4"]  # OBSERVE, RECOMMEND, PREPARE, EXECUTE_REVERSIBLE, MATERIAL (excluded)
+Authority = Literal["A0", "A1", "A2", "A3", "A4"]
+# ZA-ARCH-001 §12: the kinds of AI asset the registry holds.
+AssetKind = Literal["MODEL", "FOUNDATION_MODEL", "AI_APPLICATION", "COPILOT", "AGENT", "MULTI_AGENT_SYSTEM", "TOOL",
+                    "MCP_SERVER", "KNOWLEDGE_SOURCE", "EVALUATION_SUITE"]
+MAX_GRANT_DAYS = 36_500  # what a date can hold, not a policy: how long a grant may last is the customer's decision
+
+
+def _text(limit: int):
+    """Required text of at most ``limit`` characters (API-REQ-033): the column's size, so more is a 422 and not a
+    database error."""
+    return Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=limit)]
+
+
+def _ai_asset(ctx: Ctx, subject_id: str, label: str = "agent") -> Subject:
+    """The organisation's AI asset with this ID. Any other subject (a legal entity, a product) is 404 like one that does
+    not exist: only an AI asset has versions, and only an agent holds authority (FR-AI-001, FR-AI-004)."""
+    s = ctx.scoped(ctx.db.get(Subject, subject_id), label)
+    if s.subject_type != "AI_ASSET":
+        raise HTTPException(404, f"{label} not found")
+    return s
 
 
 @router.get("/assets")
@@ -48,14 +69,14 @@ def assets(ctx: Ctx = Depends(authorize(*READ))):
 
 class AssetIn(BaseModel):
     model_config = ConfigDict(extra="forbid")  # API-REQ-014: unknown fields are refused
-    entity_id: str
-    display_name: str
-    asset_kind: str
-    version_label: str
-    purpose: str
-    provider: str
-    model: str
-    environment: str
+    entity_id: str = Field(max_length=36)
+    display_name: _text(200)
+    asset_kind: AssetKind
+    version_label: _text(48)
+    purpose: _text(4000)
+    provider: _text(120)
+    model: _text(120)
+    environment: _text(64)
     agbom: list = []
 
 
@@ -69,35 +90,44 @@ def register(body: AssetIn, ctx: Ctx = Depends(authorize("manage_ai"))):
                        version_label=body.version_label, purpose=body.purpose, provider=body.provider, model=body.model,
                        environment=body.environment, owner_actor_id=ctx.actor.actor_id, agbom=body.agbom)
     ctx.db.add(v)
+    audit(ctx.db, action="ai_asset.register", object_type="AIAsset", object_id=s.subject_id, actor=ctx.actor,
+          tenant_id=ctx.tenant, new=body.version_label,
+          reason=f"{body.asset_kind} registered for entity {body.entity_id}: model {body.model}, {body.environment}")
     emit(ctx.db, event_type="ai_asset.registered", aggregate_type="AIAsset", aggregate_id=s.subject_id, tenant_id=ctx.tenant,
-         payload={"kind": body.asset_kind, "version": body.version_label})
+         actor=ctx.actor_ref(), payload={"kind": body.asset_kind, "version": body.version_label})
     ctx.db.commit()
     return to_dict(s)
 
 
 class VersionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")  # API-REQ-014: unknown fields are refused
-    version_label: str
-    purpose: str
-    provider: str
-    model: str
-    environment: str
+    version_label: _text(48)
+    purpose: _text(4000)
+    provider: _text(120)
+    model: _text(120)
+    environment: _text(64)
     agbom: list = []
 
 
 @router.post("/assets/{subject_id}/versions")
 def new_version(subject_id: str, body: VersionIn, ctx: Ctx = Depends(authorize("manage_ai"))):
     """AgBOM change may trigger reclassification -> emits re-evaluation signal."""
-    s = ctx.scoped(ctx.db.get(Subject, subject_id), "asset")
+    _ai_asset(ctx, subject_id, "asset")
     prev = ctx.db.execute(select(AIAssetVersion).where(AIAssetVersion.asset_subject_id == subject_id)
                           .order_by(AIAssetVersion.created_at.desc())).scalars().first()
     v = AIAssetVersion(tenant_id=ctx.tenant, asset_subject_id=subject_id, asset_kind=prev.asset_kind if prev else "AGENT",
                        owner_actor_id=ctx.actor.actor_id, **body.model_dump())
     ctx.db.add(v)
     changed = prev is None or prev.agbom != body.agbom or prev.model != body.model
+    # Every version is audited, not only one that asks for a reclassification: purpose, provider and environment are
+    # governed too (FR-AI-001), and without a record nobody could say who changed them.
+    differs = [k for k in type(body).model_fields if prev is None or getattr(prev, k) != getattr(body, k)]
+    audit(ctx.db, action="ai_asset.version_record", object_type="AIAsset", object_id=subject_id, actor=ctx.actor,
+          tenant_id=ctx.tenant, prior=prev.version_label if prev else None, new=body.version_label,
+          reason=f"Changed: {', '.join(differs) or 'nothing'}; reclassification {'required' if changed else 'not required'}")
     if changed:
         emit(ctx.db, event_type="ai_asset.reclassification_required", aggregate_type="AIAsset", aggregate_id=subject_id,
-             tenant_id=ctx.tenant, payload={"reason": "AgBOM/model change"})
+             tenant_id=ctx.tenant, actor=ctx.actor_ref(), payload={"reason": "AgBOM/model change"})
     ctx.db.commit()
     return {"version": to_dict(v), "reclassification_required": changed}
 
@@ -111,14 +141,14 @@ class GrantIn(BaseModel):
     authority_level: str = Field(max_length=8)
     scope: str = Field(max_length=200)
     reversibility: str = Field(max_length=64)
-    expires_in_days: int = 90
+    expires_in_days: int = Field(default=90, ge=1, le=MAX_GRANT_DAYS)
     fail_mode: str = Field(default="FAIL_CLOSED", max_length=16)
 
 
 @router.post("/grants")
 def grant(body: GrantIn, ctx: Ctx = Depends(authorize("grant_authority", human=True))):
     """Authority is per tuple agent x action x scope x reversibility x expiry x grantor (FR-AI-004)."""
-    ctx.scoped(ctx.db.get(Subject, body.agent_subject_id), "agent")
+    _ai_asset(ctx, body.agent_subject_id)
     if body.authority_level not in AUTHORITY:
         raise HTTPException(422, "authority_level must be A0..A4")
     if body.authority_level == "A4":
@@ -155,12 +185,12 @@ class DecisionReq(BaseModel):
     agent_subject_id: str = Field(max_length=36)   # API-REQ-033: the receipt columns' sizes (R039-04)
     action_class: str = Field(max_length=120)
     scope: str = Field(max_length=200)
-    requested_authority: str = "A2"
-    nonce: str | None = None
+    requested_authority: Authority = "A2"
+    nonce: str | None = Field(default=None, max_length=200)
 
 
 def _decide(ctx: Ctx, req: DecisionReq) -> PolicyDecisionReceipt:
-    ctx.scoped(ctx.db.get(Subject, req.agent_subject_id), "agent")  # receipts only for this organisation's agents
+    _ai_asset(ctx, req.agent_subject_id)  # receipts only for this organisation's agents
     now = datetime.now(timezone.utc)
     # IAM-REQ-036 / IAM-REQ-015 (DAT-REQ-039 review R039-01): the grants are read under a share lock held until this
     # decision commits, so a concurrent revocation waits for it, and a decision that waits for a revocation re-reads the
@@ -197,15 +227,36 @@ def decide(req: DecisionReq, ctx: Ctx = Depends(authorize("request_policy_decisi
     return to_dict(r)
 
 
+class _Acs(BaseModel):
+    # An external, versioned schema (ZA-API-001 §20 "Standards adapter"). A member the adapter does not map is refused
+    # (API-REQ-014) and not ignored: it may hold a condition, and the decision would not have considered it.
+    model_config = ConfigDict(extra="forbid")
+
+
+class AcsAgent(_Acs):
+    id: str = Field(max_length=36)
+
+
+class AcsAction(_Acs):
+    type: str = Field(max_length=120)
+
+
+class AcsResource(_Acs):
+    scope: str = Field(default="", max_length=200)
+
+
+class AcsIn(_Acs):
+    agent: AcsAgent
+    action: AcsAction
+    resource: AcsResource = AcsResource()
+    authority: Authority = "A2"
+
+
 @router.post("/acs/evaluate")
-def acs_adapter(body: dict, ctx: Ctx = Depends(authorize("request_policy_decision"))):
+def acs_adapter(body: AcsIn, ctx: Ctx = Depends(authorize("request_policy_decision"))):
     """OWASP ACS-compatible adapter: external schema mapped onto the stable internal decision contract."""
-    try:
-        req = DecisionReq(agent_subject_id=body["agent"]["id"], action_class=body["action"]["type"],
-                          scope=body.get("resource", {}).get("scope", ""), requested_authority=body.get("authority", "A2"))
-    except (KeyError, TypeError):
-        raise HTTPException(422, "Unsupported ACS request shape")
-    r = _decide(ctx, req)
+    r = _decide(ctx, DecisionReq(agent_subject_id=body.agent.id, action_class=body.action.type, scope=body.resource.scope,
+                                 requested_authority=body.authority))
     ctx.db.commit()
     return {"decision": {"PERMIT": "allow", "DENY": "deny"}[r.decision], "receipt_id": r.receipt_id,
             "obligations": r.obligation_refs, "policy_version": r.policy_version, "reason": r.rationale}
@@ -223,4 +274,5 @@ def bundle(agent_subject_id: str, ctx: Ctx = Depends(authorize(*READ, entity=AGE
               if ensure_utc(g.expires_at) > now]
     payload = json.loads(canonical_json({"agent": agent_subject_id, "issued_at": now, "valid_until": now + timedelta(minutes=15),
                                          "policy_version": POLICY_VERSION, "grants": grants}))
-    return {"bundle": payload, "signature": keys.sign(canonical_json(payload)), "signer_key_id": keys.signer_key_id()}
+    return {"bundle": payload, "signature": custody.sign(ctx.db, canonical_json(payload)),
+            "signer_key_id": keys.signer_key_id()}

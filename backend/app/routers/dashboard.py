@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 
 from ..engines import evidence as evd
+from ..engines.current_assurance import NO_SNAPSHOT, NOT_CURRENT, PERIOD_AMBIGUOUS, CurrentByLineage, current_assurance
 from ..models import (ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot, ConnectorDefinition,
                       EvidenceArtifact, FactRequest, Issue, LegalEntity, ObligationDefinition, ObligationInstance,
                       ObligationOccurrence, OutboxEvent, Subject, TenantLedgerHead, TestRun)
@@ -29,10 +30,14 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     # Each table is read once for the whole view rather than once per entity, obligation or evidence artifact (which
     # grew with the tenant's data); every figure is computed as before.
     db, t = ctx.db, ctx.tenant
-    now = datetime.now(timezone.utc)
+    # The two coordinates of CURRENT (ZA-TIM-001 §01), resolved once, before anything is read, and echoed in ``as_of``.
+    now, watermark = datetime.now(timezone.utc), current_watermark(db)
     obls = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == t,
                                                        ObligationInstance.record_to_seq.is_(None))).scalars().all()
-    latest = _latest_snapshots(db, t)
+    # Each obligation's current assurance, as the register and the dossier choose it: of the period containing today. An
+    # obligation with no snapshot of that period is counted NO_SNAPSHOT, whatever an earlier period said, and one whose
+    # snapshot newer records have overtaken NOT_CURRENT, never as what it said.
+    current = current_assurance(db, t, valid_at=now, known_at=watermark["record_seq"])
     # UNCERTAIN applicability (STA-REQ-031) is each subject and definition whose latest evaluation is UNCERTAIN, counted
     # once, from the same latest evaluations as applicability_outcomes below; never every UNCERTAIN evaluation recorded.
     evaluations = _latest_evaluations(db, t)
@@ -42,13 +47,13 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
             uncertain[ev.entity_id] = uncertain.get(ev.entity_id, 0) + 1
     ents = db.execute(select(LegalEntity).where(LegalEntity.tenant_id == t)).scalars().all()
     by_entity = []
-    totals = {"PROVEN": 0, "NOT_PROVEN": 0, "FAILING": 0, "REQUIRES_REVIEW": 0, "NO_SNAPSHOT": 0}
+    totals = {"PROVEN": 0, "NOT_PROVEN": 0, "FAILING": 0, "REQUIRES_REVIEW": 0, NOT_CURRENT: 0, NO_SNAPSHOT: 0,
+              PERIOD_AMBIGUOUS: 0}
     for e in ents:
         counts = {k: 0 for k in totals}
         adopted = [o for o in obls if o.entity_id == e.entity_id and o.lifecycle == "ADOPTED"]
         for o in adopted:
-            s = latest.get(o.lineage_id)
-            counts[s.state if s else "NO_SNAPSHOT"] += 1
+            counts[current[o.lineage_id].status] += 1
         for k, v in counts.items():
             totals[k] += v
         by_entity.append({"entity_id": e.entity_id, "legal_name": e.legal_name, "country": e.country, "home_cell_id": e.home_cell_id,
@@ -77,7 +82,7 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         # ZA-TIM-001 §03 / §16: the operational dashboard answers "What is the current obligation state?" in the CURRENT
         # perspective (valid_at now, known_at the latest committed watermark), echoing both resolved values and the
         # perspective; each derived state names its own source and its coordinates in `provenance`.
-        "as_of": {**current_watermark(db), "valid_at": now, "perspective": "CURRENT"},
+        "as_of": {**watermark, "valid_at": now, "perspective": "CURRENT"},
         "denominator_rule": "Counts cover ADOPTED applicable obligations for the tenant; UNCERTAIN applicability is reported separately, never silently excluded.",
         "assurance_totals": totals, "by_entity": by_entity,
         "determinations": {s: sum(1 for d in dets if d.state == s) for s in ("PROPOSED", "IN_REVIEW", "ADOPTED", "REJECTED")}
@@ -94,22 +99,24 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
                                                               for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}},
         "connectors": [{"name": c.name, "certification": c.certification, "release": c.release_availability,
                         "runtime_health": c.runtime_health} for c in db.execute(select(ConnectorDefinition)).scalars()],
-        **_trends(db, t, arts, obls, latest, evaluations),
+        **_trends(db, t, arts, obls, current, evaluations),
         "language_note": "Assure reports evidential states against named requirement versions and periods — never an unqualified compliance claim.",
-        "provenance": _provenance(obls, latest, evaluations),
+        "provenance": _provenance(obls, current, evaluations),
     })
 
 
-def _provenance(obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot], evaluations: list) -> dict:
+def _provenance(obls: list[ObligationInstance], current: CurrentByLineage, evaluations: list) -> dict:
     """The authoritative records the derived states above were computed from (ZA-STA-001 STA-REQ-028: "Current-state
     caches MUST reference the authoritative immutable evaluation/snapshot ID and watermark and MUST NOT become independent
     authority"; §12 "carries its ID/watermark"; ZA-TIM-001 TIM-REQ-030: the temporal model's own coordinates, no local
     "as of"). Read from exactly the rows the figures used, so every reference is the record behind a displayed state:
 
       * assurance_states: one entry per current obligation (obligations[].state / period / period_split_pct, and, for the
-        ADOPTED ones, by_entity[].assurance_counts and assurance_totals): its latest snapshot (_latest_snapshots) with
-        the snapshot's ID, record cutoff (its knowledge watermark, a record_seq of this cell), stored perspective, valid
-        period and creation time, or null with state null when it has none (counted NO_SNAPSHOT when ADOPTED).
+        ADOPTED ones, by_entity[].assurance_counts and assurance_totals): its status, and the newest snapshot of current
+        knowledge of the period containing as_of.valid_at (engines/current_assurance.py) with the snapshot's ID, record
+        cutoff (its knowledge watermark, a record_seq of this cell), stored perspective, valid period and creation time,
+        or null with state null when there is none (status NO_SNAPSHOT) or several such periods (PERIOD_AMBIGUOUS). Where
+        that snapshot is no longer current, state is null too (NOT_CURRENT). not_current_because says why.
       * applicability_outcomes: the latest evaluation of each subject and obligation definition (_latest_evaluations),
         which applicability_outcomes counts and by_entity[].uncertain_evaluations counts when UNCERTAIN, with its ID,
         effective instant (valid time), record cutoff and own record_seq.
@@ -122,8 +129,9 @@ def _provenance(obls: list[ObligationInstance], latest: dict[str, AssuranceSnaps
             "period_from": s.period_from, "period_to": s.period_to, "created_at": s.created_at}
     return {
         "assurance_states": [{"obligation_lineage_id": o.lineage_id, "entity_id": o.entity_id, "lifecycle": o.lifecycle,
-                              "state": latest[o.lineage_id].state if o.lineage_id in latest else None,
-                              "snapshot": snapshot_ref(latest.get(o.lineage_id))}
+                              "status": current[o.lineage_id].status, "state": current[o.lineage_id].state,
+                              "not_current_because": current[o.lineage_id].not_current_because,
+                              "snapshot": snapshot_ref(current[o.lineage_id].snapshot)}
                              for o in sorted(obls, key=lambda o: (o.lineage_id, o.revision_id))],
         "applicability_outcomes": [{"evaluation_id": ev.evaluation_id, "subject_id": ev.subject_id,
                                     "obligation_definition_id": ev.obligation_definition_id, "entity_id": ev.entity_id,
@@ -164,18 +172,6 @@ def _latest_evaluations(db, t: str) -> list:
                       .order_by(ranked.c.subject_id, ranked.c.obligation_definition_id)).all()
 
 
-def _latest_snapshots(db, t: str) -> dict[str, AssuranceSnapshot]:
-    """Each obligation lineage's newest assurance snapshot, from one query, in the order the obligation register and the
-    assurance engine use for "latest" (routers/assurance register; engines/assurance prior snapshot): created_at, then
-    snapshot ID, both descending. Ordered on created_at alone, two snapshots of one lineage created at the same instant
-    were chosen by physical row order."""
-    latest: dict[str, AssuranceSnapshot] = {}
-    for s in db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == t)
-                        .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())).scalars():
-        latest.setdefault(s.obligation_lineage_id, s)
-    return latest
-
-
 def _months(n: int) -> list[str]:
     now = datetime.now(timezone.utc)
     y, m = now.year, now.month
@@ -188,10 +184,9 @@ def _months(n: int) -> list[str]:
     return out[::-1]
 
 
-def _trends(db, t: str, arts: list, obls: list[ObligationInstance], latest: dict[str, AssuranceSnapshot],
-            evaluations: list) -> dict:
+def _trends(db, t: str, arts: list, obls: list[ObligationInstance], current: CurrentByLineage, evaluations: list) -> dict:
     """Chart series for the overview. Counts only — never a blended compliance score. Reuses the artifacts, current
-    obligations, newest snapshots and latest evaluations the dashboard already read, and reads only the columns the
+    obligations, current assurance and latest evaluations the dashboard already read, and reads only the columns the
     charts count."""
     months = _months(6)
     ev = {m: 0 for m in months}
@@ -213,18 +208,19 @@ def _trends(db, t: str, arts: list, obls: list[ObligationInstance], latest: dict
     obligations = []
     for o in obls:
         od = defs[o.obligation_definition_id]
-        s = latest.get(o.lineage_id)
+        a = current[o.lineage_id]
+        s = a.snapshot
         split = None
-        if s:
+        if a.state:  # the states of the period's segments, only while they are the current ones
             total = (ensure_utc(s.period_to) - ensure_utc(s.period_from)).total_seconds() or 1
             split = {}
             for seg in s.segments:
-                a, b = (datetime.fromisoformat(x.replace("Z", "+00:00")) for x in seg["segment_range"])
-                split[seg["assurance_state"]] = split.get(seg["assurance_state"], 0) + round((b - a).total_seconds() / total * 100, 1)
+                start, end = (datetime.fromisoformat(x.replace("Z", "+00:00")) for x in seg["segment_range"])
+                split[seg["assurance_state"]] = split.get(seg["assurance_state"], 0) + round((end - start).total_seconds() / total * 100, 1)
         obligations.append({"lineage_id": o.lineage_id, "title": od.title, "key": od.key,
                             "subject": subjects[o.subject_id].display_name, "lifecycle": o.lifecycle,
-                            "state": s.state if s else None, "period": [s.period_from, s.period_to] if s else None,
-                            "period_split_pct": split})
+                            "status": a.status, "state": a.state, "period": [s.period_from, s.period_to] if s else None,
+                            "period_split_pct": split, "not_current_because": a.not_current_because})
     recent = [{"event_type": e.event_type, "aggregate_type": e.aggregate_type, "aggregate_id": e.aggregate_id,
                "record_seq": e.record_seq, "at": e.available_at}
               for e in db.execute(select(OutboxEvent).where(OutboxEvent.tenant_id == t)

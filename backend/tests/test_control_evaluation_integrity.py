@@ -51,6 +51,8 @@ def org(client):
     from app.db import CELL_ID, AdminSession
     from app.models import LegalEntity, Subject, Tenant
     with AdminSession() as db:
+        if db.get(Tenant, TA):  # another module in this session imported the fixture too
+            return True
         for tenant, ent in ((TA, ENT), (TB, ENT_B)):
             db.add(Tenant(tenant_id=tenant, legal_name=f"{tenant} Group", contracting_region="EU"))
             db.flush()
@@ -534,8 +536,19 @@ PART_STALE = ["COVERAGE_GAP", "STALE_EVIDENCE"]
 
 
 def _expiring_evidence(client):
-    """Evidence valid until MID (2026-10-15): coverage to 2026-10-10 plus 5 days."""
-    return _evidence(client, coverage_to="2026-10-10T00:00:00Z", validity_days=5)
+    """Evidence that covers the whole window and is valid until MID (2026-10-15) only. Its expiry is what these tests are
+    about, so it is the only thing that cuts the window: evidence that covers less proves less by itself (TIM §08;
+    tests/test_evidence_period_coverage.py). An upload cannot say this (valid_until is its coverage end plus a number of
+    days), a policy-derived expiry can."""
+    from app.db import AdminSession
+    from app.engines.evidence import capture_evidence
+    with AdminSession() as db:
+        art = capture_evidence(db, tenant_id=TA, entity_id=ENT, content=secrets.token_bytes(16), title="Probe record",
+                               content_type="text/plain", origin_class="HUMAN_UPLOAD", acquisition_method="FILE_UPLOAD",
+                               provenance_class="P4_MANUAL_UNATTESTED", coverage_from=SEP, coverage_to=NOV,
+                               valid_until=MID, actor_id=OWNER)
+        db.commit()
+        return art.evidence_id
 
 
 def _at(value) -> datetime:

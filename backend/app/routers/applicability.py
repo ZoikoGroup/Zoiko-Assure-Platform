@@ -84,7 +84,8 @@ def fact_profile(subject_id: str, valid_at: Instant | None = None,
                      "resolution": {k: v for k, v in r.items() if k != "value"} | (
                          {"value": display_value(fd.sensitivity, r["value"])} if r["known"] else {})})
     conflicts = [to_dict(c) for c in ctx.db.execute(select(FactConflict).where(FactConflict.tenant_id == ctx.tenant,
-                                                                               FactConflict.subject_id == subject_id)
+                                                                               FactConflict.subject_id == subject_id,
+                                                                               FactConflict.status == "OPEN")
                                                     .order_by(FactConflict.created_at, FactConflict.conflict_id)).scalars()]
     perspective = _profile_perspective(requested_valid_at, known_seq, now)
     return utc_instants({"subject": to_dict(s), "perspective": {"valid_at": valid_at, "known_seq": known,
@@ -122,7 +123,8 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                        valid_to: Instant | None = None, ctx: Ctx = Depends(authorize(*READ, entity=SUBJECT))):
     """Impact preview of a proposed change of one fact over [valid_from, valid_to) (ZA-APP-001 §16 WF-APP-02, a region
     of the fact profile and read under its authorization; dependents per ZA-TIM-001 §17): the current revisions such a
-    write would close and carve, and the obligation definitions, rule versions, recorded evaluations, current
+    write overlaps (a change closes and carves them; a new assertion closes its own source's only), and the obligation
+    definitions, rule versions, recorded evaluations, current
     determinations and obligations, and assurance snapshots that depend on the fact over that interval
     (appl.fact_change_dependents). Dependencies only: nothing is evaluated, written or locked, no value is taken and no
     outcome is predicted ("no predicted legal result shown unless shadow evaluation is explicitly run"; no fact-change

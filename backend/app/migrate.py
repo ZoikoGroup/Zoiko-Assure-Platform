@@ -31,10 +31,16 @@ Database states (``inspect``):
 * UNKNOWN_REVISION      the recorded revision is not one this build knows (a newer build ran, or a branch): refused.
 * INCONSISTENT          a version table with no revision next to existing tables: refused.
 
-``upgrade`` and ``downgrade`` first make sure that DATABASE_URL leads to the very database that DATABASE_ADMIN_URL is
-about to change (app/pg_bootstrap.py ``refuse_other_database``), and refuse otherwise with nothing changed: the settings
-of one environment are then not applied to the database of another. This does not tell which environment a database
-belongs to: two URLs that both lead to production agree with each other.
+``upgrade`` and ``downgrade`` first make sure of two things, and refuse otherwise with nothing changed:
+
+* the server does not record the database as one of another environment than ZA_ENVIRONMENT, or of one this build does not
+  know (``_refuse_another_environment``). It is not refused for having no record: whether each must have one is not
+  decided. Without one, two URLs that both lead to production agree with each other whatever ZA_ENVIRONMENT says;
+* DATABASE_URL leads to the very database that DATABASE_ADMIN_URL is about to change (app/pg_bootstrap.py
+  ``refuse_other_database``): the settings of one environment are then not applied to the database of another.
+
+The two key commands, and the operator commands outside this module that change an installation (`python -m app.enrolment`
+and tools/migrate_sqlite_to_postgres.py), make sure of more: ``refuse_wrong_installation``.
 
 The runtime role (``assure_app``) is provisioned and checked here, as the API start-up used to do, and never holds DDL
 rights (DAT-REQ-004). The password of a role that exists already is replaced in development and test only, with a
@@ -62,6 +68,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import environment
 
@@ -96,6 +103,10 @@ class MigrationRefused(RuntimeError):
 
 class OperationRefused(RuntimeError):
     """The command may not run here, or not on this database; nothing was changed."""
+
+
+class AnotherEnvironment(OperationRefused):
+    """What the server records for the database is not ZA_ENVIRONMENT, or cannot be read; nothing was changed."""
 
 
 class ContextKeyMismatch(RuntimeError):
@@ -285,14 +296,17 @@ def _admin_engine():
 def upgrade(target: str = "head", *, schema: str = "public", engine=None, extra_version_locations=(),
             provision_role: bool = True) -> tuple[DbState, DbState]:
     """Validate, then migrate to `target` in one transaction under the migration lock. Returns (before, after).
-    Raises, with nothing changed: MigrationRefused for any state it will not migrate automatically, OperationRefused if
-    DATABASE_URL leads to another database, and in a deployed environment ContextKeyMismatch if the database holds
-    another context key, or OperationRefused if the runtime role has another password."""
+    Raises, with nothing changed: MigrationRefused for any state it will not migrate automatically, AnotherEnvironment if
+    the server records the database as another environment's, OperationRefused if DATABASE_URL leads to another database,
+    and in a deployed environment ContextKeyMismatch if the database holds another context key, or OperationRefused if the
+    runtime role has another password."""
     engine = engine or _admin_engine()
     with engine.connect() as conn:
         with conn.begin():
             conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK})
-            _refuse_other_database(conn)  # first: nothing is known about the database yet, and nothing is touched
+            # first: nothing is known about the database yet, and nothing is touched
+            _refuse_another_environment(conn)
+            _refuse_other_database(conn)
             if environment.deployed():  # before the runtime role, the schema and the key: nothing is touched
                 refuse_other_context_key(conn, schema)
             if provision_role:
@@ -313,12 +327,58 @@ def upgrade(target: str = "head", *, schema: str = "public", engine=None, extra_
     return before, after
 
 
+def _refuse_another_environment(conn) -> None:
+    """Raises AnotherEnvironment if the server records the database that `conn` is on as one of another environment than
+    ZA_ENVIRONMENT, or of one this build does not know, or does not let the record be read: that is not the same as having
+    none, with which the command goes on as before. The one rule is app/environment.py `another_environment`. Read-only.
+    Neither the message nor `main` names the database or where it is."""
+    from .pg_bootstrap import recorded_environment
+    try:
+        another = environment.another_environment(recorded_environment(conn))
+    except SQLAlchemyError:  # what it says is not passed on: it may name the server
+        raise AnotherEnvironment(f"the environment that the server records for this database ({environment.RECORD}) could "
+                                 "not be read, so it cannot be told whose it is. Nothing was changed. The migration role "
+                                 "must be able to read pg_catalog.pg_db_role_setting.") from None
+    if another:
+        raise AnotherEnvironment(f"{another}. Nothing was changed. Use the settings of the installation this command is "
+                                 "meant for.")
+
+
 def _refuse_other_database(conn) -> None:
     from .pg_bootstrap import DifferentDatabaseError, refuse_other_database
     try:
         refuse_other_database(conn)
     except DifferentDatabaseError as e:
         raise OperationRefused(str(e)) from None
+
+
+def refuse_wrong_installation(conn) -> None:
+    """For a command that works on an installation that is there already: provisioning its keys (below), its enrolment codes
+    (app/enrolment.py) and the SQLite import (tools/migrate_sqlite_to_postgres.py). `conn` is the very connection that is
+    about to change it. Raises, with nothing changed, unless the settings given here are that installation's own:
+
+    * ZA_ENVIRONMENT names an environment, and the server records no other one for the database (`recorded_environment`);
+    * DATABASE_URL leads to the same database;
+    * the database holds the context key given here, as it does the API's. An empty database, or anything that `upgrade`
+      has not set up, holds none.
+
+    Whether every database must have its environment on record, and where, is not decided: one without a record is not
+    refused for that. Then a restored copy that both URLs lead to cannot be told from its original. Read-only."""
+    if unknown := environment.problem():
+        raise OperationRefused(f"{unknown}. Nothing was changed.")
+    from .db import IS_POSTGRES, context_key, context_key_id
+    if not IS_POSTGRES:
+        return  # an isolated test run: one SQLite file, and both URLs are the same
+    _refuse_another_environment(conn)
+    _refuse_other_database(conn)
+    try:
+        ours = _held_context_key(conn) == context_key_id(context_key())
+    except RuntimeError:  # none given here, or an unusable one
+        ours = False
+    if not ours:
+        raise RuntimeError("The API could not start here: this environment does not hold the database's context key "
+                           "(ZA_DATA_DIR or ZA_DB_CONTEXT_KEY), or the database holds none. Run this with the settings of "
+                           "the API of the installation it is meant for. Nothing was changed.")
 
 
 def _held_context_key(conn, schema: str = "public") -> str | None:
@@ -403,8 +463,8 @@ def _refuse_deployed_downgrade() -> None:
 
 def downgrade(target: str, *, confirm: bool = False, schema: str = "public", engine=None) -> DbState:
     """Disposable databases and rehearsals only. 0002 → 0001 removes RLS and the runtime grants; 0001 is irreversible.
-    Raises OperationRefused, with nothing changed, outside development and test or if DATABASE_URL leads to another
-    database."""
+    Raises OperationRefused, with nothing changed, outside development and test, if the server records the database as
+    another environment's (AnotherEnvironment) or if DATABASE_URL leads to another database."""
     _refuse_deployed_downgrade()
     if not confirm:
         raise SystemExit("Refusing to downgrade without --confirm. Production recovery is forward or a restore from "
@@ -413,6 +473,7 @@ def downgrade(target: str, *, confirm: bool = False, schema: str = "public", eng
     with engine.connect() as conn:
         with conn.begin():
             conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": MIGRATION_LOCK})
+            _refuse_another_environment(conn)
             _refuse_other_database(conn)
             cfg = alembic_config(conn, schema)
             before = inspect(conn, schema, cfg, validate=False)
@@ -528,7 +589,7 @@ def _where() -> str:
 def _provision_key(command: str, operator: str | None) -> int:
     """`operator` None: report only (--check)."""
     import getpass
-    from .db import CELL_ID, DATA_DIR, IS_POSTGRES, AdminSession
+    from .db import CELL_ID, DATA_DIR, AdminSession
     from .engines.evidence import OBJECT_DIR
     from .engines.keys import require_provider
     from .key_provisioning import (CREATED, EVIDENCE_KEY, NOT_PROVISIONED, NOT_RECORDED, READY, SIGNING_KEY,
@@ -542,33 +603,28 @@ def _provision_key(command: str, operator: str | None) -> int:
           f"{DATA_DIR.resolve()} ({'ZA_DATA_DIR' if os.environ.get('ZA_DATA_DIR') else 'the default: ZA_DATA_DIR is not set'}), "
           f"{sum(1 for _ in OBJECT_DIR.glob('*.bin'))} evidence object(s) in it; system account {getpass.getuser()}",
           flush=True)
-    if (st := status()).kind != CURRENT:
-        raise RuntimeError(f"The database is not at the head revision ({st.describe(limit=0)}). Upgrade it first.")
-    if IS_POSTGRES:
-        # The API starts only where its database context key is (app/main.py). Without it here, this is not where the
-        # API keeps its data, and a key created here would be recorded for good and out of the API's reach.
-        from .pg_bootstrap import verify_context_key
-        try:
-            with _admin_engine().connect() as conn:
-                verify_context_key(conn)
-        except RuntimeError:
-            raise RuntimeError("The API could not start here: this environment does not hold the database's context "
-                               "key (ZA_DATA_DIR or ZA_DB_CONTEXT_KEY). Run this where the API runs, with the API's "
-                               "settings. Nothing was changed.") from None
-    if operator is None:
-        with AdminSession() as db:
+    with AdminSession() as db:
+        # The API starts only where its database context key is (app/main.py). Without it here, this is not where the API
+        # keeps its data, and a key created here would be recorded for good and out of the API's reach. Recorded in
+        # another database, a copy of this one included, the API would never know of it. Asked first, and in the
+        # transaction itself: "upgrade it" is no advice for the database of another installation.
+        refuse_wrong_installation(db.connection())
+        if (st := status()).kind != CURRENT:
+            raise RuntimeError(f"The database is not at the head revision ({st.describe(limit=0)}). Upgrade it first.")
+        if operator is None:
             found = state(db, key)
+        else:
+            try:
+                outcome = provision(db, by=f"operator {operator}", key=key)
+            except ProvisioningRefused as e:
+                print(f"REFUSED {_where()}: {e}", file=sys.stderr)
+                return 2
+    if operator is None:
         text_ = {NOT_PROVISIONED: f"Not provisioned: {key.without}.",
                  NOT_RECORDED: "A key is stored, but it is not on record: provision it.",
                  READY: "Provisioned."}.get(found) or key.reason(found)
         print(f"{_where()}: {key.name}: {found}: {text_}")
         return 0 if found == READY else 2
-    with AdminSession() as db:
-        try:
-            outcome = provision(db, by=f"operator {operator}", key=key)
-        except ProvisioningRefused as e:
-            print(f"REFUSED {_where()}: {e}", file=sys.stderr)
-            return 2
     print(f"{_where()}: {key.name}: " +
           (f"created and recorded. Back it up now: without it, {key.without}, and no other key can take its place."
            if outcome == CREATED else "the stored key is now on record."))
@@ -672,6 +728,9 @@ def main(argv=None) -> int:
             else:
                 print(json.dumps(doc, indent=1, sort_keys=True))
             return 0
+    except AnotherEnvironment as e:  # without `_where()`: it names the host and the database
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 2
     except (MigrationRefused, OperationRefused, ContextKeyMismatch) as e:
         print(f"REFUSED {_where()}: {e}", file=sys.stderr)
         return 2

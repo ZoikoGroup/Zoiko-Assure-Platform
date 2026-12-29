@@ -31,12 +31,17 @@ Zoiko-Assure-Platform/
 │   ├── tools/               # one-off import of the old SQLite demo database
 │   ├── verifier/            # offline audit-package verifier
 │   ├── requirements.txt
+│   ├── Dockerfile           # backend image, with requirements.lock.txt
 │   └── .env.example         # backend configuration template
 ├── frontend/                # Next.js web application
 │   ├── app/                 # routes (App Router)
 │   ├── components/          # application shell, navigation, shared UI
 │   ├── lib/                 # API client, roles, formatting
+│   ├── Dockerfile           # frontend image
 │   └── .env.example         # frontend configuration template
+├── docker-compose.yml       # the whole stack on one machine, for development (docs/docker.md)
+├── docker/                  # set-up of the stack's own database
+├── .env.example             # settings of the Docker stack only
 ├── docs/                    # migrations runbook, CI/CD, architecture audit, roadmap, decision briefs
 ├── .github/                 # CI and deployment workflows, CI helper scripts
 ├── ARCHITECTURE.md
@@ -156,7 +161,7 @@ Run migrations only through the project's command, from `backend/`:
 ```
 
 **Rules:**
-- **Start-up is read-only.** The API checks that both roles reach the same database, that the schema is at this build's head revision, and that the runtime role is least-privilege. Otherwise it refuses to start. It never creates or changes the schema.
+- **Start-up is read-only.** The API checks that both roles reach the same database, that the server does not record it as one of another environment, that the schema is at this build's head revision, and that the runtime role is least-privilege. Otherwise it refuses to start. It never creates or changes the schema.
 - **Back up before you upgrade** a database that holds data, following the [migrations runbook](docs/database-migrations.md).
 - **`downgrade` is for disposable databases and rehearsals only.** Never run it against your development database.
 - **Never stamp a revision by hand.** Running raw `alembic upgrade`, `stamp` or `downgrade` is refused.
@@ -171,7 +176,9 @@ database that is already migrated. It never creates tables. The import:
 - inserts only, so a repeat run adds nothing;
 - runs in one transaction;
 - re-verifies every tenant's evidence ledger;
-- opens the SQLite file read-only.
+- opens the SQLite file read-only;
+- runs in development and test only, with the settings of the target's own API;
+- needs the keys that the old database was written with in `ZA_DATA_DIR`, and refuses a database of another installation.
 
 Its docstring lists every guarantee. Back up first, then dry-run, then apply, from `backend/`:
 
@@ -183,6 +190,9 @@ New-Item -ItemType Directory -Force var\backups | Out-Null
 ```
 
 ## Local Development
+
+Two ways, each with a database of its own: everything in containers ([docs/docker.md](docs/docker.md)), or the services on
+the machine itself, as described here. Both use ports 5173 and 8000, so run one at a time.
 
 The commands are for Windows PowerShell and start in the repository root.
 
@@ -329,8 +339,8 @@ How sign-in behaves:
 
 ### PostgreSQL in Docker (alternative)
 
-The repository has no Docker Compose file or application images. On a machine without a local PostgreSQL service,
-run PostgreSQL alone in a container on the same port, then continue from step 3:
+To run everything in containers, see [docs/docker.md](docs/docker.md). To run only PostgreSQL in one, on a machine without
+a local PostgreSQL service, use the same port, then continue from step 3:
 
 ```powershell
 docker run -d --name zoiko-assure-pg --restart unless-stopped -e POSTGRES_USER=assure -e POSTGRES_PASSWORD=<owner-password> -e POSTGRES_DB=assure -p 127.0.0.1:5433:5432 -v zoiko_assure_pgdata:/var/lib/postgresql/data postgres:17-alpine
@@ -389,23 +399,30 @@ skipped.
 ### Tests on PostgreSQL
 
 The full suite includes the row-level security, migration, immutability and snapshot proofs. It needs:
-- an **empty** PostgreSQL test database, which it migrates and seeds itself;
-- `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL` set to that database.
+- an **empty** PostgreSQL test database, which it migrates and seeds itself, recorded as a test database by the server's
+  superuser (the `ALTER DATABASE` below);
+- `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL` set to that database;
+- `ZA_ENVIRONMENT` set to `test`.
+
+On any other database it stops before the first test and changes nothing. The name doesn't count: a database called
+`assure_test` is refused until it is recorded as one. Never record a database that holds anything you want to keep.
 
 It never reads `DATABASE_URL`. You can keep both variables in `backend\.env` and load them into the session:
 
 ```powershell
 # once, or whenever the test database holds data from an earlier run (as the PostgreSQL superuser; deletes test data only):
 #   DROP DATABASE IF EXISTS assure_test;  CREATE DATABASE assure_test OWNER assure;
+#   ALTER DATABASE assure_test SET zoiko_assure.environment = 'test';
 Set-Location backend
 Get-Content .env | Where-Object { $_ -match '^ZA_TEST_DATABASE_(ADMIN_)?URL=' } | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "Env:$k" $v }
+$env:ZA_ENVIRONMENT = "test"
 .\.venv\Scripts\python.exe -m pytest -q
-Remove-Item Env:ZA_TEST_DATABASE_URL, Env:ZA_TEST_DATABASE_ADMIN_URL
+Remove-Item Env:ZA_ENVIRONMENT, Env:ZA_TEST_DATABASE_URL, Env:ZA_TEST_DATABASE_ADMIN_URL
 ```
 
 Roles belong to the whole PostgreSQL server, not one database. Use the same `assure_app` password in the test URLs as
-in `DATABASE_URL`. Otherwise the test run's migration step changes the runtime role's password, and the development
-API can no longer connect.
+in `DATABASE_URL`. With another one the tests refuse to run, because setting them up would change the runtime role's
+password and the development API could no longer connect.
 
 ### Frontend checks
 
@@ -420,11 +437,13 @@ npm run build        # production build (next build)
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` defines five jobs:
+`.github/workflows/ci.yml` defines seven jobs:
 - `frontend`: the frontend checks above.
 - `backend-unit`: the SQLite backend suite.
 - `backend-postgres`: the full backend suite on a disposable PostgreSQL 17. Its test gate requires minimum counts of RLS, migration, immutability and snapshot-determinism tests.
 - `security`: a repository hygiene scan, and an npm advisory report that does not block.
+- `docker`: builds the container images and checks the Compose stack on a database of its own.
+- `restore`: backs up, restores and verifies a disposable installation.
 - `ci-success`: the single required check. It passes only when every other job succeeds.
 
 See [docs/ci-cd.md](docs/ci-cd.md).
@@ -436,6 +455,7 @@ See [docs/ci-cd.md](docs/ci-cd.md).
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design, code map, request flow, security model, invariants, glossary |
 | [docs/database-migrations.md](docs/database-migrations.md) | Migration runbook: states, backups, recovery, writing a migration |
 | [docs/ci-cd.md](docs/ci-cd.md) | CI jobs and gates, deployment workflow, environment secrets |
+| [docs/docker.md](docs/docker.md) | Running everything in containers: first start, migrations, backup and restore |
 | [docs/backend-architecture-audit.md](docs/backend-architecture-audit.md) | Backend audit against the specifications, findings, implementation status, security review |
 | [docs/backend-architecture-roadmap.md](docs/backend-architecture-roadmap.md) | Staged remediation plan and its status |
 | [docs/backend-decision-brief-snapshot-versioning.md](docs/backend-decision-brief-snapshot-versioning.md) | Decisions needed on snapshot manifest format and engine versioning |

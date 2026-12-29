@@ -7,6 +7,7 @@ import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
 import { singleFlight } from "@/lib/issues";
 import { Badge, Card, ErrorBox, GuardedButton, Hash, Json, LiveRegion, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { AssurancePeriod, AssuranceStatus } from "@/components/obligations/AssuranceStatus";
 
 export function AuditPackages() {
   const { data, error, reload } = useApi<any[]>("/packages");
@@ -81,13 +82,17 @@ export function AuditPackages() {
             <div><label className="label" htmlFor={`${fid}-from`}>Period from (required)</label><input id={`${fid}-from`} type="date" required className="input" value={f.period_from} onChange={(e) => setF({ ...f, period_from: e.target.value })} /></div>
             <div><label className="label" htmlFor={`${fid}-to`}>Period to (required)</label><input id={`${fid}-to`} type="date" required className="input" value={f.period_to} onChange={(e) => setF({ ...f, period_to: e.target.value })} /></div>
           </div>
-          <fieldset className="mt-3"><legend className="label">Obligations (required; each one&apos;s most recently frozen snapshot is included, whatever period it covers)</legend>
+          <fieldset className="mt-3"><legend className="label">Obligations (required; each one&apos;s snapshot of the period above is included, if newer records have not overtaken it)</legend>
+            {entObls.length > 0 && <p className="mb-1 text-xs text-slate-500">The status beside each obligation is its current one, for the period that contains today. The package states the period you enter above.</p>}
             {f.entity_id && !entObls.length && <p className="text-xs text-slate-500">No obligations with snapshots for this entity.</p>}
             {entObls.map((o) => (
               <label key={o.lineage_id} className="flex items-center gap-2 py-1 text-sm">
                 <input type="checkbox" checked={sel.includes(o.lineage_id)} onChange={(e) => setSel(e.target.checked ? [...sel, o.lineage_id] : sel.filter((x) => x !== o.lineage_id))} />
-                {o.definition.title} <Badge code={o.latest_snapshot.state} />
-                <span className="text-xs text-slate-500">{fmtDate(o.latest_snapshot.period_from)} → {fmtDate(o.latest_snapshot.period_to)} · <span title={`Recorded as ${o.latest_snapshot.perspective}`}>{codeLabel(o.latest_snapshot.perspective)}</span> · cutoff #{o.latest_snapshot.record_cutoff_seq}</span>
+                {o.definition.title} <AssuranceStatus current={o.current_assurance} hasSnapshot inLabel />
+                <span className="text-xs text-slate-500">
+                  {o.current_assurance?.snapshot_id && <><AssurancePeriod current={o.current_assurance} last={null} /> · </>}
+                  last frozen {fmtDate(o.latest_snapshot.period_from)} → {fmtDate(o.latest_snapshot.period_to)} · <span title={`Recorded as ${o.latest_snapshot.perspective}`}>{codeLabel(o.latest_snapshot.perspective)}</span> · cutoff #{o.latest_snapshot.record_cutoff_seq}
+                </span>
               </label>
             ))}
           </fieldset>

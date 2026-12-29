@@ -27,7 +27,7 @@ B_TSA, B_USER, SUPER, COMMITTER = "rr-b-tsa", "rr-b-cco", "rr-super", "rr-commit
 
 
 @pytest.fixture(scope="module")
-def principals(client):
+def principals(client, demo_assurance):  # _ids packages a current snapshot
     """A tenant with an Organisation Admin, an appointed security admin and people without roles; a second tenant with
     its own security admin and CCO; a Zoiko Super Admin. The security admin is appointed through the API."""
     from app.db import CELL_ID, AdminSession

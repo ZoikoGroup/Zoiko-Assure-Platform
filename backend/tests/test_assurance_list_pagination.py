@@ -31,6 +31,7 @@ import pytest
 from sqlalchemy import event, select
 
 from conftest import H, add_principal
+from key_evidence_support import today_is
 from test_authorization import db_fingerprint, denials
 
 TAG = secrets.token_hex(3).lower()
@@ -48,6 +49,13 @@ ROUTES = list(ID)
 PINNED = [r for r in ROUTES if r != "/api/risk-acceptances"]
 SORT = {"/api/exceptions": "valid_from:desc,exception_id"}
 W: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _read_at_one_instant(monkeypatch):
+    """Each register row states the instant its current assurance was read at, so reads are compared at the same one: that
+    of the register's reference (test_obligation_register_queries.py)."""
+    today_is(monkeypatch, 2026, 3, 20)
 
 
 # ---------------------------------------------------------------------------------------------------------- the world
@@ -374,6 +382,9 @@ def test_an_obligation_revised_mid_walk_is_listed_as_the_revision_current_at_the
     revised = next(iter(W["rev"]["changed"]))
     walked = {i["revision_id"]: i for i in _items(pages)}
     then = next(i for i in before if i["revision_id"] == revised)
+    # Its current assurance is always as known at the read, which for this page is after the revision, and says so.
+    seen, first = (i["current_assurance"].pop("record_watermark") for i in (walked[revised], then))
+    assert seen["cell_id"] == first["cell_id"] and seen["record_seq"] > first["record_seq"]
     assert walked[revised] == then  # the revision, its place and its record_to_seq exactly as at the watermark
     now = [i for i in client.get("/api/obligations", headers=H(CCO)).json() if i["lineage_id"] == then["lineage_id"]]
     assert len(now) == 1 and now[0]["revision_id"] != revised and now[0]["owner_actor_id"] == CCO
@@ -502,7 +513,9 @@ def test_a_register_page_reads_a_fixed_number_of_statements(client, world):
     small, page2 = measure(2)
     large, page6 = measure(6)
     assert len(page2["items"]) == 2 and len(page6["items"]) == 6
-    assert small == large == 6  # watermark, revisions, definitions, subjects, latest snapshots, exception counts
+    # The page's watermark, revisions, definitions, subjects, the latest watermark (a later page's is not the page's),
+    # the snapshots, exception counts.
+    assert small == large == 7
 
 
 # ------------------------------------------------------------------------------------------------ PostgreSQL only

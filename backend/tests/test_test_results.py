@@ -71,10 +71,10 @@ def target(client, org):
     return _control(client)
 
 
-def _evidence(client, entity=E1, actor=OWNER, validity_days=120):
+def _evidence(client, entity=E1, actor=OWNER, validity_days=120, coverage_to="2026-11-01T00:00:00Z"):
     r = client.post("/api/evidence/upload", headers=H(actor), files={"file": ("e.txt", secrets.token_bytes(16), "text/plain")},
                     data={"entity_id": entity, "title": "Test evidence", "coverage_from": "2026-09-01T00:00:00Z",
-                          "coverage_to": "2026-11-01T00:00:00Z", "validity_days": str(validity_days)})
+                          "coverage_to": coverage_to, "validity_days": str(validity_days)})
     assert r.status_code == 200, r.text
     return r.json()["evidence_id"]
 
@@ -309,6 +309,28 @@ def test_only_an_evidenced_pass_can_prove_a_control(client, org):
     assert _evaluate(client, ci)["state"] == "FAILING"  # decisive failure wins
 
 
+@pytest.mark.parametrize("ahead, accepted", [
+    ({"window_to": 3600}, False), ({"occurred_at": 3600}, False), ({"window_to": 30 * 86400}, False),
+    ({}, True), ({"window_to": 60}, True), ({"occurred_at": 60}, True)])  # a clock a minute ahead is not a claim
+def test_a_result_covers_only_what_has_already_happened(client, org, ahead, accepted):
+    """TIM §08: evaluation_window is the "Period the test result assesses". A PASS for next month used to be stored, and
+    next month's control was then OPERATING."""
+    from datetime import datetime, timedelta, timezone
+    from app.models import TestRun
+    ci, td = _control(client)
+    now = datetime.now(timezone.utc)
+    body = {**_body(td, "PASS", evidence_ids=[_evidence(client)]), "window_from": (now - timedelta(days=30)).isoformat(),
+            "window_to": (now - timedelta(hours=1)).isoformat(), "occurred_at": (now - timedelta(hours=1)).isoformat(),
+            **{field: (now + timedelta(seconds=s)).isoformat() for field, s in ahead.items()}}
+    r = _post(client, body)
+    assert _count(TestRun, test_definition_id=td) == int(accepted)
+    if accepted:
+        assert r.status_code == 200, r.text
+    else:
+        assert r.status_code == 422 and "TEST_RUN_IN_FUTURE" in r.text and next(iter(ahead)) in r.text
+        assert _evaluate(client, ci)["state"] == "NOT_EVALUATED"
+
+
 def test_conflicting_or_stale_evidence_never_proves_a_control(client, org):
     ci, td = _control(client)
     e1, e2 = _evidence(client), _evidence(client)
@@ -317,9 +339,11 @@ def test_conflicting_or_stale_evidence_never_proves_a_control(client, org):
     _post(client, _body(td, "PASS", evidence_ids=[e1]))
     assert _evaluate(client, ci)["state"] == "REQUIRES_REVIEW"
     ci2, td2 = _control(client)
-    stale = _evidence(client, validity_days=1)  # expires long before the window below starts
-    _post(client, _body(td2, "PASS", "2027-06-01", "2027-07-01", evidence_ids=[stale]))
-    ev = _evaluate(client, ci2, "2027-06-01", "2027-07-01")
+    # covers September and expires on 2 October, before the window below starts. (The window used to lie in 2027; a result
+    # for a period that has not happened is refused now, TIM §08.)
+    stale = _evidence(client, validity_days=1, coverage_to="2026-10-01T00:00:00Z")
+    assert _post(client, _body(td2, "PASS", "2026-10-05", "2026-11-05", evidence_ids=[stale])).status_code == 200
+    ev = _evaluate(client, ci2, "2026-10-05", "2026-11-05")
     assert ev["state"] == "NOT_EVALUATED" and "STALE_EVIDENCE" in ev["reason_codes"]
 
 
