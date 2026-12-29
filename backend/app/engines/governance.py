@@ -727,7 +727,9 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
          and not overtaken by a record made since, such as a failing retest after the passing one;
       6. be of a period that reaches past the condition, as the snapshot that raised the issue and the obligation's
          newest results record it (_verifying_period_problem): a period that had ended by then says nothing about it, so
-         an earlier period's PROVEN never closes an issue of the current one."""
+         an earlier period's PROVEN never closes an issue of the current one;
+      7. rest on tests that verify what failed: every failed control the obligation needs satisfies its test policy by
+         the tests recorded since remediation started (engines/closure_verification.py)."""
     from ..models import AssuranceSnapshot, EvidenceArtifact, TestRun
     out: list[tuple[int, str, str]] = []
     source = db.get(AssuranceSnapshot, issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
@@ -765,7 +767,16 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
         out.append((409, "VERIFICATION_NOT_CURRENT", "The verification snapshot is not the obligation's current "
                                                      f"assurance for its period: {why_not}. Verify with a new snapshot."))
     problem = _verifying_period_problem(db, source, snap)
-    return out + [(409, "VERIFICATION_WRONG_PERIOD", problem)] if problem else out
+    if problem:
+        out.append((409, "VERIFICATION_WRONG_PERIOD", problem))
+    return out or _retest_problems(db, issue, source, snap, started)
+
+
+def _retest_problems(db: Session, issue: Issue, source, result, started: int) -> list[tuple[int, str, str]]:
+    """Asked last, so that whatever another check refuses keeps its code."""
+    from .closure_verification import not_verified_because
+    why = not_verified_because(db, issue, source, result, started)
+    return [(409, "RETEST_REQUIRED", why)] if why else []
 
 
 def _verifying_period_problem(db: Session, source, snap) -> str | None:
@@ -822,7 +833,8 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
     (STA §06: DEGRADED and NOT_EVALUATED are not affirmative proof; FAILING and REQUIRES_REVIEW are not remediated). As
     for a snapshot (closure_problems), it must still be what the records say now, and the control must not have been
     evaluated in the state the issue was raised for at a time after its window: an earlier window's result never closes an
-    issue of a later one, such as the current one."""
+    issue of a later one, such as the current one. And the tests recorded since remediation started satisfy the control's
+    test policy by themselves (engines/closure_verification.py)."""
     from ..models import ControlEvaluation
     source = db.get(ControlEvaluation, issue.source_ref_id) if issue.source_ref_type == "ControlEvaluation" else None
     if source is None or source.tenant_id != issue.tenant_id:
@@ -866,7 +878,7 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
                     f"The verification evaluation's window ends {ensure_utc(ce.window_to):%Y-%m-%d}, but the control is "
                     f"recorded {source.state} until {max(until):%Y-%m-%d}, which this issue covers. Verify with an evaluation "
                     "that reaches past it."))
-    return out
+    return out or _retest_problems(db, issue, source, ce, started)
 
 
 def control_issue_identity(ci, evaluation) -> tuple[str | None, str | None]:

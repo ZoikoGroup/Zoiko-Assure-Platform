@@ -377,7 +377,7 @@ def _packaged_organisation(api) -> SimpleNamespace:
     computed as engines/assurance.py computes it, which the offline verifier checks)."""
     from app.db import AdminSession
     from app.models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
-                            ObligationInstance, new_id)
+                            ObligationInstance, Subject, new_id)
     from app.platform import digest, next_record_seq
     o = _organisation(api)
     o.lineage, subject = new_id(), new_id()
@@ -391,6 +391,10 @@ def _packaged_organisation(api) -> SimpleNamespace:
             db.flush()
             return new
         seq = next_record_seq(db)
+        # The subject the copies are about. An evaluation always has one: without it, a later publication of the same
+        # obligation definition (another module's, in the same run) finds a target that does not exist.
+        db.add(Subject(subject_id=subject, tenant_id=o.id, entity_id=o.entity, subject_type="AI_ASSET",
+                       display_name=subject[:8]))
         known, det, att, ev = db.execute(
             select(ObligationInstance, ApplicabilityDetermination, AdoptionAttestation, ApplicabilityEvaluation)
             .join(ApplicabilityDetermination, ApplicabilityDetermination.revision_id == ObligationInstance.determination_revision_id)
