@@ -14,6 +14,7 @@ from ..engines import ipe as ipe_engine
 from ..engines.evidence import EvidenceKeyUnavailable
 from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionContractVersion, IPEAnomaly, IPEEvaluation,
                       IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition, TestRun)
+from ..pagination import IncludeTotal, PageCursor, PageLimit
 from ..platform import audit, ensure_utc, to_dict
 from ..security import DEV_HEADER, DOSSIER_READ, READ, Ctx, authorize, entity_of
 from .evidence import record_refused_capture
@@ -37,18 +38,19 @@ def connectors(ctx: Ctx = Depends(authorize(*READ, "certify_connectors"))):
             for i in ctx.db.execute(select(ConnectorInstallation).where(ConnectorInstallation.tenant_id == ctx.tenant,
                                                                         ConnectorInstallation.connector_id == c.connector_id)).scalars():
                 x = to_dict(i)
-                runs = ctx.db.execute(select(SourceRun).where(SourceRun.installation_id == i.installation_id)
-                                      .order_by(SourceRun.started_at.desc())).scalars().all()
-                last = runs[0] if runs else None
+                # The newest run, the newest that succeeded, and the newest whose bound IPE result
+                # (ipe_engine.bound_evaluation) is IPE_VERIFIED: one bounded query each, so the cost does not grow with the
+                # run history (T4.7)
+                runs = select(SourceRun).where(SourceRun.tenant_id == ctx.tenant,
+                                               SourceRun.installation_id == i.installation_id)
+
+                def newest(*where):
+                    return ctx.db.execute(runs.where(*where).order_by(SourceRun.started_at.desc()).limit(1)).scalars().first()  # noqa: B023
+                last = newest()
                 # Freshness counts from the last run that succeeded (ZA-IPE-001 §17, IPE-REQ-030, FR-CON-004/005), read
                 # from the runs: installation.last_run_at was moved by failed runs too until 28 December 2026.
-                succeeded = next((r for r in runs if r.run_outcome == "SUCCESS"), None)
-                lastv = None
-                for r in runs:
-                    ie = ipe_engine.bound_evaluation(ctx.db, r)
-                    if ie and ie.overall_result == "IPE_VERIFIED":
-                        lastv = r
-                        break
+                succeeded = newest(SourceRun.run_outcome == "SUCCESS")
+                lastv = newest(ipe_engine.bound_overall_result() == "IPE_VERIFIED")
                 x["last_run_at"] = succeeded.completed_at if succeeded else None
                 due = ensure_utc(succeeded.completed_at) + timedelta(days=i.schedule_days) if succeeded else None
                 x["last_source_run"] = to_dict(last) if last else None
@@ -139,29 +141,48 @@ def execute_run(body: RunIn, ctx: Ctx = Depends(authorize("submit_evidence")),
     return _run_answer(r["source_run"], r["population_manifest"], r["ipe_evaluation"], r["evidence"].evidence_id, r["test_run"])
 
 
-@router.get("/ipe/source-runs")
-def runs(limit: pagination.PageLimit = None, cursor: pagination.PageCursor = None,
-         ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
-    """Every run, newest first, as a plain list; with `limit` or `cursor`, one page of it in the ZA-API-001 §04 envelope
-    (API-REQ-012), 50 by default and at most 200, as on the assurance lists."""
-    q = select(SourceRun).where(SourceRun.tenant_id == ctx.tenant)
-    page = None
-    if limit is not None or cursor is not None:
-        page = pagination.newest_first(ctx.db, q, SourceRun.record_seq, SourceRun.source_run_id, filters={},
-                                       scope=f"source-runs:{ctx.tenant}", limit=limit or pagination.LIST_PAGE_DEFAULT,
-                                       cursor=cursor)
-    rows = page["items"] if page else ctx.db.execute(q.order_by(SourceRun.started_at.desc())).scalars().all()
-    bound = ipe_engine.bound_evaluations(ctx.db, rows)
-    names = dict(ctx.db.execute(select(ConnectorInstallation.installation_id, ConnectorDefinition.name).join(
-        ConnectorDefinition, ConnectorDefinition.connector_id == ConnectorInstallation.connector_id)
-        .where(ConnectorInstallation.tenant_id == ctx.tenant)).all())
+def _run_items(db, rows: list[SourceRun]) -> list[dict]:
+    """Each source run as the list shows it: its bound IPE result (ipe_engine.bound_evaluation) and its connector's name.
+    The evaluations, installations and connector definitions are read once for all of ``rows`` (T3), not once per run;
+    each item is exactly what the per-run reads built."""
+    bound = ipe_engine.bound_evaluations(db, rows)
+    installs = ({i.installation_id: i for i in db.execute(select(ConnectorInstallation).where(
+        ConnectorInstallation.installation_id.in_(sorted({r.installation_id for r in rows})))).scalars()} if rows else {})
+    names = ({c.connector_id: c.name for c in db.execute(select(ConnectorDefinition).where(
+        ConnectorDefinition.connector_id.in_(sorted({i.connector_id for i in installs.values()})))).scalars()}
+        if installs else {})
     out = []
     for r in rows:
-        d, ie = to_dict(r), bound.get(r.source_run_id)
+        d = to_dict(r)
+        ie = bound.get(r.source_run_id)
         d["ipe"] = {k: getattr(ie, k) for k in ("completeness_result", "accuracy_result", "overall_result", "reason_codes")} if ie else None
-        d["connector"] = names[r.installation_id]
+        d["connector"] = names[installs[r.installation_id].connector_id]
         out.append(d)
-    return {**page, "items": out} if page else out
+    return out
+
+
+@router.get("/ipe/source-runs")
+def runs(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+         ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's source runs, newest started first, each with its bound IPE result and connector.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3), newest started first, then run ID. A run is
+    listed on the pages of a walk when it was recorded by the walk's watermark (its record_seq, set when the run is
+    recorded and never changed), so a run recorded during a walk is listed by the next walk. With ``include_total`` the
+    page also gives page.total, the walk's runs counted under the same watermark."""
+    if not pagination.paged(limit, cursor):
+        return _run_items(ctx.db, ctx.db.execute(select(SourceRun).where(SourceRun.tenant_id == ctx.tenant)
+                                                 .order_by(SourceRun.started_at.desc())).scalars().all())
+    S = SourceRun
+    pg = pagination.ListPage(ctx.db, f"ipe-source-runs:{ctx.tenant}", {"sort": "started_at:desc,source_run_id"},
+                             limit, cursor, pagination.instant, str)
+    base = q = select(S).where(S.tenant_id == ctx.tenant, S.record_seq <= pg.pinned)
+    if pg.after is not None:
+        q = q.where(pagination.after_newest_first(S.started_at, S.source_run_id, pg.after))
+    rows = ctx.db.execute(q.order_by(S.started_at.desc(), S.source_run_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: _run_items(ctx.db, page),
+                     lambda r: [pagination.instant_text(r.started_at), r.source_run_id],
+                     total=pg.count(base) if include_total else None)
 
 
 @router.get("/ipe/source-runs/{run_id}")
@@ -212,9 +233,28 @@ def reevaluate(run_id: str, body: ReevalIn, ctx: Ctx = Depends(authorize("reeval
 
 
 @router.get("/ipe/anomalies")
-def anomalies(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
-    return [to_dict(a) for a in ctx.db.execute(select(IPEAnomaly).where(IPEAnomaly.tenant_id == ctx.tenant)
-                                               .order_by(IPEAnomaly.created_at.desc())).scalars()]
+def anomalies(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+              ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's IPE anomalies, newest first.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3), newest first, then anomaly ID. An anomaly row
+    carries no record sequence; its created_at is set when the check records it and never changed (a disposition only
+    adds the disposition fields), so an anomaly recorded during a walk sorts before every page already read and is
+    listed by the next walk. page.total (``include_total``) counts the organisation's anomalies when the page is read, so
+    it includes one recorded during the walk."""
+    if not pagination.paged(limit, cursor):
+        return [to_dict(a) for a in ctx.db.execute(select(IPEAnomaly).where(IPEAnomaly.tenant_id == ctx.tenant)
+                                                   .order_by(IPEAnomaly.created_at.desc())).scalars()]
+    A = IPEAnomaly
+    pg = pagination.ListPage(ctx.db, f"ipe-anomalies:{ctx.tenant}", {"sort": "created_at:desc,anomaly_id"},
+                             limit, cursor, pagination.instant, str)
+    base = q = select(A).where(A.tenant_id == ctx.tenant)
+    if pg.after is not None:
+        q = q.where(pagination.after_newest_first(A.created_at, A.anomaly_id, pg.after))
+    rows = ctx.db.execute(q.order_by(A.created_at.desc(), A.anomaly_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: [to_dict(a) for a in page],
+                     lambda a: [pagination.instant_text(a.created_at), a.anomaly_id],
+                     total=pg.count(base) if include_total else None)
 
 
 class DispositionIn(BaseModel):

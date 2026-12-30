@@ -20,9 +20,11 @@ import hmac
 import json
 import secrets
 import time
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import HTTPException, Query
+from sqlalchemy import and_, func, or_, select
 
 # The optional paging of a list that is answered whole without it: `limit`, `cursor` or both ask for a page.
 LIST_PAGE_DEFAULT, LIST_PAGE_MAX = 50, 200
@@ -118,10 +120,12 @@ def position(cursor: dict, *types) -> tuple:
         raise _invalid("The cursor is not valid. Start again from the first page.") from None
 
 
-def page(items: list, *, next_cursor: str | None, watermark: dict, limit: int) -> dict:
-    """The ZA-API-001 §04 collection envelope."""
+def page(items: list, *, next_cursor: str | None, watermark: dict, limit: int, total: int | None = None) -> dict:
+    """The ZA-API-001 §04 collection envelope. ``total`` (T3): how many rows the whole list has under the same filters,
+    given only when the caller asked for it (include_total); left out, the envelope is exactly what it was before."""
     return {"items": items, "page": {"next_cursor": next_cursor, "has_more": next_cursor is not None,
-                                     "watermark": watermark, "limit": limit}}
+                                     "watermark": watermark, "limit": limit,
+                                     **({"total": total} if total is not None else {})}}
 
 
 def newest_first(db, q, seq, row_id, *, scope: str, filters: dict, limit: int, cursor: str | None,
@@ -130,8 +134,6 @@ def newest_first(db, q, seq, row_id, *, scope: str, filters: dict, limit: int, c
     as the envelope above with the rows themselves as items. The record watermark is pinned on the first page. With
     ``pin``, ``seq`` is the record sequence, and later pages leave out what was recorded after the watermark; a column
     that only grows needs no such bound, since a new row always sorts before the pages already read."""
-    from sqlalchemy import and_, or_
-
     from .platform import current_watermark
     query = query_fingerprint({**filters, "sort": f"{seq.key}:desc,{row_id.key}:desc", "limit": limit})
     watermark = current_watermark(db)
@@ -148,3 +150,82 @@ def newest_first(db, q, seq, row_id, *, scope: str, filters: dict, limit: int, c
                          watermark=watermark["record_seq"]) if more else None)
     return page(rows, next_cursor=nxt, limit=limit,
                 watermark={"cell_id": watermark["cell_id"], "record_seq": watermark["record_seq"]})
+
+
+# ------------------------------------------------------------------ list page sessions (T2-13, T3)
+# One implementation of a list's page session for every organisation list that pages (the assurance lists of T2-13,
+# described in app/routers/assurance.py, and the lists T3 added), moved here unchanged from app/routers/assurance.py so
+# no router repeats it. A list answers exactly as before when neither ``limit`` nor ``cursor`` is given; given either,
+# it answers one page in the envelope above:
+#   * Order: a total order (ending in the row's unique ID) over columns no write changes after the row is inserted, so
+#     however rows are written between pages, none listed when the walk began is returned twice or passed over.
+#   * Watermark: the first page pins the current record watermark, echoed in page.watermark and carried in the signed
+#     cursor. A list whose rows carry a record sequence leaves out rows recorded after it (TIM-REQ-018); one whose rows
+#     do not says how new rows are listed (ZA-API-001 §11 "weakly consistent listing").
+#   * Cursor: bound to the organisation, the list, its filters and sort and the page size (400 invalid_cursor for any
+#     other, 400 cursor_expired after an hour).
+#   * Total (T3): with include_total, page.total counts the list's rows under exactly the filters and watermark of the
+#     page's own query, without the page's position: the page and its total can never disagree about what is listed.
+IncludeTotal = Annotated[bool, Query(description="With limit or cursor: also give page.total, the number of rows the "
+                                                 "whole list has under the same filters (ignored without them)")]
+
+
+def paged(limit: int | None, cursor: str | None) -> bool:
+    """Whether a list request asks for a page (either parameter given) rather than the whole list."""
+    return limit is not None or cursor is not None
+
+
+def instant_text(value: datetime) -> str:
+    """A sort-position instant as a cursor carries it: the stored value's UTC instant (a naive value is that instant, as
+    ensure_utc reads it), so it compares equal to the stored value again on either database."""
+    from .platform import ensure_utc
+    return ensure_utc(value).isoformat()
+
+
+def instant(text: str) -> datetime:
+    from .platform import ensure_utc
+    if not isinstance(text, str):
+        raise ValueError("not an instant")
+    return ensure_utc(datetime.fromisoformat(text))
+
+
+def after_newest_first(column, id_column, after: tuple):
+    """The rows after ``after`` = (value, ID) in the order (column DESC, ID ASC). The mixed directions cannot be one
+    row-value comparison; ``column <= value`` is implied by the disjunction and is the bound an index can seek on (as
+    GET /catalog/inbox)."""
+    value, last_id = after
+    return and_(column <= value, or_(column < value, and_(column == value, id_column > last_id)))
+
+
+class ListPage:
+    """One page of a list's page session: the record watermark it is pinned to (the current one on the first page, the
+    cursor's after it), where the page starts, and the envelope it is answered in. ``scope`` binds the cursor to the
+    list and the organisation; ``query`` to the list's filters and sort (the page size is added here)."""
+
+    def __init__(self, db, scope: str, query: dict, limit: int | None, cursor: str | None, *position_types):
+        from .platform import current_watermark
+        self.db = db
+        self.limit = limit if limit is not None else LIST_PAGE_DEFAULT
+        self.fingerprint = query_fingerprint({**query, "limit": self.limit})
+        self.scope = scope
+        if cursor is None:
+            self.pinned, self.after, self.context = current_watermark(db)["record_seq"], None, None
+        else:
+            c = decode_cursor(cursor, scope=self.scope, query=self.fingerprint)
+            self.pinned, self.after, self.context = c["watermark"], position(c, *position_types), c["context"]
+
+    def count(self, base) -> int:
+        """How many rows ``base`` (the page's own query, before its position, order and limit) selects: page.total."""
+        return self.db.execute(select(func.count()).select_from(base.order_by(None).subquery())).scalar_one()
+
+    def answer(self, rows: list, items_of, position_of, context: dict | None = None, total: int | None = None) -> dict:
+        """``rows``: at most limit + 1 rows in the list's order, of which the page is the first ``limit``; the extra one
+        only says whether there is a next page. ``items_of(page rows)`` builds the items, ``position_of(row)`` the sort
+        position the next page starts after."""
+        from .db import CELL_ID
+        more = len(rows) > self.limit
+        rows = rows[:self.limit]
+        nxt = (encode_cursor(scope=self.scope, query=self.fingerprint, position=position_of(rows[-1]),
+                             watermark=self.pinned, context=context) if more else None)
+        return page(items_of(rows) if rows else [], next_cursor=nxt, limit=self.limit, total=total,
+                    watermark={"cell_id": CELL_ID, "record_seq": self.pinned, "perspective": "CURRENT"})

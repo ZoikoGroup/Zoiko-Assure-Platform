@@ -904,11 +904,14 @@ def trace_rule_version(db, rule: RuleVersion, as_of_record_seq: int | None = Non
     requirement versions and source fingerprints. DEFINITION_DERIVED: the release predates that binding, so the chain
     is read from the definition's provision links as they are now."""
     odef = db.get(ObligationDefinition, rule.obligation_definition_id)
+    # Read once and held for the whole trace: release_bound_requirements gets the same row from the session.
+    cr = db.get(ContentRelease, rule.content_release_id) if rule.content_release_id else None
     bound = release_bound_requirements(db, rule)
+    held: list = []  # the requirement versions and sources _derive reads, which the loop below reads again
     if bound is not None:
         basis, entries = "RELEASE_BOUND", bound
     else:
-        basis, entries = "DEFINITION_DERIVED", _derive(db, odef)
+        basis, entries = "DEFINITION_DERIVED", _derive(db, odef, keep=held)
     requirements, problems = [], []
     for b in entries:
         rv_id = b["requirement_version_id"]
@@ -958,7 +961,6 @@ def trace_rule_version(db, rule: RuleVersion, as_of_record_seq: int | None = Non
         if diff["linked_not_bound"] or diff["bound_not_linked"]:
             problems.append(_problem("DEFINITION_LINKS_DIFFER_FROM_RELEASE", "MISMATCH",
                                      obligation_definition_id=odef.obligation_definition_id, **diff))
-    cr = db.get(ContentRelease, rule.content_release_id) if rule.content_release_id else None
     problems += _rule_problems(db, rule)  # includes SOURCE_MAPPINGS_MISMATCH against the release's mapping binding
     entry = next((e for e in ((cr.manifest or {}).get("rule_versions") or []) if isinstance(e, dict)
                   and e.get("rule_version_id") == rule.rule_version_id), None) if cr and isinstance(cr.manifest, dict) else None
@@ -1070,7 +1072,9 @@ def release_ref(db, cr: ContentRelease | None, as_of_record_seq: int | None = No
             "correction_of_release_id": cr.correction_of_release_id, "corrected_by_release_ids": list(corrected_by)}
 
 
-def _derive(db, odef: ObligationDefinition | None) -> list[dict]:
+def _derive(db, odef: ObligationDefinition | None, *, keep: list | None = None) -> list[dict]:
+    """``keep``: a list the caller holds, to which each requirement version and source read here is added, so the
+    caller's own reads of them are answered by the session instead of the database."""
     if odef is None:
         return []
     by_rv: dict[str, list[str]] = {}
@@ -1080,6 +1084,8 @@ def _derive(db, odef: ObligationDefinition | None) -> list[dict]:
     for rv_id, pids in sorted(by_rv.items()):
         rv = db.get(RequirementVersion, rv_id)
         src = db.get(RegulatorySource, rv.source_id) if rv else None
+        if keep is not None:
+            keep += [rv, src]
         out.append({"requirement_version_id": rv_id, "source_id": rv.source_id if rv else None,
                     "source_fingerprint": src.fingerprint if src else None, "provision_ids": sorted(pids)})
     return out

@@ -94,8 +94,9 @@ def _decision(db, tenant_id: str, det: ApplicabilityDetermination | None, att: A
                                                                             det.obligation_definition_id):
                 problems.append(p("EVALUATION_MISMATCH", "MISMATCH", role=role, evaluation_id=ev.evaluation_id))
             # The evaluation must have run a rule of the definition it evaluated (catalog.evaluation_rule_problems).
-            problems += [{**x, "role": role}
-                         for x in catalog.evaluation_rule_problems(ev, db.get(RuleVersion, ev.rule_version_id))]
+            # Held until this returns: evaluation_summary below gets the same row from the session, not read again.
+            rule = db.get(RuleVersion, ev.rule_version_id)
+            problems += [{**x, "role": role} for x in catalog.evaluation_rule_problems(ev, rule)]
     if att is None:
         problems.append(p("ATTESTATION_MISSING", "INCOMPLETE", role=role))
     else:
@@ -184,14 +185,20 @@ def governance_records_at(db, tenant_id: str, *, exceptions, compensations, occu
     return out
 
 
-def obligation_decision_history(db, tenant_id: str, lineage_id: str, as_of_record_seq: int | None = None) -> dict:
+def obligation_decision_history(db, tenant_id: str, lineage_id: str, as_of_record_seq: int | None = None, *,
+                                revisions: list[ObligationInstance] | None = None) -> dict:
     """Every revision of one obligation recorded by `as_of_record_seq` (all if None), oldest first, each with the
-    decision that created it and the evaluation that decision rests on, plus an integrity verdict for the whole chain."""
-    q = select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
-                                         ObligationInstance.lineage_id == lineage_id)
-    if as_of_record_seq is not None:
-        q = q.where(ObligationInstance.record_from_seq <= as_of_record_seq)
-    revs = db.execute(q.order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
+    decision that created it and the evaluation that decision rests on, plus an integrity verdict for the whole chain.
+    ``revisions``: those revisions when the caller has already read them with the query below, in its order (the
+    dossier lists them too); they are not read again."""
+    if revisions is not None:
+        revs = list(revisions)
+    else:
+        q = select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
+                                             ObligationInstance.lineage_id == lineage_id)
+        if as_of_record_seq is not None:
+            q = q.where(ObligationInstance.record_from_seq <= as_of_record_seq)
+        revs = db.execute(q.order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
     entries, problems = [], []
     for rev in revs:
         origin = db.get(ApplicabilityDetermination, rev.determination_revision_id)

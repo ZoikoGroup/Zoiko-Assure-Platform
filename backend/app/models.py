@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer,
-                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, func)
+                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, func, text)
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from . import codes
@@ -1665,3 +1665,15 @@ Index(ACTOR_EMAIL_INDEX, func.lower(Actor.email), unique=True)
 INVITATION_PENDING_INDEX = "uq_org_invitation_pending_email"
 Index(INVITATION_PENDING_INDEX, Invitation.tenant_id, Invitation.email, unique=True,
       postgresql_where=Invitation.status == "PENDING", sqlite_where=Invitation.status == "PENDING")
+# Migration 0025 (T4.11/T4.12): read-path indexes, each measured on PostgreSQL before it was added (the revision's
+# docstring gives the queries and the measurements). None is unique: revisions, retries and ties share keys.
+Index("ix_obligation_instance_subject", ObligationInstance.tenant_id, ObligationInstance.subject_id)
+Index("ix_source_run_installation_started", SourceRun.installation_id, SourceRun.started_at)
+Index("ix_control_evaluation_digest", ControlEvaluation.tenant_id, ControlEvaluation.dependency_digest)
+Index("ix_audit_event_tenant_seq", AuditEvent.tenant_id, AuditEvent.record_seq, AuditEvent.id)
+Index("ix_determination_current", ApplicabilityDetermination.tenant_id, ApplicabilityDetermination.subject_id,
+      ApplicabilityDetermination.obligation_definition_id, ApplicabilityDetermination.record_to_seq)
+# PostgreSQL only: an organisation's own checkpoints, by the tenant its single leaf names, newest first. The expression
+# is the one app/engines/evidence.py tenant_checkpoints filters on; SQLite test databases do without the index.
+Index("ix_ledger_checkpoint_tenant", text("((leaves -> 0) ->> 'tenant_id')"),
+      LedgerCheckpoint.created_at).ddl_if(dialect="postgresql")

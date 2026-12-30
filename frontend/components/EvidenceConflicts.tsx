@@ -14,6 +14,7 @@ import { fmtDate } from "@/lib/format";
 import { actorLabel, singleFlight } from "@/lib/issues";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
+import { tabCountsChanged } from "@/lib/tabCounts";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { A, Badge, Drawer, EmptyState, ErrorBox, FieldError, KV, LoadingSkeleton, Modal, Notice, SearchInput, Table, useAction, useToast } from "./ui";
 import { ManualProvenance } from "./EvidenceProvenance";
@@ -124,8 +125,8 @@ export function useConflictWorkflow({ conflicts, evidence, currentId, onRaised }
   const find = (id: string | null) => (id ? conflicts.data?.find((c) => c.conflict_id === id) ?? null : null);
   const titleOf = (id: string) => ev.data?.find((e) => e.evidence_id === id)?.title ?? idLabel(id);
 
-  /** Reads the list again (and, through `version`, any open history). */
-  const reread = async () => { await conflicts.reload(); setVersion((v) => v + 1); };
+  /** Reads the list again (and, through `version`, any open history), and the page's tab counts with it (T2). */
+  const reread = async () => { tabCountsChanged(); await conflicts.reload(); setVersion((v) => v + 1); };
 
   // A resolution removes the Resolve button that had focus once the list is read again; focus then moves to the outcome
   // rather than being left on the page body (an open drawer moves it to its own Actions heading first).

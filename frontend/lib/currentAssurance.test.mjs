@@ -185,11 +185,13 @@ test("dossier: the overview and the first snapshot shown come from the current a
 });
 
 test("dashboard: overtaken snapshots have a count of their own, beside the states", () => {
-  const types = read("app/_overview/types.ts"), card = read("app/_overview/SummaryCards.tsx");
+  const types = read("app/_overview/types.ts"), card = read("app/_overview/SummaryCards.tsx"), figures = read("app/_overview/figures.ts");
   assert.match(types, /export type AssuranceState = .*"NOT_CURRENT" \| "NO_SNAPSHOT" \| "PERIOD_AMBIGUOUS";/);
   assert.match(card, /\["PROVEN", "NOT_PROVEN", "FAILING", "REQUIRES_REVIEW", "NOT_CURRENT", "NO_SNAPSHOT", "PERIOD_AMBIGUOUS"\]/);
-  assert.match(card, /NOT_CURRENT: \{ label: OUT_OF_DATE,/);
-  // The number of adopted obligations is the sum of every count the server sends, so the new one is included.
-  assert.match(card, /Object\.values\(totals\)\.reduce/);
-  assert.match(read("../backend/app/routers/dashboard.py"), /"REQUIRES_REVIEW": 0, NOT_CURRENT: 0, NO_SNAPSHOT: 0,\s*PERIOD_AMBIGUOUS: 0\}/);
+  assert.match(figures, /NOT_CURRENT: \{ label: OUT_OF_DATE,/);
+  assert.match(card, /import \{ NO_STATE, .*\} from "\.\/figures";/);
+  // The number of adopted obligations is the server's own, the sum of every count it sends, so the new one is included.
+  assert.match(figures, /value: assurance\?\.adopted/);
+  assert.match(read("../backend/app/routers/dashboard.py"), /"adopted": sum\(totals\.values\(\)\)/);
+  assert.match(read("../backend/app/routers/dashboard.py"), /ASSURANCE_STATUSES = \("PROVEN", "NOT_PROVEN", "FAILING", "REQUIRES_REVIEW", NOT_CURRENT, NO_SNAPSHOT, PERIOD_AMBIGUOUS\)/);
 });

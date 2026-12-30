@@ -2,23 +2,42 @@
 
 import { useState } from "react";
 import { describeDetail, useApi } from "@/lib/api";
+import { asPage } from "@/lib/pagedList";
+import { usePagedList } from "@/lib/usePagedList";
 import { fmtDate } from "@/lib/format";
 import { roleLabel, useCan } from "@/lib/roles";
 import Link from "next/link";
-import { A, Badge, ErrorBox, GuardedButton, ListCard, LiveRegion, METRIC_GROUP, Notice, PageHeader, PermissionNote, ReasonBadge, Table, useRetrievedAt } from "@/components/ui";
+import { A, Badge, ErrorBox, GuardedButton, ListCard, LiveRegion, METRIC_GROUP, Notice, PageHeader, PermissionNote, ReasonBadge, Table, pagerFooter, useRetrievedAt } from "@/components/ui";
 import { AssertModal } from "@/components/AssertModal";
 import { reevaluationMessage } from "@/lib/factImpact";
+import { tabCountsPath, workQueues, type TabCountsResponse } from "@/lib/tabCounts";
 
 /* "My Work & Approvals": the decisions waiting on someone in this organisation (determinations to adopt, exception
-   requests to decide) and the facts requested to finish applicability decisions. Counts are the records themselves;
-   each opens the screen where the decision is made, and says whether the signed-in person's role can make it. */
+   requests to decide) and the facts requested to finish applicability decisions. Each queue opens the screen where the
+   decision is made, and says whether the signed-in person's role can make it.
+
+   The two approval queues are counted by the server (GET /dashboard/tab-counts, T2), never by downloading the
+   determinations and exceptions lists: the decisions eligible for attestation, as the Overview's Decisions to attest
+   (T1 approved rule 4), and the exception requests awaiting a decision that the viewer did not make (a requester cannot
+   approve their own, T1 approved rule 5). The fact-request queue is counted by the server too (T3): the total of the
+   requests still open (OPEN or IN_PROGRESS), read as a one-row page of the same list, which is itself read a page at a
+   time below (lib/usePagedList.ts). */
+const QUEUES = tabCountsPath(["decisions", "exceptions"]);
+const OPEN_FACT_REQUESTS = "/fact-requests?status=OPEN&status=IN_PROGRESS&limit=1&include_total=true";
+
 export default function FactRequests() {
-  const { data, error, loading, reload } = useApi<any[]>("/fact-requests");
-  const dets = useApi<any[]>("/applicability/determinations");
-  const excs = useApi<any[]>("/exceptions");
-  // Refresh reads all three, so the queue figures above the list and the list itself are from the same moment.
-  const retrievedAt = useRetrievedAt({ loading, error, data }, dets, excs);
-  const refresh = () => { reload(); dets.reload(); excs.reload(); };
+  const list = usePagedList<any>("/fact-requests");
+  const { items: data, error, loading, reload } = list;
+  const counts = useApi<TabCountsResponse>(QUEUES, [], { keepOnFailure: false });
+  // Shown only once read, never while loading or after a failure, like the queue figures beside it.
+  const open = useApi<unknown>(OPEN_FACT_REQUESTS, [], { keepOnFailure: false });
+  const openCount = open.loading || open.error ? undefined : asPage(open.data)?.page.total;
+  const queues = workQueues(counts.loading || counts.error ? null : counts.data);
+  // A section the server left out (its list is not served to the viewer) is unavailable, never "still loading".
+  const missing = (n: number | undefined) => !counts.loading && !counts.error && !!counts.data && n === undefined;
+  // Refresh reads them all, so the queue figures above the list and the list itself are from the same moment.
+  const retrievedAt = useRetrievedAt({ loading, error, data }, counts, open);
+  const refresh = () => { reload(); counts.reload(); open.reload(); };
   const [target, setTarget] = useState<any>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const { can, why } = useCan();
@@ -28,22 +47,22 @@ export default function FactRequests() {
         subtitle="Decisions waiting for sign-off, and facts needed to finish applicability decisions."
         help="An evaluation whose outcome is uncertain raises owned, due-dated requests for the material facts that are missing, stale, conflicting or of insufficient provenance." />
       <PermissionNote perms={["manage_facts"]} actions={{ manage_facts: "Provide facts" }} />
-      <ErrorBox error={error || dets.error || excs.error} />
+      <ErrorBox error={error || counts.error || open.error} />
       <LiveRegion>{msg && <div className="mb-4"><Notice tone="good">{msg}</Notice></div>}</LiveRegion>
       <ul aria-label="Approvals waiting" className={`mb-6 ${METRIC_GROUP} sm:grid-cols-3`}>
         <WorkTile label="Determinations to adopt" href="/applicability" perm="attest" can={can}
-          value={dets.data?.filter((d) => ["PROPOSED", "IN_REVIEW"].includes(d.state) && d.outcome !== "UNCERTAIN").length}
-          hint="Attest or challenge applicability" failed={!!dets.error} />
+          value={queues.decisions}
+          hint="Attest or challenge applicability" failed={!!counts.error || missing(queues.decisions)} />
         <WorkTile label="Exception requests to decide" href="/governance" perm="approve_exception" can={can}
-          value={excs.data?.filter((x) => x.state === "PENDING_APPROVAL").length}
-          hint="Approve or reject; not your own requests" failed={!!excs.error} />
+          value={queues.exceptions}
+          hint="Approve or reject; not your own requests" failed={!!counts.error || missing(queues.exceptions)} />
         <WorkTile label="Fact requests open" href="#fact-requests" perm="manage_facts" can={can}
-          value={data?.filter((r) => ["OPEN", "IN_PROGRESS"].includes(r.status)).length}
-          hint="Facts keeping decisions uncertain" failed={!!error} />
+          value={openCount}
+          hint="Facts keeping decisions uncertain" failed={!!open.error || (!open.loading && !!open.data && openCount === undefined)} />
       </ul>
-      <ListCard title={<span id="fact-requests">Fact requests</span>} total={data ? data.length : undefined}
-        refresh={{ loading: loading || dets.loading || excs.loading, onRefresh: refresh, at: retrievedAt }}>
-        <Table head={["Subject", "Fact", "Reason", "Owner role", "Due", "Status", "Linked evaluations", ""]} empty={data?.length === 0} loading={!data && !error}
+      <ListCard title={<span id="fact-requests">Fact requests</span>} total={list.total}
+        refresh={{ loading: loading || counts.loading || open.loading, onRefresh: refresh, at: retrievedAt }} footer={pagerFooter(list, "Fact requests")}>
+        <Table head={["Subject", "Fact", "Reason", "Owner role", "Due", "Status", "Linked evaluations", ""]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
           emptyTitle="No fact requests" emptyDescription="Requests appear when an applicability evaluation is uncertain because a material fact is missing or stale.">
           {data?.map((r) => {
             return (
@@ -68,7 +87,7 @@ export default function FactRequests() {
           // The re-evaluations the write ran (same message as before), or, after a lost answer the history confirmed,
           // that their results are not known here (lib/factImpact.ts).
           setMsg(reevaluationMessage(r, describeDetail));
-          reload();
+          refresh();  // a fact can change which decisions are eligible for attestation
         }} />}
     </>
   );

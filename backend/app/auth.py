@@ -90,16 +90,21 @@ def tenant_status(db: Session, actor: Actor, *, lock: bool = False) -> str | Non
     return t.status if t is not None else ""
 
 
+# What an organisation status (tenant_status) allows its people. None: platform staff, who have no organisation.
+ACTIVE_STATUSES = (None, ORG_ACTIVE)  # may act
+SIGN_IN_STATUSES = (None, ORG_ACTIVE, ORG_PENDING_REVIEW)  # may hold a session
+
+
 def tenant_active(db: Session, actor: Actor) -> bool:
     """Platform staff have no tenant; a tenant actor may act only while its organisation is ACTIVE."""
-    return tenant_status(db, actor) in (None, ORG_ACTIVE)
+    return tenant_status(db, actor) in ACTIVE_STATUSES
 
 
 def tenant_signin_allowed(db: Session, actor: Actor) -> bool:
     """Whether the actor may hold a session: its organisation is ACTIVE, or PENDING_REVIEW. A pending organisation's
     people sign in only to see that it awaits review; every API route refuses them until it is approved
     (app/security.py get_ctx). SUSPENDED and REJECTED organisations' people cannot sign in."""
-    return tenant_status(db, actor) in (None, ORG_ACTIVE, ORG_PENDING_REVIEW)
+    return tenant_status(db, actor) in SIGN_IN_STATUSES
 
 
 ORGANISATION_SUSPENDED = "Sign-in is disabled because this organisation is suspended"
@@ -131,6 +136,17 @@ def issue_token(session: AuthSession) -> str:
 def resolve_token(db: Session, token: str) -> tuple[Actor, AuthSession]:
     """The live session a bearer token names, and its actor; the database context then names that principal. Call inside
     ``capability(db, "auth")``: the identity tables are unreachable otherwise (migration 0007)."""
+    actor, sess, _status = resolve_token_with_status(db, token)
+    return actor, sess
+
+
+def resolve_token_with_status(db: Session, token: str) -> tuple[Actor, AuthSession, str | None]:
+    """resolve_token, also returning the organisation status it checked (tenant_status; None for platform staff).
+
+    T4.3: the status is read once, in this request's transaction, under the principal's own database context (stamped
+    just before), and the caller decides what else that status allows from the same read (app/security.py get_ctx:
+    the pending-review and suspension refusals) instead of reading the organisation row again. Nothing is kept: every
+    other tenant_status call, and every later request, reads the row again."""
     if not token or len(token) > 128:
         raise HTTPException(401, "Invalid session token")
     sess = db.execute(select(AuthSession).where(AuthSession.token_hash == token_hash(token))).scalars().first()
@@ -146,9 +162,10 @@ def resolve_token(db: Session, token: str) -> tuple[Actor, AuthSession]:
     set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)
     # A session of a PENDING_REVIEW organisation stays valid (its holder sees the review status); what it may reach is
     # decided per request (app/security.py get_ctx). SUSPENDED and REJECTED end it.
-    if not tenant_signin_allowed(db, actor):
+    status = tenant_status(db, actor)
+    if status not in SIGN_IN_STATUSES:  # tenant_signin_allowed, on this read
         raise HTTPException(401, "Your organisation's access is suspended")
-    return actor, sess
+    return actor, sess, status
 
 
 def bearer(authorization: str | None) -> str | None:

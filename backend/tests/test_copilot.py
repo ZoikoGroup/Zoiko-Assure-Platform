@@ -300,6 +300,12 @@ def test_each_tool_applies_its_own_endpoints_requirement(client):
 # ---- T2-13 gave the obligation, control and issue lists, and later the evidence list, an opt-in page (limit/cursor); the tools keep reading the whole register ----
 PAGED_LISTS = {"obligations": ("/api/obligations", "revision_id"), "controls": ("/api/controls", "control_implementation_id"),
                "issues": ("/api/issues", "issue_id"), "evidence": ("/api/evidence", "evidence_id")}
+# Every parameter of each paged tool's route, pinned to the unpaged register: T2-13's limit and cursor (/evidence too), and T3's
+# include_total (/issues) and status filter, page and include_total (/fact-requests).
+PAGED_PINS = {"obligations": {"limit": None, "cursor": None}, "controls": {"limit": None, "cursor": None},
+              "issues": {"limit": None, "cursor": None, "include_total": False},
+              "evidence": {"limit": None, "cursor": None},
+              "fact_requests": {"status": None, "limit": None, "cursor": None, "include_total": False}}
 
 
 @pytest.fixture()
@@ -317,7 +323,7 @@ def test_paginated_list_tools_pin_limit_and_cursor_to_the_unpaged_register(fresh
     assert set(loaded) == set(fresh_registry.WRAPPED.values())
     for name, t in loaded.items():
         assert set(t.kwargs) == set(inspect.signature(t.endpoint).parameters) - {"ctx"}, name   # every parameter, nothing else
-        assert t.kwargs == ({"limit": None, "cursor": None} if name in PAGED_LISTS else {}), name
+        assert t.kwargs == PAGED_PINS.get(name, {}), name
 
 
 def test_paginated_list_tools_read_the_same_records_as_the_unpaged_rest_endpoint(client, fresh_registry):
@@ -393,9 +399,9 @@ def test_a_successful_load_publishes_all_eight_tools_once(fresh_registry, monkey
 
 
 def test_a_failed_load_publishes_nothing_and_fails_on_every_call(fresh_registry, monkeypatch):
-    monkeypatch.setattr(fresh_registry, "PINNED", {})                 # as before the T2-13 pins: limit and cursor unpinned
+    monkeypatch.setattr(fresh_registry, "PINNED", {})                 # no pins: the first tool checked names its parameters
     for _ in range(3):
-        with pytest.raises(RuntimeError, match=r"unpinned parameters \['limit', 'cursor'\]"):
+        with pytest.raises(RuntimeError, match=r"tool fact_requests: unpinned parameters \['status', 'limit', 'cursor', 'include_total'\]"):
             fresh_registry.load()
         assert fresh_registry.TOOLS == {}
 
@@ -521,7 +527,9 @@ def test_a_concurrent_caller_never_sees_a_partly_built_registry(fresh_registry, 
 
 
 def test_a_concurrent_caller_gets_the_failure_not_an_unchecked_registry(fresh_registry, monkeypatch):
-    monkeypatch.setattr(fresh_registry, "PINNED", {})
+    # Only the first tool checked (fact_requests) keeps its pins: A is held after that check passes, and a later tool
+    # (obligations, unpinned) fails the load while B waits.
+    monkeypatch.setattr(fresh_registry, "PINNED", {"fact_requests": fresh_registry.PINNED["fact_requests"]})
     b_waited, got = _two_callers(fresh_registry, monkeypatch, "_validate", block_at=1)
     assert b_waited and all(str(got[w]).startswith("RuntimeError") for w in "ab") and fresh_registry.TOOLS == {}
 

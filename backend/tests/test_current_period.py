@@ -81,6 +81,10 @@ def _shown(f) -> SimpleNamespace:
     assert (dashboard["as_of"]["valid_at"], dashboard["as_of"]["record_seq"]) == (
         now["valid_at"], now["record_watermark"]["record_seq"])
     assert dashboard["assurance_totals"] == {**dict.fromkeys(STATUSES, 0), now["status"]: 1}
+    summary = _get(f, "/dashboard/summary")["assurance"]  # the Overview's own read: the same status and period
+    assert summary["totals"] == dashboard["assurance_totals"]
+    covered = [{"period_from": now["period_from"], "period_to": now["period_to"], "obligations": 1}] if now["snapshot_id"] else []
+    assert summary["snapshot_periods"]["distinct"] == covered
     # The assistant reads the dashboard: what it says and what it hands to a language model.
     [claim] = answer.obligations({"obligations": [listed]}, "")
     said = (f"recorded state {now['state'].replace('_', ' ').lower()}." if now["state"] else answer.NO_CURRENT_STATE[now["status"]])

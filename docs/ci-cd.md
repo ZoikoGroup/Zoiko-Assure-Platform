@@ -22,6 +22,7 @@ Pull request ──► CI ──► merge to main ──► CI on main ──►
 Helper scripts live in `.github/scripts/` and use only the Python standard library:
 
 - `junit_gate.py`: test-report gate. Its rules are tested by `backend/tests/test_junit_gate.py`.
+- `pytest_parts.py`: runs the backend suite as several pytest processes at once and joins their reports ([The backend suite in parts](#the-backend-suite-in-parts)). Its rules are tested by `backend/tests/test_pytest_parts.py`.
 - `node_test_gate.mjs`: runs and gates the frontend's node:test files. Its rules are tested by `node_test_gate.test.mjs`, which the `frontend` job runs first.
 - `repo_hygiene.py`: secret and private-file check.
 - `ci_postgres_bootstrap.sql`: disposable test databases.
@@ -38,8 +39,8 @@ Older CI runs on the same PR or branch are cancelled when a new commit arrives. 
 | Job (check name) | Does | Fails on |
 |---|---|---|
 | `frontend` | Node 22: `npm ci` → `npx tsc --noEmit` → `node_test_gate.mjs` over every `lib/**/*.test.mjs` file, each named with its number of tests → `npm run build` with `NEXT_PUBLIC_API_URL=http://localhost:8000/api` | install, type or build errors; any frontend test failed, skipped or todo; a test file missing, unnamed in the gate or below its number of tests |
-| `backend-unit` | Python 3.12 in a fresh venv: `pip install -r backend/requirements.txt` → `pip check` → `pytest tests` on the throwaway SQLite database that `conftest.py` creates | install or dependency conflicts; any failure or error; any skip not marked `PostgreSQL-only` |
-| `backend-postgres` | PostgreSQL 17 → migration tool on a fresh database → RLS tests → full backend suite (details below) | the database is unavailable; any migration command fails; any RLS test skipped or failed; any failure, error or skip in the full suite |
+| `backend-unit` | Python 3.12 in a fresh venv: `pip install -r backend/requirements.txt` → `pip check` → `pytest tests` in four parts at once, each on the throwaway SQLite database that `conftest.py` creates | install or dependency conflicts; any failure or error; any skip not marked `PostgreSQL-only`; a collected test that did not run |
+| `backend-postgres` | PostgreSQL 17 → migration tool on a fresh database → RLS tests → full backend suite in four parts at once (details below) | the database is unavailable; any migration command fails; any RLS test skipped or failed; any failure, error or skip in the full suite |
 | `security` | repository hygiene; `npm audit` and `pip-audit` as reports only | committed secrets or private runtime files (advisories never fail it) |
 | `docker` | `docker_smoke.py`: validates `docker-compose.yml`, builds both images, runs the stack on a database of its own and removes it ([docker.md](docker.md#checking-the-stack)). Nothing is pushed or deployed | an invalid configuration; a failed build; any of its checks |
 | `restore` | `restore_rehearsal.py`: backs up an installation while it works, restores it on a second, new PostgreSQL 17, verifies and uses it, then verifies damaged and incomplete copies ([backup-and-recovery.md](backup-and-recovery.md#rehearsal)). Demo data on servers of its own, all removed at the end | the restored copy is not whole or does not work; a copy that must be refused is accepted |
@@ -51,18 +52,18 @@ CI references **no** repository or environment secrets. The frontend job sees on
 
 ## How the PostgreSQL tests work
 
-1. A `postgres:17` container starts inside the job, listening on the runner's loopback only. It is removed when the job ends.
-   - It is started by a step rather than as a `services:` container, because service containers can't receive a password generated during the run.
+1. Four `postgres:17` containers start inside the job, one for each part of the full suite (step 7), listening on the runner's loopback only. They are removed when the job ends.
+   - They are started by a step rather than as `services:` containers, because service containers can't receive a password generated during the run.
 2. Three passwords are generated per run with `openssl rand` and masked in the log.
-   - **Superuser:** reaches only the container. It is never exported to the backend or the tests.
+   - **Superuser:** reaches only the containers. It is never exported to the backend or the tests.
    - **Owner `assure`:** created by `ci_postgres_bootstrap.sql` as NOSUPERUSER with CREATEROLE (least privilege, as the backend's checks require). The password reaches psql through an environment variable, never a command line.
    - **Runtime `assure_app`:** created by `python -m app.migrate upgrade`, as in a deployment. The RLS policies name this role, so the name is fixed.
-3. Two fresh databases are created, `assure_test_rls` and `assure_test`. Each pytest session needs its own database: the suite stores evidence payloads in a per-session temporary directory, so a reused database points at files that no longer exist. Separate databases avoid any reset, and there is no `DROP` anywhere in CI.
+3. Two fresh databases are created on each server, `assure_test_rls` and `assure_test`. Each pytest session needs its own database: the suite stores evidence payloads in a per-session temporary directory, so a reused database points at files that no longer exist. Separate databases avoid any reset, and there is no `DROP` anywhere in CI.
    - The superuser records each as a test database as soon as it is made (`ALTER DATABASE … SET zoiko_assure.environment = 'test'`). The suite refuses any other database before the first test, whatever its name, and its own role can't write that record (`backend/tests/database_guard.py`).
-4. `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL`, the variables `tests/conftest.py` reads, are written to the job environment. A preflight step refuses to continue unless they are PostgreSQL URLs pointing at server version 17. Otherwise `conftest.py` would silently fall back to SQLite.
+4. `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL`, the variables `tests/conftest.py` reads, are written to the job environment, for parts 2 to 4 with `_2` to `_4` at the end. A preflight step refuses to continue unless they are PostgreSQL URLs pointing at server version 17. Otherwise `conftest.py` would silently fall back to SQLite.
 5. **Migrations on a fresh database:** the migration tool runs on the empty `assure_test_rls` exactly as the deploy step does ([database-migrations.md](database-migrations.md)). `status` must report an empty database (exit 1), then `upgrade`, `upgrade` again (must change nothing), `status` and `check` (head revision, no drift between the models and the database, RLS and a policy on every table carrying `tenant_id`). Any non-zero exit fails the job.
 6. **RLS gate:** `tests/test_rls.py` runs on `assure_test_rls`, which the previous step migrated. pytest exits 0 when tests skip, so `junit_gate.py` requires **5 RLS tests executed and passed, none skipped**. If they skip, the job is red.
-7. **Full suite:** the tests are first collected; the gate fails if a collected test did not run or any was deselected, and its summary records every test's result with the commit, PostgreSQL version, both database roles and a fingerprint of the fixtures. The suite runs on `assure_test`; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, the 8 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
+7. **Full suite:** the tests are first collected; the gate fails if a collected test did not run or any was deselected, and its summary records every test's result with the commit, PostgreSQL version, both database roles and a fingerprint of the fixtures. The suite runs in four parts at once, each on the `assure_test` of its own server; `conftest.py` first migrates that empty database through the same `upgrade` function. Its gate requires zero failures, errors and skips, the 5 RLS tests, the 8 `test_pg_bootstrap.py` tests (runtime-role provisioning) and the 16 `test_migrations.py` tests:
    - fresh install in order, and a repeat run that changes nothing
    - adoption of a database created before migrations existed
    - refusal of drifted, partial, unknown-revision and inconsistent databases
@@ -101,6 +102,24 @@ CI references **no** repository or environment secrets. The frontend job sees on
 `ZA_DEMO_MODE=0` is set for the job. `tests/conftest.py` opts its own pytest process into the synthetic Customer Zero fixture, which is seeded only into these throwaway databases.
 
 **Test floors.** Every backend test module has a line `--require <module>=<number of tests>` in the full-suite gate of `ci.yml`: that list is the reference, this page names only a few of them. The gate fails when fewer tests than that ran, or when one of the module's tests failed, was skipped or had an error. When you add or remove tests, update the module's line in the same PR; a new module needs a line of its own. Without one, nothing notices when the module disappears.
+
+## The backend suite in parts
+
+One pytest process uses one processor, and the runner has four (two when the repository is private). As one process the suite outgrew its limits: `backend-unit` was stopped at its 20 minutes on 29 and 30 December 2026, and `backend-postgres` at its 60 on the 30th. Both jobs now run it as four processes at once with `pytest_parts.py`:
+
+- The collected test files keep their order and are cut into four consecutive parts with about as many tests each.
+- Every part has a database of its own. On PostgreSQL it is on a server of its own too, because the tests change roles, which belong to a whole server.
+- The parts' reports are joined into one, and the job's gate reads that. It compares the report with the list of collected tests, so a test that no part ran fails the job.
+
+In the log, every line starts with the number of its part. The last lines give each part's result and time.
+
+To run the suite this way locally, on SQLite, from `backend/`:
+```
+python -m pytest tests --collect-only -q > collected.txt
+python ../.github/scripts/pytest_parts.py --parts 4 --collected collected.txt --junitxml report.xml
+```
+
+More parts than processors gain little. If the suite outgrows this as well, spread the parts over several runners.
 
 ## Security checks
 

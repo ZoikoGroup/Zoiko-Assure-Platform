@@ -7,7 +7,7 @@ import type {
 } from "react";
 import type { LucideIcon } from "lucide-react";
 import {
-  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Building2, CheckCircle2, ChevronRight, CircleDashed, Flag, HelpCircle, Inbox, Info, Loader2,
+  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Building2, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, Flag, HelpCircle, Inbox, Info, Loader2,
   Lock, MinusCircle, RefreshCw, Search, ShieldAlert, X, XCircle,
 } from "lucide-react";
 import { useAuth } from "@/lib/actor";
@@ -15,6 +15,9 @@ import { ApiError, errText } from "@/lib/api";
 import { codeLabel, isDictionaryReason, reasonLabel, reasonTitle } from "@/lib/codes";
 import { fmtDate, short } from "@/lib/format";
 import { heldByText, permissionText, roleLabels, rolesShown, rolesSubject } from "@/lib/roles";
+import type { TabCount } from "@/lib/tabCounts";
+import { summaryText } from "@/lib/pagedList";
+import type { PagerView } from "@/lib/usePagedList";
 
 /* ================================================================ controlled status
    State semantics are conveyed by icon + text + colour — never colour alone (ZA-GLS-001 §11). */
@@ -430,6 +433,58 @@ export function ListCard({ title, subtitle, shown, total, toolbar, refresh, foot
   );
 }
 
+/* ================================================================ server-paged lists (T3)
+   A list read one page at a time (lib/usePagedList.ts) has a pager in its card's footer: Previous and Next, and where the
+   rows shown sit in the whole list. The server counts the list's total under the same filters as the rows, so no list
+   is downloaded whole to number its pages. Pages are walked in order (each cursor leads to the next page only). */
+
+/** Previous and next pages of a server-paged list, with "Page 2 of 5 · Showing 26–50 of 112" (a polite status, so the
+ *  page reached is announced). The buttons stay focusable while a page loads and at either end (aria-disabled, not
+ *  disabled), so keyboard focus is never lost from under the person; a press then does nothing. When the new page arrives
+ *  with the top of the list scrolled out of view, the list is brought back into view below the shell's header.
+ *  `notice`: why the list started again from the first page (an expired place in it), said beside the pager. */
+export function ListPager({ pager, label, notice }: { pager: PagerView; label: string; notice?: string | null }) {
+  const nav = useRef<HTMLDivElement>(null);
+  const moved = useRef(false);
+  const page = pager.summary?.page;
+  useEffect(() => {
+    if (!moved.current || pager.busy) return;
+    moved.current = false;
+    const list = nav.current?.closest<HTMLElement>("[data-za-paged], section");
+    if (!list || list.getBoundingClientRect().top >= 64) return;
+    list.style.scrollMarginTop = "80px";  // below the sticky header (h-16) of the organisation shell
+    list.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }, [pager.busy, page]);
+  const go = (step: () => void, allowed: boolean) => () => { if (allowed) { moved.current = true; step(); } };
+  const button = "btn-ghost aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:border-slate-300 aria-disabled:hover:bg-white";
+  return (
+    <div ref={nav} className="space-y-2">
+      {notice && <Notice>{notice}</Notice>}
+      {pager.visible && (
+        <nav aria-label={`${label} pages`} className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-[12px] leading-5 tabular-nums text-slate-500">
+            {pager.busy ? `Loading page ${pager.loadingPage}…` : pager.summary ? summaryText(pager.summary) : `Page ${pager.loadingPage} could not be read`}
+          </p>
+          <div className="flex items-center gap-2">
+            <button type="button" className={button} aria-disabled={!pager.canPrevious || undefined} onClick={go(pager.previous, pager.canPrevious)}>
+              <ChevronLeft size={14} aria-hidden />Previous<span className="sr-only"> page</span>
+            </button>
+            <button type="button" className={button} aria-disabled={!pager.canNext || undefined} onClick={go(pager.next, pager.canNext)}>
+              Next<span className="sr-only"> page</span><ChevronRight size={14} aria-hidden />
+            </button>
+          </div>
+        </nav>
+      )}
+    </div>
+  );
+}
+
+/** A paged list's card footer (Card or ListCard `footer`): its pager, and the notice when it started again from the first
+ *  page. Nothing while the list has one page and nothing to say, so a short list keeps its card as it was. */
+export function pagerFooter(list: { pager: PagerView; notice: string | null }, label: string): ReactNode | undefined {
+  return list.pager.visible || list.notice ? <ListPager pager={list.pager} label={label} notice={list.notice} /> : undefined;
+}
+
 /* Summary figures shown together sit in one strip divided by hairlines (MetricGroup) instead of a row of separate cards.
    A MetricCard on its own keeps its card. The strip's columns are set by the caller (grid-cols-*); choose counts that
    fill every row, since an empty cell would show the divider colour. */
@@ -600,7 +655,29 @@ export const TAB_CLASS = (on: boolean, overlap = true) =>
   `${overlap ? "-mb-px " : ""}inline-flex h-10 items-center whitespace-nowrap border-b-2 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-navy-400 ${
     on ? "border-navy-700 text-navy-800" : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"}`;
 
-export function Tabs({ id, tabs, value, onChange }: { id?: string; tabs: string[]; value: string; onChange: (t: string) => void }) {
+/** A tab's count (T2 tab counts, lib/tabCounts.ts): a small pill after the tab's name, and its meaning in the tab's
+ *  accessible name ("Exceptions, 2 awaiting approval"). Nothing while the count is unknown or zero. `tone` "secondary": a
+ *  second count kept apart from the first (People's open invitations), with its words visible. */
+export function TabCountPill({ count, on, tone = "primary" }: { count?: TabCount; on?: boolean; tone?: "primary" | "secondary" }) {
+  if (!count || count.n <= 0) return null;
+  const look = tone === "secondary" ? "border border-slate-300 text-slate-600"
+    : on ? "bg-navy-50 text-navy-700" : "bg-slate-100 text-slate-600";
+  return (
+    <>
+      <span aria-hidden="true" title={count.text}
+        className={`ml-1.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none ${look}`}>
+        {tone === "secondary" ? count.text : count.n}
+      </span>
+      <span className="sr-only">, {count.text}</span>
+    </>
+  );
+}
+
+/** `counts`: each tab's count by its name (TabCountPill); a tab without one shows none. `secondaryCounts`: a second count
+ *  shown apart, after the first (People's open invitations). */
+export function Tabs({ id, tabs, value, onChange, counts, secondaryCounts }:
+  { id?: string; tabs: string[]; value: string; onChange: (t: string) => void; counts?: Record<string, TabCount | undefined>;
+    secondaryCounts?: Record<string, TabCount | undefined> }) {
   const { refs, onKeyDown } = useRovingTabs(tabs, onChange);
   return (
     <div role="tablist" className="mb-5 flex flex-wrap gap-x-6 border-b border-slate-200">
@@ -610,7 +687,7 @@ export function Tabs({ id, tabs, value, onChange }: { id?: string; tabs: string[
           onClick={() => onChange(t)}
           onKeyDown={onKeyDown(i)}
           className={TAB_CLASS(value === t)}>
-          {t}
+          {t}<TabCountPill count={counts?.[t]} on={value === t} /><TabCountPill count={secondaryCounts?.[t]} tone="secondary" />
         </button>
       ))}
     </div>
@@ -644,11 +721,13 @@ export function TabPanel({ id, value, children }: { id: string; value: string; c
 export type TableHead = string | { label: string; className?: string };
 
 /** `loading` shows placeholder rows until the first response arrives, so a list that is still loading is never shown
- *  as an empty one or as a bare header. Pass an `emptyTitle` that names the records ("No exceptions recorded"). */
-export function Table({ head, children, empty, loading, emptyTitle = "No records to show", emptyDescription, emptyAction }:
-  { head: TableHead[]; children: ReactNode; empty?: boolean; loading?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
+ *  as an empty one or as a bare header. Pass an `emptyTitle` that names the records ("No exceptions recorded").
+ *  `busy`: the rows shown belong to a page being replaced (a server-paged list moving to another page, T3); they stay,
+ *  dimmed and marked busy, until the new page arrives. */
+export function Table({ head, children, empty, loading, busy, emptyTitle = "No records to show", emptyDescription, emptyAction }:
+  { head: TableHead[]; children: ReactNode; empty?: boolean; loading?: boolean; busy?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
   return (
-    <div data-za-table className="scroll-thin overflow-x-auto">
+    <div data-za-table aria-busy={busy || undefined} className={`scroll-thin overflow-x-auto transition-opacity duration-150 ${busy ? "opacity-60" : ""}`.trimEnd()}>
       <table className="min-w-full border-separate border-spacing-0">
         <thead><tr>{head.map((x, i) => {
           const h = typeof x === "string" ? { label: x, className: "" } : x;

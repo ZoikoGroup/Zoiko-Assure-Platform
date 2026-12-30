@@ -164,6 +164,7 @@ def test_an_altered_result_or_an_earlier_engines_is_not_current(client, changed,
     [row] = _get(client, o, "/obligations")
     assert row["current_assurance"]["state"] is None and row["current_assurance"]["not_current_because"] == because
     assert _get(client, o, "/dashboard")["assurance_totals"] == _counted(NOT_CURRENT=1)
+    assert _get(client, o, "/dashboard/summary")["assurance"]["totals"] == _counted(NOT_CURRENT=1)
 
 
 def test_a_page_of_the_register_states_the_same(client):

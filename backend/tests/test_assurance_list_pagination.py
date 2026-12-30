@@ -231,9 +231,11 @@ def test_without_limit_or_cursor_the_answer_is_the_unchanged_bare_list(client, w
     got = r.json()
     assert isinstance(got, list) and len(got) >= 7
     ref = _reference(route, TA)
-    if route == "/api/controls":  # the item is the row plus its definition, subject and derived state, as before
+    if route == "/api/controls":  # the item is the row plus its definition, subject and derived state, as before, and
+        # (T1, additive) its latest valid evaluation and whether it needs action (engines/control_status)
         assert [{k: i[k] for k in ref[0]} for i in got] == ref
-        assert all(set(i) == set(ref[0]) | {"definition", "subject", "current_state"} for i in got)
+        assert all(set(i) == set(ref[0]) | {"definition", "subject", "current_state", "latest_evaluation", "needs_action"}
+                   for i in got)
     else:  # the register is exactly the per-row result; the four governance lists exactly their rows
         assert got == ref
     if route == "/api/obligations":

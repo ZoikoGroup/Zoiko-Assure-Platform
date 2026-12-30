@@ -23,6 +23,7 @@ from ..engines import keys, proof_chain
 from ..models import (ApplicabilityEvaluation, AssuranceSnapshot, EvidenceArtifact, EvidenceBinding, EvidenceConflict,
                       EvidenceConflictEvent, EvidenceLedgerEvent, EvidencePackage, LedgerCheckpoint, LegalEntity,
                       LegalHold, LegalHoldEvent, ObligationInstance, PopulationManifest, SourceRun, TenantLedgerHead)
+from ..pagination import IncludeTotal, PageCursor, PageLimit
 from ..platform import audit, current_watermark, emit, ensure_utc, lock_record_seq, next_record_seq, to_dict
 from ..security import DOSSIER_READ, Ctx, authorize, entity_of
 
@@ -425,7 +426,7 @@ def ledger(limit: int = Query(LEDGER_PAGE_MAX, ge=1, le=LEDGER_PAGE_MAX),
                                      cursor=cursor, scope=f"ledger:{ctx.tenant}", filters={"event_type": event_type},
                                      pin=False)
     # The organisation's own 20 latest checkpoints only: not the cell's checkpoint history (security review L1).
-    cps = [cp for cp, _ in evd.tenant_checkpoints(ctx.db, ctx.tenant)[:20]]
+    cps = [cp for cp, _ in evd.tenant_checkpoints(ctx.db, ctx.tenant, limit=20)]
     return {"head": to_dict(head) if head else None, "events": [to_dict(e) for e in events["items"]],
             "events_page": events["page"], "checkpoints": [_checkpoint_view(c) for c in cps], "signer_key_id": keys.key_id_of(keys.held_public_key())}
 
@@ -553,9 +554,27 @@ def create_package(body: PackageIn, ctx: Ctx = Depends(authorize("package"))):
 
 
 @router.get("/packages")
-def packages(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
-    return [to_dict(p) for p in ctx.db.execute(select(EvidencePackage).where(EvidencePackage.tenant_id == ctx.tenant)
-                                               .order_by(EvidencePackage.created_at.desc())).scalars()]
+def packages(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+             ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's audit packages, newest first.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3), newest first, then package ID. A package row
+    carries no record sequence; its created_at is set when it is generated and never changed, so a package generated
+    during a walk sorts before every page already read and is listed by the next walk. page.total (``include_total``)
+    counts the organisation's packages when the page is read."""
+    if not pagination.paged(limit, cursor):
+        return [to_dict(p) for p in ctx.db.execute(select(EvidencePackage).where(EvidencePackage.tenant_id == ctx.tenant)
+                                                   .order_by(EvidencePackage.created_at.desc())).scalars()]
+    P = EvidencePackage
+    pg = pagination.ListPage(ctx.db, f"evidence-packages:{ctx.tenant}", {"sort": "created_at:desc,package_id"},
+                             limit, cursor, pagination.instant, str)
+    base = q = select(P).where(P.tenant_id == ctx.tenant)
+    if pg.after is not None:
+        q = q.where(pagination.after_newest_first(P.created_at, P.package_id, pg.after))
+    rows = ctx.db.execute(q.order_by(P.created_at.desc(), P.package_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: [to_dict(p) for p in page],
+                     lambda p: [pagination.instant_text(p.created_at), p.package_id],
+                     total=pg.count(base) if include_total else None)
 
 
 @router.get("/packages/{package_id}/download")

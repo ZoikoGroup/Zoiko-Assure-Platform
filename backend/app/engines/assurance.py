@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import literal_column, or_, select
 from sqlalchemy.orm import Session
 
 from .. import codes
@@ -168,19 +168,21 @@ def _overlap(f, t, a, b) -> bool:
 
 
 # ------------------------------------------------------------------ control evaluation
-def _ipe_overall(db: Session, source_run_id: str | None, cutoff_seq: int, ci: ControlImplementation) -> str | None:
+def _ipe_overall(db: Session, source_run_id: str | None, cutoff_seq: int, ci: ControlImplementation,
+                 known: _EvidenceKnowledge) -> str | None:
     """The run's bound IPE result (ipe.bound_evaluation), never the newest evaluation: a later re-evaluation, or one
     under a weaker policy, cannot turn a failed population proof into a verified one. A run recorded after the cutoff
     was not known then, so it supports nothing (None counts as IPE_INCONCLUSIVE below). Nor does a run of another
     organisation or legal entity: it is not population proof for this control (TEN-REQ-008, TEN §14; the same rule
     test_results._validate applies at ingestion), and it is treated as not found on every backend, not only where
-    row-level security hides it."""
+    row-level security hides it. The run and its evaluation are read through ``known`` (read here, or already read for
+    a list of controls: ControlReads)."""
     if not source_run_id:
         return None
-    run = db.get(SourceRun, source_run_id)
+    run = known.source_run(source_run_id)
     if run is None or run.record_seq > cutoff_seq or run.tenant_id != ci.tenant_id or run.entity_id != ci.entity_id:
         return None
-    ev = ipe.bound_evaluation(db, run)
+    ev = known.bound_evaluation(run)
     return ev.overall_result if ev else None
 
 
@@ -207,28 +209,106 @@ class _EvidenceKnowledge:
     EVIDENCE_HISTORY_UNRESOLVED and the evidence cannot support the control: TIM §09 "Any unresolved temporal
     ambiguity/conflict that prevents deterministic roll-up REQUIRES_REVIEW". Current state is never substituted.
 
-    A cutoff at or after the current record watermark (a current evaluation) keeps the projection reads used before."""
+    A cutoff at or after the current record watermark (a current evaluation) keeps the projection reads used before.
+
+    Evidence items, their lifecycle events and IPE source runs are read one at a time, or once for a list of controls
+    (prefetch, ControlReads); either way each item's answer is the same."""
 
     def __init__(self, db: Session, tenant_id: str, cutoff: int):
         from ..platform import current_watermark
         self.db, self.tenant_id, self.cutoff = db, tenant_id, cutoff
         self.historical = cutoff < current_watermark(db)["record_seq"]
         self._conflicts: tuple[set[str], set[str]] | None = None
+        # prefetch(): evidence ID -> artifact (None: not found), this organisation's evidence ID -> ledger event types
+        # in ledger order and -> (outbox event, record_seq) placements in record order, source run ID -> run (None: not
+        # found), and the bound IPE evaluations of the runs that can support a control at the cutoff.
+        self._artifacts: dict[str, EvidenceArtifact | None] = {}
+        self._ledger: dict[str, list[str]] = {}
+        self._outbox: dict[str, list[tuple[str, int]]] = {}
+        self._source_runs: dict[str, SourceRun | None] = {}
+        self._bound: dict[str, object] = {}
+        self._bound_read: set[str] = set()
+
+    def prefetch(self, runs: list[tuple[TestRun, TestDefinition]]) -> None:
+        """Read once, for these PASS runs (and their test definitions), every evidence item, lifecycle event and IPE
+        source run that _evidence_admissible would otherwise read one at a time: by the same predicates, in the same
+        order per item (ControlReads, T4.4). Reads nothing when nothing is cited."""
+        from ..models import EvidenceLedgerEvent, OutboxEvent
+        ids = sorted({e for r, _ in runs for e in (r.evidence_ids or [])})
+        if not ids:
+            return
+        found = {x.evidence_id: x for x in self.db.execute(
+            select(EvidenceArtifact).where(EvidenceArtifact.evidence_id.in_(ids))).scalars()}
+        self._artifacts = {e: found.get(e) for e in ids}
+        own = sorted(e for e, x in self._artifacts.items() if x is not None and x.tenant_id == self.tenant_id)
+        self._ledger = {e: [] for e in own}
+        if own:
+            for e, t in self.db.execute(select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type).where(
+                    EvidenceLedgerEvent.tenant_id == self.tenant_id, EvidenceLedgerEvent.evidence_id.in_(own))
+                    .order_by(EvidenceLedgerEvent.ledger_seq)):
+                self._ledger[e].append(t)
+        material = sorted(e for e, types in self._ledger.items() if any(t in LIFECYCLE_OUTBOX_EVENTS for t in types))
+        self._outbox = {e: [] for e in material}
+        if material:
+            for e, name, seq in self.db.execute(
+                    select(OutboxEvent.aggregate_id, OutboxEvent.event_type, OutboxEvent.record_seq).where(
+                        OutboxEvent.tenant_id == self.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
+                        OutboxEvent.aggregate_id.in_(material),
+                        OutboxEvent.event_type.in_(list(LIFECYCLE_OUTBOX_EVENTS.values())))
+                    .order_by(OutboxEvent.record_seq)):
+                self._outbox[e].append((name, seq))
+        source_ids = sorted({x.source_run_id or r.source_run_id for r, td in runs if td.ipe_required
+                             for x in (self._artifacts[e] for e in (r.evidence_ids or [])) if x is not None}
+                            - {None})
+        if source_ids:
+            found_runs = {x.source_run_id: x for x in self.db.execute(
+                select(SourceRun).where(SourceRun.source_run_id.in_(source_ids))).scalars()}
+            self._source_runs = {s: found_runs.get(s) for s in source_ids}
+            usable = [x for x in self._source_runs.values()
+                      if x is not None and x.tenant_id == self.tenant_id and x.record_seq <= self.cutoff]
+            self._bound = ipe.bound_evaluations(self.db, usable)
+            self._bound_read = {x.source_run_id for x in usable}
+
+    def artifact(self, evidence_id: str) -> EvidenceArtifact | None:
+        if evidence_id in self._artifacts:
+            return self._artifacts[evidence_id]
+        return self.db.get(EvidenceArtifact, evidence_id)
+
+    def source_run(self, source_run_id: str) -> SourceRun | None:
+        if source_run_id in self._source_runs:
+            return self._source_runs[source_run_id]
+        return self.db.get(SourceRun, source_run_id)
+
+    def bound_evaluation(self, run: SourceRun):
+        if run.source_run_id in self._bound_read:
+            return self._bound.get(run.source_run_id)
+        return ipe.bound_evaluation(self.db, run)
+
+    def _ledger_event_types(self, art: EvidenceArtifact):
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._ledger:
+            return self._ledger[art.evidence_id]
+        from ..models import EvidenceLedgerEvent
+        return self.db.execute(select(EvidenceLedgerEvent.event_type).where(
+            EvidenceLedgerEvent.tenant_id == art.tenant_id, EvidenceLedgerEvent.evidence_id == art.evidence_id)
+            .order_by(EvidenceLedgerEvent.ledger_seq)).scalars()
+
+    def _lifecycle_placements(self, art: EvidenceArtifact, names: list[str]):
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._outbox:
+            return self._outbox[art.evidence_id]
+        from ..models import OutboxEvent
+        return self.db.execute(select(OutboxEvent.event_type, OutboxEvent.record_seq).where(
+            OutboxEvent.tenant_id == art.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
+            OutboxEvent.aggregate_id == art.evidence_id, OutboxEvent.event_type.in_(names))
+            .order_by(OutboxEvent.record_seq))
 
     def lifecycle(self, art: EvidenceArtifact) -> tuple[str | None, str | None]:
         """(lifecycle at the cutoff, problem). The lifecycle is None when the problem is set."""
-        from ..models import EvidenceLedgerEvent, OutboxEvent
-        material = [t for t in self.db.execute(select(EvidenceLedgerEvent.event_type).where(
-            EvidenceLedgerEvent.tenant_id == art.tenant_id, EvidenceLedgerEvent.evidence_id == art.evidence_id)
-            .order_by(EvidenceLedgerEvent.ledger_seq)).scalars() if t in LIFECYCLE_OUTBOX_EVENTS]
+        material = [t for t in self._ledger_event_types(art) if t in LIFECYCLE_OUTBOX_EVENTS]
         if not material:
             return evd._fold_lifecycle(()), None
         placed: dict[str, list[int]] = {t: [] for t in LIFECYCLE_OUTBOX_EVENTS}
         by_name = {v: k for k, v in LIFECYCLE_OUTBOX_EVENTS.items()}
-        for name, seq in self.db.execute(select(OutboxEvent.event_type, OutboxEvent.record_seq).where(
-                OutboxEvent.tenant_id == art.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
-                OutboxEvent.aggregate_id == art.evidence_id, OutboxEvent.event_type.in_(list(by_name)))
-                .order_by(OutboxEvent.record_seq)):
+        for name, seq in self._lifecycle_placements(art, list(by_name)):
             placed[by_name[name]].append(seq)
         seqs = []
         if all(len(placed[t]) == material.count(t) for t in LIFECYCLE_OUTBOX_EVENTS):
@@ -281,7 +361,7 @@ def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTe
     reasons, rows = [], []
     if not run.evidence_ids:
         return UNK, ["MISSING_EVIDENCE"], rows
-    arts = [db.get(EvidenceArtifact, e) for e in run.evidence_ids]
+    arts = [known.artifact(e) for e in run.evidence_ids]
     # This organisation's and this legal entity's evidence only: proof is not reused across entities without a governed
     # shared-evidence reference (TEN-REQ-008, TEN §14; test_results._validate refuses it at ingestion). A reference
     # that is not, or was not yet at the cutoff, is treated as missing, as another organisation's always was.
@@ -307,7 +387,8 @@ def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTe
         problem = problem or (EVIDENCE_HISTORY_UNRESOLVED if art.evidence_id in unknown_ids else None)
         if art.origin_class not in ("HUMAN_UPLOAD", "ATTESTATION"):
             manual_only = False
-        ipe = _ipe_overall(db, art.source_run_id or run.source_run_id, cutoff_seq, ci) if td.ipe_required else None
+        ipe = (_ipe_overall(db, art.source_run_id or run.source_run_id, cutoff_seq, ci, known) if td.ipe_required
+               else None)
         row = {"evidence_id": art.evidence_id, "condition": cond, "origin_class": art.origin_class,
                "provenance_class": art.provenance_class, "ipe_result": ipe, "valid_until": art.valid_until,
                "coverage": [ensure_utc(art.coverage_from), ensure_utc(art.coverage_to)]}
@@ -340,13 +421,82 @@ def require_control_window(a: datetime, b: datetime) -> None:
         raise HTTPException(422, EMPTY_CONTROL_WINDOW)
 
 
+class ControlReads:
+    """The records evaluate_control reads, read once for many controls of one organisation at one record cutoff and
+    valid-time window instead of once per control or per item (GET /controls, T4.4; assessment F1). Each read keeps
+    the predicates and the order of the per-control read it replaces, so every control's derivation, trace and
+    dependency digest are exactly what evaluate_control derives on its own:
+      * the policy: per control, the latest version recorded by the cutoff (version descending, then ID);
+      * its test definitions: per policy in stored order (no record order exists for them; roadmap §6, B1). The
+        per-policy read has no ORDER BY and returns them in physical order (SQLite: rowid order whichever index or
+        scan it uses; PostgreSQL: heap order, as an index scan returns equal keys and a bitmap or small sequential
+        scan returns rows). A read of many policies could be planned as a scan that returns rows in another order (a
+        synchronized or parallel sequential scan of a large table), so this read orders by that physical position
+        explicitly and groups by policy, which keeps each policy's own order;
+      * each test's runs recorded by the cutoff, in record order (record_seq, then ID);
+      * evidence items, their lifecycle events and IPE source runs of the PASS runs inside the window, the record
+        watermark and the organisation's evidence conflicts: through one _EvidenceKnowledge for the list.
+    Only controls recorded by the cutoff and in force for the whole window are read for, as evaluate_control derives
+    nothing for the others. Holds one request's reads and writes nothing."""
+
+    def __init__(self, db: Session, tenant_id: str, cis: list[ControlImplementation], a: datetime, b: datetime,
+                 cutoff: int):
+        self.tenant_id = tenant_id
+        live = sorted({ci.control_implementation_id for ci in cis if ci.tenant_id == tenant_id
+                       and ci.record_seq <= cutoff and _in(ci.valid_from, ci.valid_to, a, b)})
+        self._policies: dict[str, ControlTestPolicy | None] = dict.fromkeys(live)
+        if live:
+            for p in db.execute(select(ControlTestPolicy).where(
+                    ControlTestPolicy.tenant_id == tenant_id, ControlTestPolicy.control_implementation_id.in_(live),
+                    ControlTestPolicy.record_seq <= cutoff)
+                    .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars():
+                if self._policies[p.control_implementation_id] is None:
+                    self._policies[p.control_implementation_id] = p
+        policies = sorted(p.policy_version_id for p in self._policies.values() if p is not None)
+        self._tests: dict[str, list[TestDefinition]] = {p: [] for p in policies}
+        if policies:
+            q = select(TestDefinition).where(TestDefinition.tenant_id == tenant_id,
+                                             TestDefinition.policy_version_id.in_(policies))
+            physical = {"postgresql": "ctid", "sqlite": "rowid"}.get(db.get_bind().dialect.name)
+            if physical:
+                q = q.order_by(literal_column(f"{TestDefinition.__tablename__}.{physical}"))
+            for td in db.execute(q).scalars():
+                self._tests[td.policy_version_id].append(td)
+        tests = sorted(td.test_definition_id for tds in self._tests.values() for td in tds)
+        self._runs: dict[str, list[TestRun]] = {t: [] for t in tests}
+        if tests:
+            for r in db.execute(select(TestRun).where(
+                    TestRun.tenant_id == tenant_id, TestRun.test_definition_id.in_(tests), TestRun.record_seq <= cutoff)
+                    .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars():
+                self._runs[r.test_definition_id].append(r)
+        # Read only when some control has a policy: evaluate_control reaches the evidence after the policy only.
+        self.known = _EvidenceKnowledge(db, tenant_id, cutoff) if policies else None
+        if self.known is not None:
+            self.known.prefetch([(r, td) for tds in self._tests.values() for td in tds
+                                 for r in self._runs[td.test_definition_id]
+                                 if r.result == "PASS" and _overlap(r.window_from, r.window_to, a, b)])
+
+    def policy(self, ci: ControlImplementation) -> ControlTestPolicy | None:
+        return self._policies[ci.control_implementation_id]
+
+    def test_definitions(self, policy: ControlTestPolicy) -> list[TestDefinition]:
+        return self._tests[policy.policy_version_id]
+
+    def runs(self, td: TestDefinition) -> list[TestRun]:
+        return self._runs[td.test_definition_id]
+
+
 def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: datetime, cutoff_seq: int,
-                     persist: bool = True, emit_event: bool = False, evaluator: str | None = None) -> dict:
+                     persist: bool = True, emit_event: bool = False, evaluator: str | None = None,
+                     reads: ControlReads | None = None) -> dict:
     """``emit_event``: write the control.evaluated outbox event for a newly stored evaluation (ZA-EVT-001 §17
     "Immutable ControlEvaluation completed"), after its issue hook so the lock order stays issue-raising lock ->
     record sequence. Never written when no evaluation is stored (no state derived for the window, a preview, or an
     identical stored evaluation reused). ``evaluator``: an earlier evaluator's rules, for a reproduction only
-    (codes.EARLIER_ROLLUP_ENGINES); it stores nothing."""
+    (codes.EARLIER_ROLLUP_ENGINES); it stores nothing.
+
+    ``reads``: the records already read for a list of controls that includes this one, at this cutoff and window
+    (ControlReads, control_states_at); None reads them here. The derivation is the same either way."""
     evaluator = evaluator or codes.CONTROL_EVALUATOR_VERSION
     by_coverage = evaluator not in codes.EARLIER_ROLLUP_ENGINES.values()
     if persist and evaluator != codes.CONTROL_EVALUATOR_VERSION:
@@ -356,17 +506,23 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
     if ci.record_seq > cutoff_seq or not _in(ci.valid_from, ci.valid_to, a, b):
         return {"state": "NOT_EVALUATED", "reason_codes": ["CONTROL_NOT_IMPLEMENTED"], "tests": [],
                 "precedence_rule": "3:NOT_EVALUATED", "evaluation_id": None}
-    policy = db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == ci.tenant_id,
-                                                        ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
-                                                        ControlTestPolicy.record_seq <= cutoff_seq)
-                        .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars().first()
+    if reads is not None:
+        policy = reads.policy(ci)
+    else:
+        policy = db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == ci.tenant_id,
+                                                            ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
+                                                            ControlTestPolicy.record_seq <= cutoff_seq)
+                            .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars().first()
     if not policy:
         return {"state": "NOT_EVALUATED", "reason_codes": ["TEST_NOT_RUN"], "tests": [],
                 "precedence_rule": "3:NOT_EVALUATED", "evaluation_id": None}
     # Stored order, deliberately: test definitions have no record_seq, and any other order would change this digest for
     # multi-test policies, an engine change STA-REQ-032 reserves to an ADR (roadmap §6, B1).
-    tds = db.execute(select(TestDefinition).where(TestDefinition.tenant_id == ci.tenant_id,
-                                                  TestDefinition.policy_version_id == policy.policy_version_id)).scalars().all()
+    if reads is not None:
+        tds = reads.test_definitions(policy)
+    else:
+        tds = db.execute(select(TestDefinition).where(TestDefinition.tenant_id == ci.tenant_id,
+                                                      TestDefinition.policy_version_id == policy.policy_version_id)).scalars().all()
     problems = policy_problems(policy.aggregation_mode, policy.k_threshold, policy.automation_requirement,
                                [(td.required, td.primary) for td in tds])
     if problems:  # refused before any state is derived or an evaluation is stored (STA §16, STA-REQ-006/022)
@@ -374,13 +530,16 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
                                           control_implementation_id=ci.control_implementation_id,
                                           policy_version_id=policy.policy_version_id)
     test_rows = []
-    known = _EvidenceKnowledge(db, ci.tenant_id, cutoff_seq)
+    known = reads.known if reads is not None else _EvidenceKnowledge(db, ci.tenant_id, cutoff_seq)
     deps = {"control_implementation": ci.control_implementation_id, "policy": policy.policy_version_id, "runs": [], "evidence": []}
     for td in tds:
-        runs = db.execute(select(TestRun).where(TestRun.tenant_id == ci.tenant_id,
-                                                TestRun.test_definition_id == td.test_definition_id,
-                                                TestRun.record_seq <= cutoff_seq)
-                          .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars().all()
+        if reads is not None:
+            runs = reads.runs(td)
+        else:
+            runs = db.execute(select(TestRun).where(TestRun.tenant_id == ci.tenant_id,
+                                                    TestRun.test_definition_id == td.test_definition_id,
+                                                    TestRun.record_seq <= cutoff_seq)
+                              .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars().all()
         runs = [r for r in runs if _overlap(r.window_from, r.window_to, a, b)]
         deps["runs"] += [r.test_run_id for r in runs]
         status, reasons, ev_rows, covered, claimed = None, [], [], [], []
@@ -519,6 +678,55 @@ def control_state_at(db: Session, ci: ControlImplementation, a: datetime, b: dat
         stored = authoritative_evaluation(db, ci, policy, out["state"], out["reason_codes"], out["precedence_rule"],
                                           ensure_utc(a), ensure_utc(b), cutoff, out["dependency_digest"])
         out["evaluation_id"] = stored.evaluation_id if stored else None
+    return out
+
+
+def control_states_at(db: Session, cis: list[ControlImplementation], a: datetime, b: datetime,
+                      cutoff: int) -> list:
+    """control_state_at for every control of ``cis``, in that order, with each kind of record read once for the list
+    (ControlReads) and the stored evaluations of all derived states read in one query: the number of statements does
+    not depend on how many controls are listed (GET /controls, T4.4). Each item is exactly control_state_at's answer
+    for that control, or, where its policy cannot be evaluated, the AssuranceConfigurationError control_state_at
+    raises (returned, not raised, so the other controls are still derived). Any other error is raised, as it was
+    from the first control that met it.
+
+    All controls are derived from one read of their records, so within one list the record watermark (whether the
+    cutoff is historical), the organisation's evidence conflicts and the evidence lifecycle are read once and are the
+    same for every row; read per control, a write committed during the request could reach the later rows only."""
+    if not cis:
+        return []
+    a, b = ensure_utc(a), ensure_utc(b)
+    require_control_window(a, b)
+    out: list = [None] * len(cis)
+    groups: dict[str, list[int]] = {}
+    for i, ci in enumerate(cis):
+        groups.setdefault(ci.tenant_id, []).append(i)
+    for tenant_id, positions in groups.items():
+        reads = ControlReads(db, tenant_id, [cis[i] for i in positions], a, b, cutoff)
+        for i in positions:
+            try:
+                out[i] = evaluate_control(db, cis[i], a, b, cutoff, persist=False, reads=reads)
+            except AssuranceConfigurationError as e:
+                out[i] = e
+                continue
+            out[i]["evaluation_id"] = None
+        # The stored immutable evaluation of each derived state: authoritative_evaluation's rows (this organisation,
+        # this digest, earliest first) for all digests at once, the first that records this result named.
+        derived = [i for i in positions if isinstance(out[i], dict) and out[i].get("dependency_digest")]
+        stored: dict[str, list[ControlEvaluation]] = {}
+        if derived:
+            for e in db.execute(select(ControlEvaluation).where(
+                    ControlEvaluation.tenant_id == tenant_id,
+                    ControlEvaluation.dependency_digest.in_(sorted({out[i]["dependency_digest"] for i in derived})))
+                    .order_by(ControlEvaluation.created_at, ControlEvaluation.evaluation_id)).scalars():
+                stored.setdefault(e.dependency_digest, []).append(e)
+        for i in derived:
+            ci, res = cis[i], out[i]
+            policy = reads.policy(ci)
+            match = next((e for e in stored.get(res["dependency_digest"], ())
+                          if _records_result(e, ci, policy, res["state"], res["reason_codes"], res["precedence_rule"],
+                                             a, b, cutoff)), None)
+            res["evaluation_id"] = match.evaluation_id if match else None
     return out
 
 
@@ -704,11 +912,25 @@ def _leaf_subject_ids(db, tenant_id, subject: Subject) -> list[str]:
     return subj_ids
 
 
-def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
-    cd = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
+_READ_HERE = object()  # _resolve_impl's definition when the caller did not pass one: read by key
+
+
+def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff, *, definition=_READ_HERE,
+                  scope: list[str] | None = None):
+    """The implementation a selector CONTROL leaf of ``control_key`` resolves to for ``subject``: of the implementations
+    recorded by ``cutoff`` and held by _leaf_subject_ids(subject), in that preference order, the first valid in [a, b),
+    else the first; None if there is none. A caller resolving several keys for one subject may pass what is otherwise
+    read here for each key: ``definition``, the key's ControlDefinition or None if it has none (keys are unique), and
+    ``scope``, _leaf_subject_ids(subject). The selection is the same either way."""
+    if definition is _READ_HERE:
+        definition = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
+    cd = definition
     if not cd:
         return None
-    subj_ids = _leaf_subject_ids(db, tenant_id, subject)
+    if scope is None:
+        subj_ids = _leaf_subject_ids(db, tenant_id, subject)
+    else:
+        subj_ids = list(scope)
     impls = db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == tenant_id,
                                                            ControlImplementation.control_definition_id == cd.control_definition_id,
                                                            ControlImplementation.subject_id.in_(subj_ids),

@@ -2,16 +2,22 @@
 
 import { useId, useRef, useState } from "react";
 import { ApiError, api, useApi } from "@/lib/api";
+import { usePagedList } from "@/lib/usePagedList";
 import { singleFlight } from "@/lib/issues";
 import { codeLabel, countOf, possessive } from "@/lib/codes";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, EmptyState, ErrorBox, GuardedButton, Hash, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { A, Badge, Card, EmptyState, ErrorBox, GuardedButton, Hash, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, pagerFooter, useAction } from "@/components/ui";
 
 const TYPES = ["BUSINESS_UNIT", "REGULATED_ACTIVITY", "PRODUCT_SERVICE", "ENVIRONMENT", "AI_ASSET", "CONTRACT_THIRD_PARTY"];
 
+/* The subjects are read a page at a time (T3, lib/usePagedList.ts), by type then name, and grouped by legal entity on the
+   page shown. A subject registered here, which may sort onto any page, reads the first page again. A parent subject on
+   another page is shown by its ID, as one that cannot be named always was. */
 export default function Entities() {
   const { data: org } = useApi<any>("/org/tenant");
-  const { data, error, reload } = useApi<any[]>("/org/subjects");
+  const list = usePagedList<any>("/org/subjects");
+  const { items: data, error } = list;
+  const footer = pagerFooter(list, "Subjects");
   const [open, setOpen] = useState(false);
   // The last registration confirmed: said on the page, as the dialog closes, until the dialog is opened again.
   const [saved, setSaved] = useState<string | null>(null);
@@ -29,7 +35,7 @@ export default function Entities() {
       <PermissionNote perms={["manage_facts"]} />
       <ErrorBox error={error} />
       <LiveRegion>{saved && <div className="mb-4"><Notice tone="good">{saved}</Notice></div>}</LiveRegion>
-      <div className="space-y-4">
+      <div data-za-paged className={`space-y-4 transition-opacity duration-150 ${data && !list.onPage ? "opacity-60" : ""}`.trimEnd()} aria-busy={(!!data && !list.onPage) || undefined}>
         {!data && !error && <Card><LoadingSkeleton rows={4} /></Card>}
         {data?.length === 0 && (
           <Card><EmptyState title="No subjects registered yet"
@@ -37,7 +43,7 @@ export default function Entities() {
         )}
         {[...groups.entries()].map(([eid, subs]) => (
           <Card key={eid} title={<>{ents[eid]?.legal_name ?? eid} <span className="text-xs font-normal text-slate-500">· legal entity</span></>}
-            subtitle={ents[eid] ? `${ents[eid].country} · data held in ${ents[eid].home_cell_id} · ${countOf(subs.length, "subject")}` : countOf(subs.length, "subject")}>
+            subtitle={`${ents[eid] ? `${ents[eid].country} · data held in ${ents[eid].home_cell_id} · ` : ""}${countOf(subs.length, "subject")}${list.pager.visible ? " on this page" : ""}`}>
             <Table head={["Subject", "Type", "Within", "Status"]}>
               {subs.map((s) => (
                 <tr key={s.subject_id}>
@@ -50,9 +56,10 @@ export default function Entities() {
             </Table>
           </Card>
         ))}
+        {footer && <div className="card px-4 py-2.5 text-[12px] leading-5 text-slate-500">{footer}</div>}
       </div>
-      <NewSubject open={open} onClose={() => setOpen(false)} entities={org?.entities || []} onRefresh={reload}
-        onDone={(message) => { setOpen(false); setSaved(message); reload(); }} />
+      <NewSubject open={open} onClose={() => setOpen(false)} entities={org?.entities || []} onRefresh={list.restart}
+        onDone={(message) => { setOpen(false); setSaved(message); list.restart(); }} />
     </>
   );
 }

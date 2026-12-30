@@ -2,8 +2,10 @@
 
 import { useId, useState } from "react";
 import { api, useApi } from "@/lib/api";
+import { usePagedList } from "@/lib/usePagedList";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Modal, PageHeader, PermissionNote, ReasonList, Table, TabPanel, Tabs, useAction, useToast } from "@/components/ui";
+import { tabCountsChanged } from "@/lib/tabCounts";
+import { A, Badge, Card, ErrorBox, Modal, PageHeader, PermissionNote, ReasonList, Table, TabPanel, Tabs, pagerFooter, useAction, useToast } from "@/components/ui";
 
 const DISPOSITIONS = ["SOURCE_DEFECT", "CONNECTOR_DEFECT", "CONFIG_SCOPE", "MAPPING_DEFECT", "ACCEPTED_LIMITATION", "FALSE_POSITIVE"];
 
@@ -25,8 +27,10 @@ export function IpeChecks() {
   );
 }
 
+/* Read a page at a time, newest first (T3, lib/usePagedList.ts); a disposition re-reads the page on screen. */
 function Anomalies() {
-  const { data, error, reload } = useApi<any[]>("/ipe/anomalies");
+  const list = usePagedList<any>("/ipe/anomalies");
+  const { items: data, error, reload } = list;
   const [sel, setSel] = useState<any>(null);
   const [code, setCode] = useState(DISPOSITIONS[0]);
   const [why, setWhy] = useState("");
@@ -35,9 +39,9 @@ function Anomalies() {
   const toast = useToast();
   const perm = useCan();
   return (
-    <Card subtitle="A disposition is a governed record. It never edits the original check result.">
+    <Card subtitle="A disposition is a governed record. It never edits the original check result." footer={pagerFooter(list, "IPE anomalies")}>
       <ErrorBox error={error} />
-      <Table head={["Check", "Class", "Dimension", "Affected", "Severity", "Disposition", ""]} empty={data?.length === 0} loading={!data && !error}
+      <Table head={["Check", "Class", "Dimension", "Affected", "Severity", "Disposition", ""]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
         emptyTitle="No IPE anomalies" emptyDescription="Anomalies appear here when an IPE check on a source run fails.">
         {data?.map((x) => (
           <tr key={x.anomaly_id}>
@@ -54,7 +58,7 @@ function Anomalies() {
         <label className="label" htmlFor={`${fid}-code`}>Code</label><select id={`${fid}-code`} className="input mb-3" value={code} onChange={(e) => setCode(e.target.value)}>{DISPOSITIONS.map((d) => <option key={d}>{d}</option>)}</select>
         <label className="label" htmlFor={`${fid}-why`}>Rationale (required)</label><textarea id={`${fid}-why`} required className="input" rows={3} value={why} onChange={(e) => setWhy(e.target.value)} />
         <div className="mt-4 flex justify-end gap-2"><button className="btn-ghost" disabled={a.busy} onClick={() => setSel(null)}>Cancel</button><button className="btn-primary" disabled={!why.trim() || a.busy} onClick={() => a.run(async () => {
-          await api(`/ipe/anomalies/${sel.anomaly_id}/dispositions`, { method: "POST", json: { disposition_code: code, rationale: why.trim() } }); setSel(null); toast(`Disposition ${code} recorded.`, "good"); reload();
+          await api(`/ipe/anomalies/${sel.anomaly_id}/dispositions`, { method: "POST", json: { disposition_code: code, rationale: why.trim() } }); setSel(null); toast(`Disposition ${code} recorded.`, "good"); reload(); tabCountsChanged();
         })}>{a.busy ? "Recording…" : "Record disposition"}</button></div>
       </Modal>
     </Card>

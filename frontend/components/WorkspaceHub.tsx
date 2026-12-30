@@ -6,8 +6,10 @@ import { useEffect, useRef, type ComponentType } from "react";
 import { Lock } from "lucide-react";
 import { personaOf, useAuth } from "@/lib/actor";
 import { roleLabels, rolesSubject, toYourRoles } from "@/lib/roles";
+import type { TabCount } from "@/lib/tabCounts";
+import { useHubTabCounts } from "@/lib/useTabCounts";
 import { offeredTabs, openableScreens, orgEntry, orgTabOf, tabHref, type OrgNavItem, type OrgTab } from "./nav";
-import { EmptyState, PageHeader, PageSection, TAB_CLASS } from "./ui";
+import { EmptyState, PageHeader, PageSection, TAB_CLASS, TabCountPill } from "./ui";
 
 /* A consolidated organisation page (components/nav.ts, an organisation sidebar entry with `tabs`): one heading, a row of
    tabs, and the selected tab's screen. Each tab is an existing screen component, unchanged, so its reads, actions,
@@ -16,13 +18,17 @@ import { EmptyState, PageHeader, PageSection, TAB_CLASS } from "./ui";
    The selected tab lives in the address (`?tab=<id>`; none = the first tab offered), so refresh, direct links and the
    browser's back and forward buttons all work, and the tabs are links. A tab is offered only when its screen's
    permissions (lib/screen-access.json) would be served; a tab named in the address that is not offered is reported,
-   not loaded, so opening the page never records a refusal. The backend still authorises every request. */
+   not loaded, so opening the page never records a refusal. The backend still authorises every request.
+
+   Tabs with a count (T2, lib/tabCounts.ts HUB_TAB_COUNTS) show it beside their name, from one read when the page opens
+   (the page stays mounted while its tab changes, so changing tab reads nothing). */
 export function WorkspaceHub({ href, panels }: { href: string; panels: Record<string, ComponentType> }) {
   const { me } = useAuth();
   const params = useSearchParams();
   const item = orgEntry(href);
+  const offered = item?.tabs ? offeredTabs(item, openableScreens(personaOf(me), me?.permissions)) : [];
+  const counts = useHubTabCounts(href, offered.map((t) => t.id));
   if (!item?.tabs) return null;
-  const offered = offeredTabs(item, openableScreens(personaOf(me), me?.permissions));
   const named = item.tabs.find((t) => t.id === params.get("tab"));
   const tab = named ?? offered[0];
   const open = !!tab && offered.includes(tab);
@@ -33,7 +39,7 @@ export function WorkspaceHub({ href, panels }: { href: string; panels: Record<st
   return (
     <>
       <PageHeader title={item.label} documentTitle={open ? `${tab.label} · ${item.label}` : item.label} />
-      {offered.length > 0 && <HubTabs item={item} tabs={offered} current={open ? tab : undefined} />}
+      {offered.length > 0 && <HubTabs item={item} tabs={offered} current={open ? tab : undefined} counts={counts} />}
       {Panel ? (
         <div className="za-fade-in" key={tab.id}><PageSection label={tab.label}><Panel /></PageSection></div>
       ) : (
@@ -48,8 +54,8 @@ export function WorkspaceHub({ href, panels }: { href: string; panels: Record<st
 }
 
 /** The consolidated page's tabs: links in a row that scrolls sideways on narrow screens (never the page), with the
- *  open tab marked by an underline and aria-current. */
-function HubTabs({ item, tabs, current }: { item: OrgNavItem; tabs: OrgTab[]; current?: OrgTab }) {
+ *  open tab marked by an underline and aria-current, and a tab's count, when it has one, after its name. */
+function HubTabs({ item, tabs, current, counts }: { item: OrgNavItem; tabs: OrgTab[]; current?: OrgTab; counts: Record<string, TabCount | undefined> }) {
   const list = useRef<HTMLUListElement>(null);
   // Keep the open tab in view where the row scrolls, without scrolling the page.
   useEffect(() => {
@@ -65,7 +71,7 @@ function HubTabs({ item, tabs, current }: { item: OrgNavItem; tabs: OrgTab[]; cu
           return (
             <li key={t.id} className="shrink-0">
               <Link href={tabHref(item, t, tabs)} scroll={false} aria-current={on ? "page" : undefined} className={TAB_CLASS(on, false)}>
-                {t.label}
+                {t.label}<TabCountPill count={counts[t.id]} on={on} />
               </Link>
             </li>
           );

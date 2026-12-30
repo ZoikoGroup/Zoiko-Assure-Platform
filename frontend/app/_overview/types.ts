@@ -1,6 +1,6 @@
 /* Organisation Overview: the response shapes it reads and the small pure helpers its sections share.
-   Each type lists only the fields the Overview uses, as the named backend handler returns them. Nothing here computes
-   a figure the backend does not record, and nothing here is demonstration data. */
+   Each type lists the fields the Overview uses, as the named backend handler returns them. Nothing here computes a
+   figure the backend does not record, and nothing here is demonstration data. */
 
 import type { ApiError } from "@/lib/api";
 
@@ -8,24 +8,90 @@ import type { ApiError } from "@/lib/api";
 
 export type AssuranceState = "PROVEN" | "NOT_PROVEN" | "FAILING" | "REQUIRES_REVIEW" | "NOT_CURRENT" | "NO_SNAPSHOT" | "PERIOD_AMBIGUOUS";
 
-/** One of the organisation's eight latest outbox events (GET /dashboard `recent_events`). Events record no actor. */
+/** One of the organisation's eight latest outbox events (`recent_events`). Events record no actor. */
 export type RecentEvent = { event_type: string; aggregate_type: string; aggregate_id: string; record_seq: number; at: string };
 
-/** GET /dashboard (backend/app/routers/dashboard.py; read or audit_read). */
-export type Dashboard = {
-  as_of: { cell_id: string; record_seq: number; valid_at: string };
-  denominator_rule: string;
-  /** Adopted obligations by current assurance, of the period containing `as_of.valid_at`. NO_SNAPSHOT: no snapshot of such
-   *  a period; NOT_CURRENT: newer records have overtaken it; PERIOD_AMBIGUOUS: several different periods contain it. */
-  assurance_totals: Record<AssuranceState, number>;
-  by_entity: { entity_id: string; legal_name: string; country: string; home_cell_id: string; denominator: number }[];
-  determinations: { PROPOSED: number; IN_REVIEW: number; ADOPTED: number; REJECTED: number; needs_review: number };
-  open_fact_requests: number;
-  obligation_occurrences: { unfulfilled: number; overdue: number; rule: string };
-  evidence_conditions: Record<string, number>;
-  open_issues: { total: number; by_severity: Record<string, number> };
+/** A stored control evaluation, as GET /dashboard/summary and GET /controls report it (engines/control_status.view). */
+export type EvaluationView = {
+  evaluation_id: string; state: string; reason_codes: string[]; window_from: string; window_to: string;
+  record_cutoff_seq: number; created_at: string;
+};
+
+/** Whose decision a pending approval waits on, as the decision routes decide it: DECIDE, the viewer may decide it now;
+ *  AWAITING_ANOTHER_APPROVER, the viewer requested it (a requester cannot approve their own exception);
+ *  AWAITING_APPROVER, the viewer's roles do not decide it. */
+export type YourAction = "DECIDE" | "AWAITING_ANOTHER_APPROVER" | "AWAITING_APPROVER";
+
+export type SummaryControl = {
+  control_implementation_id: string; key: string | null; title: string | null; subject: string | null;
+  state: string; reason_codes: string[]; latest_evaluation: EvaluationView | null;
+};
+export type SummaryOccurrence = {
+  occurrence_id: string; obligation_lineage_id: string; window_from: string; due_at: string; disputed: boolean;
+  key: string | null; title: string | null; subject: string | null; phase: "OVERDUE" | "DUE";
+};
+export type SummaryException = {
+  exception_id: string; target_type: string; target_id: string; reason: string; requested_by: string | null;
+  valid_from: string; valid_to: string; requested_by_you: boolean; your_action: YourAction;
+};
+export type SummaryCompensation = {
+  compensation_id: string; obligation_lineage_id: string; primary_control_key: string; equivalence_rationale: string;
+  valid_from: string; valid_to: string | null; proposed_by: string | null; proposed_by_you: boolean;
+  your_action: "DECIDE" | "AWAITING_APPROVER";
+};
+export type SummaryIssue = {
+  issue_id: string; title: string; issue_type: string; severity: string; priority: string; state: string;
+  due_at: string | null; created_at: string;
+};
+export type SummaryFactRequest = {
+  request_id: string; owner_role: string; due_at: string; status: string; created_at: string;
+  fact_key: string | null; fact_label: string | null; subject: string | null;
+};
+export type SummaryAnomaly = { anomaly_id: string; anomaly_class: string; severity: string; created_at: string };
+
+/** GET /dashboard/summary (backend/app/routers/dashboard.py; read or audit_read): every figure the Overview shows,
+ *  counted by the database, with the most urgent records of each kind (at most `item_limit` each). Each of the five
+ *  approved definitions carries the rule it counts by (`rule`). */
+export type Summary = {
+  as_of: { cell_id: string; record_seq: number; valid_at: string; perspective: string };
+  item_limit: number;
+  /** Approved rule 4: PROPOSED, IN_REVIEW and flagged ADOPTED determinations an attestation can rest on now. */
+  decisions: {
+    awaiting_attestation: number; proposed: number; in_review: number; flagged_for_review: number;
+    not_eligible: { total: number; newer_evaluation: number; uncertain_outcome: number }; rule: string;
+  };
+  /** Approved rule 3: the latest valid control evaluation, not a 24-hour window. */
+  controls: {
+    in_force: number; not_in_force: number; needs_action: number; by_state: Record<string, number>;
+    missing_evidence: number; rule: string; items: SummaryControl[];
+  };
+  /** Approved rule 1: missing, stale and invalid current evidence; superseded evidence excluded. */
+  evidence: { gaps: number; missing: number; stale: number; invalid: number; superseded_excluded: number; rule: string };
+  /** Approved rule 2: outstanding occurrences split into overdue, due and upcoming; items list overdue and due only. */
+  obligation_occurrences: { outstanding: number; overdue: number; due: number; upcoming: number; rule: string; items: SummaryOccurrence[] };
+  /** Approved rule 5: every pending exception and compensation, the viewer's own included, and whose decision each is. */
+  approvals: {
+    pending: number; awaiting_your_decision: number; awaiting_others: number;
+    exceptions: { pending: number; awaiting_your_decision: number; requested_by_you: number; awaiting_others: number; items: SummaryException[] };
+    compensations: { pending: number; awaiting_your_decision: number; proposed_by_you: number; awaiting_others: number; items: SummaryCompensation[] };
+    rule: string;
+  };
+  issues: { open: number; overdue: number; by_severity: Record<string, number>; items: SummaryIssue[] };
+  /** `items` is null for a role not served the fact-request list (GET /fact-requests needs `read`). */
+  fact_requests: { open: number; overdue: number; items: SummaryFactRequest[] | null };
+  ipe_anomalies: { undecided: number; by_severity: Record<string, number>; items: SummaryAnomaly[] };
+  /** Adopted obligations by current assurance, of the period containing `as_of.valid_at`, by the rules GET /obligations
+   *  uses. NO_SNAPSHOT: no snapshot of such a period; NOT_CURRENT: newer records have overtaken it; PERIOD_AMBIGUOUS:
+   *  several different periods contain it. `snapshot_periods`: the periods containing today that have a snapshot. */
+  assurance: {
+    totals: Record<AssuranceState, number>; adopted: number; denominator_rule: string;
+    snapshot_periods: {
+      adopted: number; covered: number; distinct: { period_from: string; period_to: string; obligations: number }[];
+      earliest: string | null; latest: string | null;
+    };
+  };
+  entities: { entity_id: string; legal_name: string; country: string; home_cell_id: string }[];
   test_runs_by_month: { month: string; PASS: number; FAIL: number; OTHER: number }[];
-  obligations: { lineage_id: string; lifecycle: string; status: string; state: string | null; not_current_because?: string | null; period: [string, string] | null }[];
   recent_events: RecentEvent[];
   language_note: string;
 };
@@ -38,57 +104,16 @@ export type OrgRecord = {
   cells: { cell_id: string; region: string }[];
 };
 
-/** GET /controls (backend/app/routers/assurance.py; read or audit_read). `current_state` is a 24-hour convenience view;
- *  its `state` is null when the control's configuration cannot be evaluated (shown as an error, never as a state). */
-export type ControlRow = {
-  control_implementation_id: string;
-  method: string;
-  subject: string;
-  definition?: { title?: string | null } | null;
-  current_state: { state: string | null; configuration_error?: unknown };
-};
-
-/** GET /ipe/anomalies (backend/app/routers/integration.py; read or audit_read). */
-export type AnomalyRow = { anomaly_id: string; anomaly_class: string; severity: string; disposition_code: string | null; created_at: string };
-
-/** GET /issues (backend/app/routers/assurance.py; read or audit_read). */
-export type IssueRow = {
-  issue_id: string; title: string; issue_type: string; severity: string; priority: string; state: string;
-  due_at: string | null; created_at: string;
-};
-
-/** GET /exceptions (backend/app/routers/assurance.py; read or audit_read). */
-export type ExceptionRow = {
-  exception_id: string; target_type: string; target_id: string; reason: string; state: string; valid_from: string; valid_to: string;
-  requested_by?: string | null;
-};
-
-/** GET /compensations (backend/app/routers/assurance.py; read or audit_read). */
-export type CompensationRow = {
-  compensation_id: string; obligation_lineage_id: string; primary_control_key: string; equivalence_rationale: string;
-  status: string; valid_from: string; valid_to: string | null;
-};
-
-/** GET /fact-requests (backend/app/routers/applicability.py; read only). */
-export type FactRequestRow = {
-  request_id: string; fact_label: string; subject: string; owner_role: string; due_at: string; status: string; created_at: string;
-};
-
 /* ------------------------------------------------------------------------------------------------ reads */
 
 /** One read the Overview makes, as useApi reports it, and whether it was made at all: a read this person's roles are
  *  not served is never made, because every refusal is an audit record. */
 export type Read<T> = { requested: boolean; data: T | null; error: ApiError | null; reload: () => void };
 
+/** The Overview's two reads: the summary behind every figure, and the organisation record (for `read` holders). */
 export type Reads = {
-  dash: Read<Dashboard>;
+  summary: Read<Summary>;
   org: Read<OrgRecord>;
-  controls: Read<ControlRow[]>;
-  anomalies: Read<AnomalyRow[]>;
-  issues: Read<IssueRow[]>;
-  exceptions: Read<ExceptionRow[]>;
-  compensations: Read<CompensationRow[]>;
-  facts: Read<FactRequestRow[]>;
 };
 
 export const toRead = <T,>(requested: boolean, r: { data: T | null; error: ApiError | null; reload: () => void }): Read<T> =>
@@ -103,57 +128,20 @@ export function stateOf(r: Read<unknown>): ReadState {
   return r.data === null ? "loading" : "ready";
 }
 
-/* ------------------------------------------------------------------------------------------------ open records */
-
-// Open as GET /dashboard counts them (backend/app/routers/dashboard.py `_open_issues`, `_open_fact_requests`).
-const CLOSED_ISSUE = ["CLOSED", "CANCELLED"];
-const OPEN_FACT_REQUEST = ["OPEN", "IN_PROGRESS"];
-
-/** The organisation's open and pending records. A list is undefined while it is not (or cannot be) read, so a missing
- *  list is never mistaken for an empty one. */
-export function openRecords(r: Reads) {
-  return {
-    controlsOff: r.controls.data?.filter((c) => c.current_state.state !== "OPERATING"),
-    anomalies: r.anomalies.data?.filter((a) => !a.disposition_code),
-    issues: r.issues.data?.filter((i) => !CLOSED_ISSUE.includes(i.state)),
-    exceptions: r.exceptions.data?.filter((x) => x.state === "PENDING_APPROVAL"),
-    compensations: r.compensations.data?.filter((c) => c.status === "PENDING_APPROVAL"),
-    facts: r.facts.data?.filter((f) => OPEN_FACT_REQUEST.includes(f.status)),
-  };
-}
-export type Open = ReturnType<typeof openRecords>;
-
-/** The organisation's legal entities: the organisation record's when it is read, otherwise the dashboard's (the same
+/** The organisation's legal entities: the organisation record's when it is read, otherwise the summary's (the same
  *  entities either way). Undefined while neither is read. */
-export const entitiesOf = (r: Reads) => r.org.data?.entities ?? r.dash.data?.by_entity;
+export const entitiesOf = (r: Reads) => r.org.data?.entities ?? r.summary.data?.entities;
 /** The jurisdictions (entity countries) those entities are registered in, once each. */
 export const countriesOf = (entities?: { country: string }[]) => (entities ? [...new Set(entities.map((e) => e.country))].sort() : []);
-
-/** Evidence conditions other than CURRENT, with records in them. Erasure is a governed act, not a gap. */
-export const evidenceGaps = (d: Dashboard) =>
-  Object.entries(d.evidence_conditions).filter(([k, v]) => v > 0 && k !== "CURRENT" && k !== "ERASED");
-
-/** The periods containing today that the adopted obligations have a snapshot of (GET /dashboard `obligations`). Assure keeps
- *  a period per obligation snapshot; there is no organisation-wide reporting period. */
-export function snapshotPeriods(d: Dashboard) {
-  const adopted = d.obligations.filter((o) => o.lifecycle === "ADOPTED");
-  const periods = adopted.flatMap((o) => (o.period ? [o.period] : []));
-  const distinct = [...new Map(periods.map((p) => [`${p[0]}|${p[1]}`, p])).values()];
-  const earliest = periods.reduce<string | null>((a, p) => (a === null || Date.parse(p[0]) < Date.parse(a) ? p[0] : a), null);
-  const latest = periods.reduce<string | null>((a, p) => (a === null || Date.parse(p[1]) > Date.parse(a) ? p[1] : a), null);
-  return { adopted: adopted.length, covered: periods.length, distinct, earliest, latest };
-}
 
 /* ------------------------------------------------------------------------------------------------ wording */
 
 export const holds = (perms: readonly string[], mine?: readonly string[]) => perms.some((p) => !!mine?.includes(p));
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 export const list = (pairs: [string, number][]) => pairs.map(([k, v]) => `${v} ${k}`).join(" · ");
-export const tally = (codes: string[]): [string, number][] =>
-  Object.entries(codes.reduce((m: Record<string, number>, c) => ({ ...m, [c]: (m[c] ?? 0) + 1 }), {}));
+/** The pairs with a count, as `list` words them; "" when none has one. */
+export const listSome = (pairs: [string, number][]) => list(pairs.filter(([, v]) => v > 0));
 export const utcTime = (v: string) => { const t = new Date(v); return isNaN(t.getTime()) ? v : t.toISOString().slice(11, 16); };
-/** "a", "a and b", "a, b and c". */
-export const joinWords = (words: string[]) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`);
 export const sentence = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 export const isPast = (iso: string | null | undefined, now: number) => {
   if (!iso) return false;

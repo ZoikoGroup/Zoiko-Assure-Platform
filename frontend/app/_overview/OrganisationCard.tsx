@@ -5,22 +5,22 @@ import Link from "next/link";
 import type { Me } from "@/lib/actor";
 import { fmtDate, fmtRange } from "@/lib/format";
 import { Badge, KV } from "@/components/ui";
-import { LINK, PANEL, PANEL_TITLE, codeWords, countriesOf, entitiesOf, plural, sentence, snapshotPeriods, stateOf, type Reads } from "./types";
+import { LINK, PANEL, PANEL_TITLE, codeWords, countriesOf, entitiesOf, plural, sentence, stateOf, type Reads } from "./types";
 
 /* A. Organisation information. The organisation record (GET /org/tenant: status, contracting region, isolation tier,
    registration date) is read only for the roles it is served to; everyone who sees the Overview gets the name and
-   identifier from their own session and the legal entities from GET /dashboard. Assure keeps an assurance period per
-   obligation snapshot, so the period shown is the one containing today that they cover, never an organisation-wide claim. */
+   identifier from their own session and the legal entities from GET /dashboard/summary. Assure keeps an assurance
+   period per obligation snapshot, so the period shown is the one containing today that the snapshots cover (the
+   summary's `assurance.snapshot_periods`), never an organisation-wide claim. */
 
 const pending = <span role="status" aria-label="Loading" className="skeleton inline-block h-3.5 w-24 align-middle" />;
 const muted = (text: string) => <span className="text-slate-500">{text}</span>;
 
 export function OrganisationCard({ r, me, opens }: { r: Reads; me: Me | null; opens: (href: string) => boolean }) {
   const org = stateOf(r.org);
-  const dash = stateOf(r.dash);
+  const dash = stateOf(r.summary);
   const t = r.org.data?.tenant;
-  const d = r.dash.data;
-  // The same legal entities either way: the organisation record's when it is read, otherwise the dashboard's.
+  // The same legal entities either way: the organisation record's when it is read, otherwise the summary's.
   const entities = entitiesOf(r);
   const regions = new Map((r.org.data?.cells ?? []).map((c) => [c.cell_id, c.region]));
   const countries = countriesOf(entities);
@@ -28,7 +28,7 @@ export function OrganisationCard({ r, me, opens }: { r: Reads; me: Me | null; op
   const entityWait = org === "loading" || (dash === "loading" && !r.org.data);
   const fromEntities = (v: ReactNode) => (entities ? v : entityWait ? pending : muted("Unavailable"));
   const fromRecord = (v: () => ReactNode) => (t ? v() : pending);
-  const p = d ? snapshotPeriods(d) : null;
+  const p = r.summary.data?.assurance.snapshot_periods ?? null;
 
   const items: [ReactNode, ReactNode][] = [
     ["Organisation ID", <span key="id" className="mono select-all break-all">{t?.tenant_id ?? me?.tenant_id ?? "—"}</span>],
@@ -49,7 +49,7 @@ export function OrganisationCard({ r, me, opens }: { r: Reads; me: Me | null; op
       : p.covered === 0 ? "No snapshot of a period containing today"
       : (
         <span title="The period containing today that each adopted obligation has an assurance snapshot of. Periods are kept per obligation; there is no organisation-wide reporting period.">
-          {p.distinct.length === 1 ? fmtRange(p.distinct[0]) : `${fmtDate(p.earliest)} → ${fmtDate(p.latest)}`}
+          {p.distinct.length === 1 ? fmtRange([p.distinct[0].period_from, p.distinct[0].period_to]) : `${fmtDate(p.earliest)} → ${fmtDate(p.latest)}`}
           <span className="block text-[12px] text-slate-500">
             {p.distinct.length > 1 ? `${p.distinct.length} different periods · ` : ""}{p.covered} of {plural(p.adopted, "obligation")}
           </span>

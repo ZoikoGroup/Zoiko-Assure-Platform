@@ -8,9 +8,14 @@ import { codeLabel } from "@/lib/codes";
 import { MissingFacts } from "@/components/Trace";
 
 const OUTCOMES = ["APPLIES", "DOES_NOT_APPLY", "UNCERTAIN"];
+/* GET /applicability/evaluations returns the newest 200 evaluations at most (backend routers/applicability.py
+   list_evaluations, .limit(200)). A full list is therefore said to be the newest 200, never a total (T2, assessment
+   item 3); the approved T2 scope gives this tab no server count. The list reads summary rows (view=summary, T4.5):
+   every column below is in them; an evaluation's trace and inputs open on its own page. */
+export const EVALUATIONS_LISTED = 200;
 
 export function ApplicabilityTrace() {
-  const evals = useApi<any[]>("/applicability/evaluations");
+  const evals = useApi<any[]>("/applicability/evaluations?view=summary");
   const retrievedAt = useRetrievedAt(evals);
   const [subject, setSubject] = useState("");
   const [obligation, setObligation] = useState("");
@@ -20,6 +25,7 @@ export function ApplicabilityTrace() {
   const obligations = [...new Set(all.map((e) => e.obligation_definition.key))].sort();
   const rows = all.filter((e) => (!subject || e.subject.display_name === subject)
     && (!obligation || e.obligation_definition.key === obligation) && (!outcome || e.outcome === outcome));
+  const capped = all.length >= EVALUATIONS_LISTED;
 
   return (
     <>
@@ -27,7 +33,8 @@ export function ApplicabilityTrace() {
         subtitle="Every applicability evaluation and the inputs it used."
         help="Each evaluation is an immutable record bound to a frozen input bundle, rule version and record cutoff. Open one to see each predicate, the exact fact revision it used, and the tri-valued result." />
       <ErrorBox error={evals.error} />
-      <ListCard title="Evaluations" shown={rows.length} total={evals.data ? all.length : undefined}
+      <ListCard title={capped ? "Newest evaluations" : "Evaluations"} shown={rows.length} total={evals.data ? all.length : undefined}
+        subtitle={capped ? `Only the newest ${EVALUATIONS_LISTED} evaluations are listed, so this is not the total recorded. Filters apply to these ${EVALUATIONS_LISTED}.` : undefined}
         toolbar={<>
           <ToolbarSelect label="Filter by subject" className="sm:w-44" value={subject} onChange={(e) => setSubject(e.target.value)}>
             <option value="">All subjects</option>{subjects.map((s) => <option key={s} value={s}>{s}</option>)}

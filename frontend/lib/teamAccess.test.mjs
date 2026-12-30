@@ -362,14 +362,25 @@ test("account refusals are said plainly, and the messages matched are the server
 });
 
 /* ------------------------------------------------------------------ more of the page's wiring */
-test("the directory filters account status on the rows the server returns, and sends no status parameter", () => {
-  assert.deepEqual([...PAGE.matchAll(/qs\.set\("([a-z_]+)"/g)].map((m) => m[1]), ["q", "actor_type", "role"]);
+test("the directory sends the account status filter to the server, which reads no status as active as the screen did (T3)", () => {
+  // The directory is read a page at a time, so the status is filtered and counted by the server, not on the rows of a page.
+  assert.deepEqual([...PAGE.matchAll(/qs\.set\("([a-z_]+)"/g)].map((m) => m[1]), ["q", "actor_type", "role", "status"]);
   const actors = CORE.slice(CORE.indexOf("def actors("), CORE.indexOf("def me("));
   assert.match(actors, /^def actors\(actor_type: PRINCIPAL_TYPES \| None = None,/);
-  assert.doesNotMatch(actors, /status:/);  // GET /actors takes no status filter
+  // GET /actors takes exactly the statuses the filter offers (any other value is refused with 422).
+  assert.match(actors, /^\s+status: Literal\["ACTIVE", "DEACTIVATED"\] \| None = None,$/m);
+  const offered = [...PAGE.match(/^const ACCOUNT_STATUSES = \[(.*)\];$/m)[1].matchAll(/value: "(\w*)"/g)].map((m) => m[1]);
+  assert.deepEqual(offered, ["", "ACTIVE", "DEACTIVATED"]);
+  // An account with no status recorded is ACTIVE, on the server as in the screen's own rule (filterByStatus).
+  assert.match(MODELS, /^ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED = "ACTIVE", "DEACTIVATED"$/m);
+  assert.match(actors, /if status == ACCOUNT_ACTIVE:\n\s+query = query\.where\(or_\(Actor\.status == ACCOUNT_ACTIVE, Actor\.status\.is_\(None\)\)\)\n\s+elif status:\n\s+query = query\.where\(Actor\.status == status\)/);
+  assert.deepEqual(filterByStatus([{ actor_id: "n" }, { actor_id: "d", status: "DEACTIVATED" }], "ACTIVE").map((r) => r.actor_id), ["n"]);
   assert.match(actors, /d = to_dict\(a\)/);  // each row is the whole org_actor row, status included
   assert.match(MODELS, /status: Mapped\[str\] = mapped_column\(String\(16\), default=ACCOUNT_ACTIVE, server_default=ACCOUNT_ACTIVE\)/);
-  assert.match(PAGE, /const rows = data \? filterByStatus\(data, status\) : undefined/);
+  // The rows shown are the server's page as answered: no second filter over them, and the count is the server's total.
+  assert.doesNotMatch(PAGE, /filterByStatus\(/);
+  assert.match(PAGE, /const list = usePagedList<DirectoryRow>\(`\/actors\$\{query \? `\?\$\{query\}` : ""\}`\);\n\s+const \{ items: rows, error, loading, reload \} = list;/);
+  assert.match(PAGE, /\{filtered && list\.total !== undefined && <p className="mt-2 text-\[12px\] text-slate-500">\{list\.total\} matching/);
   // the status cell positions the badge's screen-reader label, so it cannot widen the page past a 320px screen
   assert.match(PAGE, /<td className="td relative"><AccountStatusBadge status=\{a\.status\} size="sm" \/><\/td>/);
 });

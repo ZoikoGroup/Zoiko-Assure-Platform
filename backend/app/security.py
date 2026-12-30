@@ -372,7 +372,8 @@ MFA_SETUP_ROUTES = frozenset({
 
 def get_ctx(request: Request, authorization: str | None = Header(default=None),
             x_actor_id: str | None = Header(default=None), db: Session = Depends(get_db)) -> Ctx:
-    from .auth import active_key_count, bearer, mfa_required, resolve_token, tenant_active, tenant_status
+    from .auth import (ACTIVE_STATUSES, active_key_count, bearer, mfa_required, resolve_token_with_status,
+                       tenant_status)
     from .models import ORG_PENDING_REVIEW
     tok = bearer(authorization)
     if not tok and not (x_actor_id and DEV_HEADER):
@@ -382,20 +383,25 @@ def get_ctx(request: Request, authorization: str | None = Header(default=None),
     # runs without it, under the principal's own tenant, actor and session.
     with capability(db, "auth"):
         sess = None
+        # The organisation's status is read once per request (T4.3; it was read three times): by resolve_token_with_status
+        # for a session token, which also refuses sessions of a suspended or rejected organisation, or here for the
+        # identity header. Either way it is read in this transaction under this principal's own context, just stamped,
+        # and both decisions below are made from that one read. Nothing is kept for another request.
         if tok:
-            actor, sess = resolve_token(db, tok)  # also refuses sessions of a suspended organisation
+            actor, sess, org_status = resolve_token_with_status(db, tok)
             db.info["revalidate_session"] = True  # this request's writes commit only while its session is live
         else:
             actor = db.get(Actor, x_actor_id)
             if actor is None or actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: a deactivated account is refused
                 raise HTTPException(401, "Unknown actor")
             set_principal(db, actor.tenant_id, actor.actor_id)  # PostgreSQL RLS: this request sees only its tenant
+            org_status = tenant_status(db, actor)
         # A self-registered organisation awaiting review (app/registration.py) reaches no route that needs a principal,
         # reads included, whatever roles its people hold: they may only sign in, see their session and its review
         # status (GET /auth/session), change their password and sign out, which do not come through here.
-        if tenant_status(db, actor) == ORG_PENDING_REVIEW:
+        if org_status == ORG_PENDING_REVIEW:
             raise HTTPException(403, ORGANISATION_PENDING_REVIEW)
-        if not tenant_active(db, actor):
+        if org_status not in ACTIVE_STATUSES:  # auth.tenant_active, on this read
             raise HTTPException(403, "This organisation is suspended; access is disabled.")
         if tok:
             cred = db.get(AuthCredential, actor.actor_id)
