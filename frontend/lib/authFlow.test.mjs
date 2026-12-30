@@ -113,7 +113,19 @@ test("a signed-in person whose organisation awaits review sees only its status p
   // The status the redirect relies on is the one the backend reports, and the backend refuses every guarded route
   // while it lasts (app/security.py get_ctx); the browser rules are only the route, not the restriction.
   assert.match(AUTH_PY, /d\["tenant_status"\] = t\.status if t else None/);
-  assert.match(SECURITY_PY, /if tenant_status\(db, actor\) == ORG_PENDING_REVIEW:\n\s+raise HTTPException\(403, ORGANISATION_PENDING_REVIEW\)/);
+  // What is checked is the refusal, not how the status is read or what it is called: the backend's own tests prove its
+  // answers with real requests (backend/tests/test_tenant_status_read_once.py, test_self_registration.py).
+  const getCtx = (SECURITY_PY.match(/^def get_ctx\([\s\S]*?(?=^\S)/m)?.[0] ?? "").replace(/\s*#.*$/gm, "");  // without comments
+  const refusal = getCtx.match(/^( +)if (.+) == ORG_PENDING_REVIEW:\n +raise HTTPException\(403, ORGANISATION_PENDING_REVIEW\)$/m);
+  assert.ok(refusal, "get_ctx refuses an organisation under review: 403 ORGANISATION_PENDING_REVIEW");
+  const [, indent, status] = refusal;
+  const before = getCtx.slice(0, refusal.index);
+  assert.doesNotMatch(before, /^ +return\b/m, "nobody is let through before the refusal");
+  assert.match(before.split("\n").findLast((l) => l.trim() && l.search(/\S/) < indent.length), /^(?:def| {4}with) /,
+    "the refusal is under no other condition, so it applies however the person signed in");
+  // Compared is the organisation's status: read in the condition itself, or into a name that is never given anything else.
+  const values = /^\w+$/.test(status) ? [...before.matchAll(new RegExp(`\\b${status}(?:, \\w+)* = (.+)$`, "gm"))].map((m) => m[1]) : [status];
+  assert.ok(values.length && values.every((v) => /^\w*status\w*\(/.test(v)), `the organisation's status is what is compared: ${values}`);
   assert.match(read("./actor.tsx"), /reviewRedirect\(path, isPendingReview\(me\)\)/);
   assert.match(read("./redirect.ts"), /if \(isPendingReview\(me\)\) return APPROVAL_STATUS_PATH;/);
   assert.match(read("../components/auth/hooks.ts"), /return signInDestination\(me, next, window\.location\.origin,/);

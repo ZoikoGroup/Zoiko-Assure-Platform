@@ -1,8 +1,8 @@
 # Zoiko Assure CI. Documented in docs/ci-cd.md.
 #
 #   frontend          npm ci -> tsc --noEmit -> Team & Access unit tests -> next build  (public NEXT_PUBLIC_* config only)
-#   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL)
-#   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite
+#   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL), in four parts at once
+#   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite, in four parts at once
 #   security          repository hygiene (secrets / private runtime files) + npm and Python advisories (report only)
 #   docker            build both images -> run the Compose stack on a database of its own -> remove it (nothing is pushed)
 #   restore           back up a disposable installation -> restore it on a second PostgreSQL 17 -> verify and use it
@@ -81,6 +81,7 @@ jobs:
           --summary-json "$RUNNER_TEMP/frontend-tests/summary.json"
           --context "commit=$GITHUB_SHA" --context "node=$(node --version)"
           lib/actionVisibility.test.mjs=16
+          lib/actorDirectory.test.mjs=16
           lib/appointmentSafeguard.test.mjs=10
           lib/assistantAdmin.test.mjs=6
           lib/authFlow.test.mjs=20
@@ -93,6 +94,7 @@ jobs:
           lib/copilot/copilot.test.mjs=12
           lib/crossOrgAppointments.test.mjs=15
           lib/currentAssurance.test.mjs=11
+          lib/dashboardSummary.test.mjs=9
           lib/errors.test.mjs=17
           lib/evidenceConflicts.test.mjs=17
           lib/evidox/evidox.test.mjs=21
@@ -108,6 +110,7 @@ jobs:
           lib/legalHold.test.mjs=5
           lib/listLayout.test.mjs=5
           lib/obligationIssues.test.mjs=13
+          lib/pagedList.test.mjs=15
           lib/platformAccess.test.mjs=13
           lib/platformAdmin.test.mjs=39
           lib/platformRequests.test.mjs=10
@@ -122,7 +125,9 @@ jobs:
           lib/signInRedirect.test.mjs=11
           lib/sourceIntegrity.test.mjs=16
           lib/staffDesignAndSearch.test.mjs=7
+          lib/tabCounts.test.mjs=14
           lib/teamAccess.test.mjs=22
+          lib/visiblePoll.test.mjs=13
           lib/webauthn.test.mjs=26
 
       - name: Upload frontend test results
@@ -203,11 +208,16 @@ jobs:
 
       # Everything that does not need PostgreSQL: pure engine tests plus the API suite on a throwaway SQLite
       # database created by tests/conftest.py. PostgreSQL-only tests skip here and must run in backend-postgres.
+      # One pytest process uses one of the runner's four processors, and the suite outgrew this job's 20 minutes that way:
+      # it runs as four at once (.github/scripts/pytest_parts.py). The gate below checks that every collected test ran.
       - name: Backend tests (no PostgreSQL)
         id: tests
         run: |
           mkdir -p "$RUNNER_TEMP/reports"
-          python -m pytest tests -ra --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/reports/backend-unit.xml"
+          list="$RUNNER_TEMP/reports/backend-collected.txt"
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$list" || { tail -n 60 "$list"; exit 1; }
+          python ../.github/scripts/pytest_parts.py --parts 4 --collected "$list" \
+            --junitxml "$RUNNER_TEMP/reports/backend-unit.xml" -- -ra --tb=short -p no:cacheprovider
 
       # Evidox evidence merge gate: every mapped acceptance/contract case must have a real, non-skipped passing test.
       # It reads the pytest report above; the node:test cases are gated by the frontend job.
@@ -226,6 +236,7 @@ jobs:
           --report "$RUNNER_TEMP/reports/backend-unit.xml"
           --label "Backend unit (no PostgreSQL)"
           --allow-skip-reason PostgreSQL-only
+          --collected "$RUNNER_TEMP/reports/backend-collected.txt"
           --summary-json "$RUNNER_TEMP/reports/backend-unit-summary.json"
 
       # ZA-API-001 §29 breaking-change detection (T5-01): the app must still serve every route and field of the
@@ -246,7 +257,7 @@ jobs:
   backend-postgres:
     name: backend-postgres
     runs-on: ubuntu-24.04
-    timeout-minutes: 60   # the suite includes the Evidox assistant tests; it ran 28 min on main and 32-46 min here (runner speed varies)
+    timeout-minutes: 60   # reached on 30 December 2026, when the suite still ran as one process; since then it runs in parts
     defaults:
       run:
         working-directory: backend
@@ -258,6 +269,9 @@ jobs:
       ZA_DEMO_MODE: "0"
       PG_IMAGE: postgres:17
       PG_CONTAINER: za-ci-postgres
+      # The full suite runs as this many pytest processes at once (.github/scripts/pytest_parts.py), each on a server of its
+      # own: the tests change roles, which belong to a whole server. Server 1 listens on port 5432, server 2 on 5433, ...
+      PARTS: "4"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -291,33 +305,37 @@ jobs:
           python ../.github/scripts/dependency_lock.py --report "$RUNNER_TEMP/pip-report.json" \
             --freeze "$RUNNER_TEMP/pip-freeze.txt" --out "$RUNNER_TEMP/lock/backend-requirements.lock.txt"
 
-      # A container started here rather than a `services:` container: service containers take their environment
-      # when the job starts, so they cannot receive a password generated inside the run. This one listens on the
-      # runner's loopback only and is removed at the end of the job.
+      # Containers started here rather than `services:` containers: service containers take their environment
+      # when the job starts, so they cannot receive a password generated inside the run. These listen on the
+      # runner's loopback only and are removed at the end of the job.
       - name: Start PostgreSQL 17 (disposable)
         run: |
           superuser_pw="$(openssl rand -hex 32)"
           echo "::add-mask::$superuser_pw"
-          # Only the container receives the superuser password. It is never written to GITHUB_ENV, so the backend
+          # Only the containers receive the superuser password. It is never written to GITHUB_ENV, so the backend
           # and the tests cannot see it.
-          POSTGRES_PASSWORD="$superuser_pw" docker run --detach --name "$PG_CONTAINER" \
-            --env POSTGRES_PASSWORD \
-            --publish 127.0.0.1:5432:5432 \
-            --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres" \
-            --health-interval 2s --health-timeout 5s --health-retries 45 \
-            "$PG_IMAGE" > /dev/null
-          status=starting
-          for _ in $(seq 1 60); do
-            status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER")"
-            if [ "$status" = healthy ] || [ "$status" = unhealthy ]; then break; fi
-            sleep 2
+          for part in $(seq 1 "$PARTS"); do
+            POSTGRES_PASSWORD="$superuser_pw" docker run --detach --name "$PG_CONTAINER-$part" \
+              --env POSTGRES_PASSWORD \
+              --publish "127.0.0.1:$((5431 + part)):5432" \
+              --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres" \
+              --health-interval 2s --health-timeout 5s --health-retries 45 \
+              "$PG_IMAGE" > /dev/null
           done
-          if [ "$status" != healthy ]; then
-            echo "::error title=PostgreSQL::the service did not become healthy (status: $status)"
-            docker logs --tail 50 "$PG_CONTAINER" || true
-            exit 1
-          fi
-          docker exec "$PG_CONTAINER" postgres --version
+          for part in $(seq 1 "$PARTS"); do
+            status=starting
+            for _ in $(seq 1 60); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER-$part")"
+              if [ "$status" = healthy ] || [ "$status" = unhealthy ]; then break; fi
+              sleep 2
+            done
+            if [ "$status" != healthy ]; then
+              echo "::error title=PostgreSQL::server $part did not become healthy (status: $status)"
+              docker logs --tail 50 "$PG_CONTAINER-$part" || true
+              exit 1
+            fi
+            docker exec "$PG_CONTAINER-$part" postgres --version
+          done
 
       - name: Provision disposable test roles and databases
         run: |
@@ -325,23 +343,30 @@ jobs:
           app_pw="$(openssl rand -hex 32)"
           echo "::add-mask::$owner_pw"
           echo "::add-mask::$app_pw"
-          # Runs as the container's superuser over its local socket. The owner password reaches psql through an
+          # Runs as each container's superuser over its local socket. The owner password reaches psql through an
           # environment variable, never a command line, and the SQL file never echoes it.
-          ZA_CI_OWNER_PASSWORD="$owner_pw" docker exec -i --env ZA_CI_OWNER_PASSWORD "$PG_CONTAINER" \
-            psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
-            < "$GITHUB_WORKSPACE/.github/scripts/ci_postgres_bootstrap.sql"
-          # The variables tests/conftest.py reads. The runtime role assure_app is created with app_pw by
-          # `python -m app.migrate upgrade`, as in a real deployment (the API itself never creates it).
+          for part in $(seq 1 "$PARTS"); do
+            ZA_CI_OWNER_PASSWORD="$owner_pw" docker exec -i --env ZA_CI_OWNER_PASSWORD "$PG_CONTAINER-$part" \
+              psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
+              < "$GITHUB_WORKSPACE/.github/scripts/ci_postgres_bootstrap.sql"
+          done
+          # The variables tests/conftest.py reads, on server 1, and those that pytest_parts.py gives to the other parts. The
+          # runtime role assure_app is created with app_pw by `python -m app.migrate upgrade`, as in a real deployment (the
+          # API itself never creates it). The servers have the same two passwords, which the gates below redact.
           host="127.0.0.1:5432"
           {
             echo "ZA_TEST_DATABASE_ADMIN_URL=postgresql+psycopg://assure:${owner_pw}@${host}/assure_test"
             echo "ZA_TEST_DATABASE_URL=postgresql+psycopg://assure_app:${app_pw}@${host}/assure_test"
             echo "ZA_RLS_TEST_DATABASE_ADMIN_URL=postgresql+psycopg://assure:${owner_pw}@${host}/assure_test_rls"
             echo "ZA_RLS_TEST_DATABASE_URL=postgresql+psycopg://assure_app:${app_pw}@${host}/assure_test_rls"
+            for part in $(seq 2 "$PARTS"); do
+              echo "ZA_TEST_DATABASE_ADMIN_URL_$part=postgresql+psycopg://assure:${owner_pw}@127.0.0.1:$((5431 + part))/assure_test"
+              echo "ZA_TEST_DATABASE_URL_$part=postgresql+psycopg://assure_app:${app_pw}@127.0.0.1:$((5431 + part))/assure_test"
+            done
           } >> "$GITHUB_ENV"
 
       # tests/conftest.py silently falls back to SQLite when ZA_TEST_DATABASE_URL is missing. Refuse that here, and
-      # prove the server really is PostgreSQL 17 and the owner role is not a superuser.
+      # prove every server really is PostgreSQL 17 and the owner role is not a superuser.
       - name: Verify PostgreSQL 17 is reachable
         run: |
           python - <<'PY'
@@ -349,12 +374,12 @@ jobs:
           import sys
           from sqlalchemy import create_engine, text
 
-          names = ("ZA_TEST_DATABASE_URL", "ZA_TEST_DATABASE_ADMIN_URL",
-                   "ZA_RLS_TEST_DATABASE_URL", "ZA_RLS_TEST_DATABASE_ADMIN_URL")
-          for name in names:
+          parts = ["", *(f"_{part}" for part in range(2, int(os.environ["PARTS"]) + 1))]
+          owners = ["ZA_RLS_TEST_DATABASE_ADMIN_URL", *(f"ZA_TEST_DATABASE_ADMIN_URL{part}" for part in parts)]
+          for name in ("ZA_RLS_TEST_DATABASE_URL", *(f"ZA_TEST_DATABASE_URL{part}" for part in parts), *owners):
               if not os.environ.get(name, "").startswith("postgresql+psycopg://"):
                   sys.exit(f"{name} is not a PostgreSQL URL; refusing to let the tests fall back to SQLite")
-          for name in ("ZA_RLS_TEST_DATABASE_ADMIN_URL", "ZA_TEST_DATABASE_ADMIN_URL"):
+          for name in owners:
               engine = create_engine(os.environ[name])
               with engine.connect() as conn:
                   version = int(conn.execute(text("SHOW server_version_num")).scalar())
@@ -365,7 +390,7 @@ jobs:
                   sys.exit(f"expected PostgreSQL 17, found server_version_num {version}")
               if superuser:
                   sys.exit("the test owner role must not be a superuser")
-              print(f"{db}: PostgreSQL {version} reachable as {user} (NOSUPERUSER)")
+              print(f"{db} on port {engine.url.port}: PostgreSQL {version} reachable as {user} (NOSUPERUSER)")
           PY
 
       # The migration tool exactly as the deploy step runs it (docs/database-migrations.md), on the empty RLS
@@ -409,7 +434,8 @@ jobs:
         id: full
         run: |
           # What there is to run, and what it runs on: the gate below compares the first with what ran, and records both.
-          python -m pytest tests --collect-only -q -p no:cacheprovider > "$RUNNER_TEMP/reports/backend-collected.txt"
+          list="$RUNNER_TEMP/reports/backend-collected.txt"
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$list" || { tail -n 60 "$list"; exit 1; }
           python - <<'PY' >> "$GITHUB_ENV"
           import os
           from sqlalchemy import create_engine, text
@@ -422,8 +448,8 @@ jobs:
           print(f"GATE_PG_VERSION={version}")
           PY
           # xfail_strict: an expected failure that passes fails; one that fails counts as skipped, which the gate refuses.
-          python -m pytest tests -ra --tb=short -p no:cacheprovider -o xfail_strict=true \
-            --junitxml="$RUNNER_TEMP/reports/backend-postgres.xml"
+          python ../.github/scripts/pytest_parts.py --parts "$PARTS" --collected "$list" \
+            --junitxml "$RUNNER_TEMP/reports/backend-postgres.xml" -- -ra --tb=short -p no:cacheprovider -o xfail_strict=true
 
       - name: Full-suite gate (no skips; RLS, runtime-role, migration, immutability, snapshot-determinism, rule-integrity, tenant-security, session-security and role-registry/read-authorization proofs included)
         if: ${{ !cancelled() && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
@@ -733,9 +759,9 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Remove PostgreSQL container
+      - name: Remove PostgreSQL containers
         if: ${{ always() }}
-        run: docker rm --force --volumes "$PG_CONTAINER" > /dev/null 2>&1 || true
+        run: docker rm --force --volumes $(seq -f "$PG_CONTAINER-%g" 1 "$PARTS") > /dev/null 2>&1 || true
 
   security:
     name: security

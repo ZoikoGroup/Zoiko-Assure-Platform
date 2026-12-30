@@ -156,10 +156,11 @@ def test_an_internal_test_run_write_past_the_request_schema_is_refused(client):
     stored "PASSED". The write is refused and nothing is stored; the same call with PASS is recorded."""
     from app.db import AdminSession
     from app.engines import test_results
-    from app.models import Actor, TestDefinition
+    from app.models import Actor, ControlTestPolicy, TestDefinition
     now = datetime.now(timezone.utc)
     with AdminSession() as db:
         td = db.execute(select(TestDefinition.test_definition_id).where(TestDefinition.tenant_id == SEED)
+                        .join(ControlTestPolicy, ControlTestPolicy.policy_version_id == TestDefinition.policy_version_id)
                         .order_by(TestDefinition.test_definition_id)).scalars().first()
     body = {"test_definition_id": td, "occurred_at": now, "window_from": now - timedelta(days=1), "window_to": now,
             "result": "PASSED", "source_system": "gls probe", "external_status": None, "evidence_ids": [],

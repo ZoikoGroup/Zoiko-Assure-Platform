@@ -103,8 +103,13 @@ Backend (no migration; `backend/migrations/versions/0001–0013` untouched):
   - GET `/actors`: accepts `manage_role_assignments`\|`delegate_admin` (WF-IAM-01 is the security administrator's
     directory) and adds typed filters `actor_type`, `role` (read from the role registry, any scope) and `q`. LIKE
     wildcards are escaped. With no filters the response is unchanged.
-  - GET `/audit` and GET `/outbox`: `limit` must be ≥ 1. A negative LIMIT was a 500 on PostgreSQL. No upper bound,
-    because an existing consumer uses `limit=10000`.
+  - GET `/audit` and GET `/outbox`: `limit` is 1–200 records per page (default 100). Zero, a negative limit or one
+    above 200 is refused with 422 (a negative LIMIT used to be a 500 on PostgreSQL).
+    - `/outbox` supports cursor-based pagination. Without `paged=true` or a `cursor` it answers, as before, with a
+      plain list of the newest events. With `paged=true` it answers with the page envelope (`items`,
+      `page.next_cursor`, `page.has_more`); `cursor=<page.next_cursor>`, with the same `limit` and `event_type`, returns
+      the next older page, so older events remain reachable page by page.
+    - `/audit` has no cursor and lists only the newest records. Paginated, filterable reading is GET `/audit-events`.
   - POST `/org/entities`: lengths = column sizes, ISO 3166-1 alpha-2 country (as the Super Admin path already required),
     whitespace stripped, country upper-cased, and an `entity.registered` audit record with the authorising assignments.
   - POST `/org/subjects`: lengths = column sizes.
