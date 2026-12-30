@@ -55,6 +55,18 @@ def bound_evaluations(db: Session, runs: list[SourceRun]) -> dict[str, IPEEvalua
     return out
 
 
+def bound_overall_result():
+    """bound_evaluation's overall result as a correlated scalar subquery over SourceRun: the overall_result of the run's
+    first evaluation under its own IPEPolicyVersion, in bound_evaluation's order, or NULL for a run with none. One query
+    over runs can then select by their bound IPE result instead of reading it run by run (T4.7: GET /connectors finds an
+    installation's newest IPE-verified run in one bounded query, whatever its run history)."""
+    return (select(IPEEvaluation.overall_result)
+            .where(IPEEvaluation.source_run_id == SourceRun.source_run_id,
+                   IPEEvaluation.ipe_policy_version_id == SourceRun.ipe_policy_version_id)
+            .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)
+            .limit(1).correlate(SourceRun).scalar_subquery())
+
+
 def schema_fingerprint(fields) -> str:
     return sha256_hex(canonical_json(sorted(set(fields))))
 

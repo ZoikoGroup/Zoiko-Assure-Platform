@@ -68,7 +68,8 @@
   "/applicability": {
    "reads": [
     "/applicability/determinations",
-    "/applicability/evaluations"
+    "/applicability/evaluations",
+    "/dashboard/tab-counts"
    ],
    "perms": [
     "audit_read",
@@ -78,8 +79,7 @@
   "/fact-requests": {
    "reads": [
     "/fact-requests",
-    "/applicability/determinations",
-    "/exceptions"
+    "/dashboard/tab-counts"
    ],
    "perms": [
     "read"
@@ -96,7 +96,8 @@
   },
   "/obligations": {
    "reads": [
-    "/obligations"
+    "/obligations",
+    "/dashboard/tab-counts"
    ],
    "perms": [
     "audit_read",
@@ -123,7 +124,8 @@
   },
   "/governance": {
    "reads": [
-    "/exceptions"
+    "/exceptions",
+    "/dashboard/tab-counts"
    ],
    "perms": [
     "audit_read",
@@ -133,7 +135,8 @@
   "/evidence": {
    "reads": [
     "/evidence",
-    "/evidence-conflicts"
+    "/evidence-conflicts",
+    "/dashboard/tab-counts"
    ],
    "perms": [
     "audit_read",
@@ -315,23 +318,10 @@
   },
   "overview": {
    "reads": [
-    "/dashboard",
-    "/controls",
-    "/ipe/anomalies",
-    "/issues",
-    "/exceptions",
-    "/compensations"
+    "/dashboard/summary"
    ],
    "perms": [
     "audit_read",
-    "read"
-   ]
-  },
-  "overview_fact_requests": {
-   "reads": [
-    "/fact-requests"
-   ],
-   "perms": [
     "read"
    ]
   },
@@ -343,6 +333,17 @@
    "perms": [
     "delegate_admin",
     "manage_role_assignments"
+   ]
+  },
+  "tab_counts": {
+   "reads": [
+    "/dashboard/tab-counts"
+   ],
+   "perms": [
+    "audit_read",
+    "delegate_admin",
+    "manage_role_assignments",
+    "read"
    ]
   }
  },

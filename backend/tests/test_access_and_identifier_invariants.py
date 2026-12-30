@@ -186,8 +186,11 @@ def test_a_read_whose_authority_cannot_be_read_returns_nothing(api, monkeypatch)
 
 
 def test_a_session_that_cannot_be_checked_signs_nobody_in(api, monkeypatch):
-    monkeypatch.setattr("app.auth.resolve_token", _down)
-    r = api.get("/api/org/tenant", headers={"Authorization": "Bearer anything", **H(ADMIN)})
+    both = {"Authorization": "Bearer anything", **H(ADMIN)}
+    r = api.get("/api/org/tenant", headers=both)
+    assert r.status_code == 401 and E1 not in r.text  # checked, and no such session
+    monkeypatch.setattr("app.auth.resolve_token_with_status", _down)  # what get_ctx calls (app/security.py)
+    r = api.get("/api/org/tenant", headers=both)
     assert r.status_code >= 500 and E1 not in r.text  # and the other identity on the request is not used instead
 
 

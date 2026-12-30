@@ -4,9 +4,9 @@ import Link from "next/link";
 import { AlertCircle, History, Lock } from "lucide-react";
 import { fmtDate, short } from "@/lib/format";
 import { EmptyState, LoadingSkeleton } from "@/components/ui";
-import { LINK, PANEL, PANEL_TITLE, describeAggregate, describeEvent, stateOf, type Dashboard, type Read, type RecentEvent } from "./types";
+import { LINK, PANEL, PANEL_TITLE, describeAggregate, describeEvent, stateOf, type Read, type RecentEvent, type Summary } from "./types";
 
-/* D. Recent activity: the organisation's latest recorded events (GET /dashboard `recent_events`, the eight newest
+/* D. Recent activity: the organisation's latest recorded events (GET /dashboard/summary `recent_events`, the eight newest
    outbox events), newest first. Each is described from its recorded event type and names the record it concerns;
    events carry no actor, so none is shown or implied. */
 
@@ -19,9 +19,9 @@ const DETAIL: Record<string, (id: string) => string> = {
 };
 
 /** `className` places the panel in the page's layout (e.g. growing to end level with the column beside it). */
-export function RecentActivity({ dash, opens, className = "" }: { dash: Read<Dashboard>; opens: (href: string) => boolean; className?: string }) {
-  const s = stateOf(dash);
-  const events = dash.data?.recent_events ?? [];
+export function RecentActivity({ summary, opens, className = "" }: { summary: Read<Summary>; opens: (href: string) => boolean; className?: string }) {
+  const s = stateOf(summary);
+  const events = summary.data?.recent_events ?? [];
   return (
     <section aria-labelledby="activity-h" className={`${PANEL} px-5 pb-4 pt-5 sm:px-6 ${className}`}>
       <h2 id="activity-h" className={PANEL_TITLE}>Recent activity</h2>

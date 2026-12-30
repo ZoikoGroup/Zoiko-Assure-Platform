@@ -121,19 +121,30 @@ test("Fact Requests and the Overview's IPE anomalies word reasons the same stric
   // Not the lenient helper, which gives any code words, nor a tooltip made by hand.
   assert.doesNotMatch(FACTS, /codeLabel\(r\.reason_code\)/);
   assert.doesNotMatch(FACTS, /title=\{`Recorded as \$\{r\.reason_code\}`\}/);
-  // The list it reads and the count it shows are unchanged.
-  assert.match(FACTS, /useApi<any\[\]>\("\/fact-requests"\)/);
-  assert.match(FACTS, /value=\{data\?\.filter\(\(r\) => \["OPEN", "IN_PROGRESS"\]\.includes\(r\.status\)\)\.length\}/);
+  // The list it reads, now a page at a time (T3), and the count it shows: still the requests OPEN or IN_PROGRESS, now
+  // counted by the server (the total of a one-row page of the same list with those two statuses).
+  assert.match(FACTS, /const list = usePagedList<any>\("\/fact-requests"\);/);
+  assert.match(FACTS, /^const OPEN_FACT_REQUESTS = "\/fact-requests\?status=OPEN&status=IN_PROGRESS&limit=1&include_total=true";$/m);
+  assert.match(FACTS, /const openCount = open\.loading \|\| open\.error \? undefined : asPage\(open\.data\)\?\.page\.total;/);
+  assert.match(FACTS, /value=\{openCount\}/);
 
+  // The Overview's rows are made in figures.ts (from GET /dashboard/summary) and shown by OutstandingWork.tsx.
   const WORK = read("app/_overview/OutstandingWork.tsx");
-  assert.match(WORK, /const what = `IPE anomaly: \$\{reasonLabel\(a\.anomaly_class\)\}`;/);
-  assert.match(WORK, /what, title: `\$\{what\} · \$\{reasonTitle\(a\.anomaly_class\)\}`,/);
+  const ITEMS = read("app/_overview/figures.ts");
+  assert.match(ITEMS, /const what = `IPE anomaly: \$\{reasonLabel\(a\.anomaly_class\)\}`;/);
+  assert.match(ITEMS, /what, title: `\$\{what\} · \$\{reasonTitle\(a\.anomaly_class\)\}`,/);
+  assert.doesNotMatch(ITEMS, /codeWords\(a\.anomaly_class\)/);
   assert.doesNotMatch(WORK, /codeWords\(a\.anomaly_class\)/);
   // Both forms of a row (a link, or text when the screen is not open to the person) carry the tooltip.
   assert.equal((WORK.match(/title=\{item\.title \?\? item\.what\}/g) || []).length, 2);
-  // Which anomalies are listed, and how urgent each is, are unchanged.
-  assert.match(WORK, /items\.push\(\{ key: `ipe-\$\{a\.anomaly_id\}`, level: HIGH_SEVERITY\.includes\(a\.severity\) \? "high" : "medium",/);
-  assert.match(read("app/_overview/types.ts"), /anomalies: r\.anomalies\.data\?\.filter\(\(a\) => !a\.disposition_code\),/);
+  // Which anomalies are listed, and how urgent each is, are unchanged: those with no disposition, now selected by the
+  // server (GET /dashboard/summary `ipe_anomalies`), each listed with its severity's urgency.
+  assert.match(ITEMS, /items\.push\(\{ key: `ipe-\$\{a\.anomaly_id\}`, level: HIGH_SEVERITY\.includes\(a\.severity\) \? "high" : "medium",/);
+  assert.match(ITEMS, /for \(const a of s\.ipe_anomalies\.items\) \{/);
+  // That rule is in one function, which the summary uses for both its count and its list (the IPE tab count uses it too).
+  const DASHBOARD = read("../backend/app/routers/dashboard.py");
+  assert.match(DASHBOARD, /\ndef _undecided_anomalies\(t: str\) -> tuple:\n    return IPEAnomaly\.tenant_id == t, IPEAnomaly\.disposition_code\.is_\(None\)\n/);
+  assert.equal((DASHBOARD.match(/\.where\(\*_undecided_anomalies\(t\)\)/g) || []).length, 2);
   // What a row says, for a dictionary class and for a class the dictionary does not define.
   assert.equal(`IPE anomaly: ${reasonLabel("IPE_DUPLICATE_KEYS")} · ${reasonTitle("IPE_DUPLICATE_KEYS")}`, "IPE anomaly: IPE duplicate keys · Recorded as IPE_DUPLICATE_KEYS");
   assert.equal(`IPE anomaly: ${reasonLabel("LEGACY_ROW_FLAG")}`, "IPE anomaly: LEGACY_ROW_FLAG");

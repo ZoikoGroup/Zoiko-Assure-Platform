@@ -9,6 +9,7 @@ import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import { roleLabels, rolesSubject, toYourRoles } from "@/lib/roles";
 import { canOpen } from "@/components/nav";
+import { tabCountsChanged } from "@/lib/tabCounts";
 import { Card, EmptyState, ErrorState, LoadingSkeleton, PageHeader } from "@/components/ui";
 import { ASSURANCE_MEANING, LIFECYCLE_MEANING, NO_FILTERS, figures, filtersFromQuery, isFiltered, matches, writeFiltersToQuery, type Filters } from "./model";
 import { RegisterSummary, type SummaryStatus } from "./RegisterSummary";
@@ -68,7 +69,7 @@ export function ObligationsRegister() {
         subtitle="Your organisation's obligation inventory: each requirement it adopted for one of its subjects through a signed applicability attestation, with its validity and current assurance."
         help={<RegisterHelp />}
         actions={!denied && (
-          <button type="button" className="btn-ghost" aria-busy={loading || undefined} onClick={() => { if (!loading) reload(); }}>
+          <button type="button" className="btn-ghost" aria-busy={loading || undefined} onClick={() => { if (!loading) { reload(); tabCountsChanged(); } }}>
             <RefreshCw size={14} aria-hidden className={loading ? "motion-safe:animate-spin" : ""} />Refresh
           </button>
         )} />

@@ -12,13 +12,15 @@ import { A, Badge, ErrorBox, FieldError, GuardedButton, ListCard, Modal, Notice,
 import { type EvidenceConflict } from "@/components/EvidenceConflicts";
 import { ManualProvenance } from "@/components/EvidenceProvenance";
 import { openMemberIds } from "@/lib/evidenceConflicts";
+import { EVIDENCE_GAPS, isEvidenceGap } from "@/lib/dashboardRules";
 
 /* Plain names for the recorded origin classes. The code itself stays visible beneath, for audit matching. */
 const ORIGIN: Record<string, string> = {
   HUMAN_UPLOAD: "Manual upload", ATTESTATION: "Human attestation", SYSTEM_DIRECT: "System extract", EXTERNAL_IMPORT: "Imported from tool",
 };
 /* The conditions GET /evidence reports (engines/evidence.py condition_from). CONFLICTING is not one of them: a conflict
-   never changes the evidence record, so membership of an OPEN conflict is filtered for separately. */
+   never changes the evidence record, so membership of an OPEN conflict is filtered for separately, as are evidence gaps
+   (lib/dashboardRules isEvidenceGap: stale or invalid, not superseded), the Overview's "Evidence gaps" list. */
 const CONDITIONS = ["CURRENT", "STALE", "INVALID", "ERASED"];
 const IN_OPEN_CONFLICT = "IN_OPEN_CONFLICT";
 
@@ -37,7 +39,7 @@ export function EvidenceRecords() {
   const router = useRouter();
   const pathname = usePathname();
   const asked = params.get("condition") ?? "";
-  const cond = CONDITIONS.includes(asked) || asked === IN_OPEN_CONFLICT ? asked : "ALL";
+  const cond = CONDITIONS.includes(asked) || asked === IN_OPEN_CONFLICT || asked === EVIDENCE_GAPS ? asked : "ALL";
   const setCond = (value: string) => {
     const next = new URLSearchParams(window.location.search);
     if (value && value !== "ALL") next.set("condition", value); else next.delete("condition");
@@ -54,7 +56,7 @@ export function EvidenceRecords() {
   // Membership of an open conflict is known only once the conflict list is read; until then (or if it fails) this filter
   // matches nothing and says why, rather than reporting the evidence as not in conflict.
   const conflictFilterUnavailable = cond === IN_OPEN_CONFLICT && !conflicts.data;
-  const rows = all.filter((e) => (cond === "ALL" || (cond === IN_OPEN_CONFLICT ? inOpenConflict.has(e.evidence_id) : e.condition === cond))
+  const rows = all.filter((e) => (cond === "ALL" || (cond === IN_OPEN_CONFLICT ? inOpenConflict.has(e.evidence_id) : cond === EVIDENCE_GAPS ? isEvidenceGap(e) : e.condition === cond))
     && (!q || `${e.title} ${e.source_system ?? ""}`.toLowerCase().includes(q.toLowerCase())));
   const uploadButton = (
     <GuardedButton className="btn-primary" blocked={why("submit_evidence")} onClick={() => setOpen(true)}>
@@ -85,6 +87,7 @@ export function EvidenceRecords() {
           <ToolbarSearch label="Search evidence by title or source" placeholder="Search title or source" value={q} onChange={(e) => setQ(e.target.value)} />
           <ToolbarSelect label="Filter by condition or open conflict" value={cond} onChange={(e) => setCond(e.target.value)}>
             <option value="ALL">All conditions{data ? ` (${all.length})` : ""}</option>
+            <option value={EVIDENCE_GAPS}>Evidence gaps (stale or invalid, not superseded){data ? ` (${all.filter(isEvidenceGap).length})` : ""}</option>
             {CONDITIONS.map((x) => <option key={x} value={x}>{codeLabel(x)}{data ? ` (${counts[x]})` : ""}</option>)}
             <option value={IN_OPEN_CONFLICT}>In open conflict{data && conflictCount !== null ? ` (${conflictCount})` : ""}</option>
           </ToolbarSelect>

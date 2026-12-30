@@ -6,11 +6,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, tuple_
 
 from .. import codes, pagination
 from ..db import CELL_ID
-from ..models import (Actor, AuditEvent, Cell, LegalEntity, OutboxEvent, RoleAssignment, Subject, Tenant)
+from ..models import (ACCOUNT_ACTIVE, Actor, AuditEvent, Cell, LegalEntity, OutboxEvent, RoleAssignment, Subject, Tenant)
+from ..pagination import IncludeTotal, PageCursor, PageLimit
 from ..platform import audit, current_watermark, emit, ensure_utc, to_dict
 from ..security import CONTENT_READERS, DOSSIER_READ, PLATFORM_READERS, READ, Ctx, authenticated, authorize
 
@@ -70,34 +71,67 @@ def dictionary():
 def actors(actor_type: PRINCIPAL_TYPES | None = None,
            role: str | None = Query(None, min_length=2, max_length=64, pattern=r"^[A-Z][A-Z_]*$"),
            q: str | None = Query(None, min_length=1, max_length=100),
+           status: Literal["ACTIVE", "DEACTIVATED"] | None = None,
+           limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
            ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS, *PLATFORM_READERS, *ROLE_ADMIN))):
     """Actor directory for the caller's tenant (content staff see content-operations staff only).
 
     Allowlisted, typed filters (API-REQ-023; WF-IAM-01 "Filters: principal type, ... role"): `actor_type`, `role` (a
-    role assignment in force now, at any scope, read from the role registry rather than the org_actor.roles cache) and
-    `q` (case-insensitive name or email substring). Without filters the response is unchanged."""
+    role assignment in force now, at any scope, read from the role registry rather than the org_actor.roles cache),
+    `q` (case-insensitive name or email substring) and `status` (the account status; an account with none recorded is
+    ACTIVE, as the directory screen reads it) (T3). Without filters the response is unchanged.
+
+    With ``limit`` or ``cursor``: one page of the filtered directory (app/pagination.py ListPage; T3), by name ignoring
+    case, then principal ID, the cursor bound to the filters. Principal rows carry no record sequence: a principal added
+    during a walk is listed on a later page when its name sorts after the page already read, and a renamed principal
+    keeps the place its name had when that page was read. With ``include_total`` the page also gives page.total, the
+    principals matching the same filters when the page is read."""
     db = ctx.db
     query = select(Actor).where(Actor.tenant_id == ctx.actor.tenant_id if ctx.actor.tenant_id
                                 else Actor.tenant_id.is_(None))
     if actor_type:
         query = query.where(Actor.actor_type == actor_type)
-    if q and q.strip():
-        needle = q.strip().lower()
+    needle = q.strip().lower() if q and q.strip() else None
+    if needle:
         query = query.where(or_(func.lower(Actor.display_name).contains(needle, autoescape=True),
                                 func.lower(Actor.email).contains(needle, autoescape=True)))
+    if status == ACCOUNT_ACTIVE:
+        query = query.where(or_(Actor.status == ACCOUNT_ACTIVE, Actor.status.is_(None)))
+    elif status:
+        query = query.where(Actor.status == status)
     holders: set[str] | None = None
     if role:
         from ..iam import is_current
         holders = {a.principal_id for a in db.execute(select(RoleAssignment).where(
             RoleAssignment.tenant_id == ctx.actor.tenant_id if ctx.actor.tenant_id else RoleAssignment.tenant_id.is_(None),
             RoleAssignment.role_code == role, RoleAssignment.status == "ACTIVE")).scalars() if is_current(a)}
+    if not pagination.paged(limit, cursor):
+        return _actor_items(db, [a for a in db.execute(query).scalars() if holders is None or a.actor_id in holders])
+    if holders is not None:  # the same holders, applied in the query so the page and its total are counted on them
+        query = query.where(Actor.actor_id.in_(sorted(holders)))
+    name = func.lower(Actor.display_name)
+    pg = pagination.ListPage(db, f"actors:{ctx.actor.tenant_id or 'platform'}",
+                             {"sort": "lower(display_name),actor_id", "actor_type": actor_type, "role": role,
+                              "q": needle, "status": status}, limit, cursor, str, str)
+    base = page_q = query
+    if pg.after is not None:
+        page_q = page_q.where(tuple_(name, Actor.actor_id) > pg.after)
+    # The sort key as the database computed it, so the next page starts after exactly this row on either database.
+    rows = db.execute(page_q.add_columns(name).order_by(name, Actor.actor_id).limit(pg.limit + 1)).all()
+    return pg.answer(rows, lambda page: _actor_items(db, [a for a, _ in page]), lambda r: [r[1], r[0].actor_id],
+                     total=pg.count(base) if include_total else None)
+
+
+def _actor_items(db, actors: list[Actor]) -> list[dict]:
+    """Each principal as the directory lists it: its fields and its organisation's name, the organisations read once for
+    the whole list (T3; a lookup per principal read the same organisation again for every row)."""
+    names = ({t.tenant_id: t.legal_name for t in db.execute(select(Tenant).where(
+        Tenant.tenant_id.in_(sorted({a.tenant_id for a in actors if a.tenant_id})))).scalars()}
+        if any(a.tenant_id for a in actors) else {})
     out = []
-    for a in db.execute(query).scalars():
-        if holders is not None and a.actor_id not in holders:
-            continue
+    for a in actors:
         d = to_dict(a)
-        t = db.get(Tenant, a.tenant_id) if a.tenant_id else None
-        d["tenant_name"] = t.legal_name if t else "Zoiko content/platform operations"
+        d["tenant_name"] = names[a.tenant_id] if a.tenant_id in names else "Zoiko content/platform operations"
         out.append(d)
     return out
 
@@ -199,11 +233,31 @@ def tenant(ctx: Ctx = Depends(authorize(*READ))):
 
 
 @router.get("/org/subjects")
-def subjects(subject_type: str | None = None, ctx: Ctx = Depends(authorize(*READ))):
+def subjects(subject_type: str | None = None, limit: PageLimit = None, cursor: PageCursor = None,
+             include_total: IncludeTotal = False, ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's subject registry, by type then name.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3), by type, name, then subject ID, the cursor
+    bound to ``subject_type``. A subject's type and name are set when it is registered and never changed, so no subject
+    listed when the walk began is listed twice or passed over. The registry rows carry no record sequence: a subject
+    registered during a walk is listed on a later page when it sorts after the page already read. With
+    ``include_total`` the page also gives page.total, the subjects matching the same filter when the page is read."""
     q = select(Subject).where(Subject.tenant_id == ctx.tenant)
     if subject_type:
         q = q.where(Subject.subject_type == subject_type)
-    return [to_dict(s) for s in ctx.db.execute(q.order_by(Subject.subject_type, Subject.display_name)).scalars()]
+    if not pagination.paged(limit, cursor):
+        return [to_dict(s) for s in ctx.db.execute(q.order_by(Subject.subject_type, Subject.display_name)).scalars()]
+    S = Subject
+    pg = pagination.ListPage(ctx.db, f"org-subjects:{ctx.tenant}",
+                             {"sort": "subject_type,display_name,subject_id", "subject_type": subject_type or None},
+                             limit, cursor, str, str, str)
+    base = q
+    if pg.after is not None:
+        q = q.where(tuple_(S.subject_type, S.display_name, S.subject_id) > pg.after)
+    rows = ctx.db.execute(q.order_by(S.subject_type, S.display_name, S.subject_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: [to_dict(s) for s in page],
+                     lambda s: [s.subject_type, s.display_name, s.subject_id],
+                     total=pg.count(base) if include_total else None)
 
 
 class SubjectIn(BaseModel):

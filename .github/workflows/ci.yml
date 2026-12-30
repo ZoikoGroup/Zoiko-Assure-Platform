@@ -633,6 +633,10 @@ jobs:
           --require test_ipe_required_checks=12
           --require test_evidence_package_integrity=18
           --require test_rls_coverage=10
+          --require test_dashboard_summary_rls=3
+          --require test_dashboard_tab_counts_rls=3
+          --require test_org_list_pagination_rls=3
+          --require test_tenant_status_read_once=20
           --require test_connection_reset=9
           --require test_startup_environment_guard=40
           --require test_operator_command_guards=65

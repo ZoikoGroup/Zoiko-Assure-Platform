@@ -55,6 +55,7 @@ export interface ObligationRecord {
   latest_snapshot: SnapshotSummary | null;
   /** The obligation's assurance now. The register shows, filters, sorts and counts this one. */
   current_assurance: CurrentAssurance;
-  /** Exceptions on this obligation recorded in state APPROVED (counted by the backend). */
+  /** Exceptions on this obligation that are APPROVED and in force now (counted by the backend; expired, not yet started,
+   *  revoked and rejected ones are not counted, and requests awaiting approval are counted apart, T2). */
   open_exceptions: number;
 }

@@ -2,15 +2,18 @@
 
 import { useId, useRef, useState } from "react";
 import { API, ApiError, api, download, responseError, useApi } from "@/lib/api";
+import { usePagedList } from "@/lib/usePagedList";
 import { codeLabel } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
 import { singleFlight } from "@/lib/issues";
-import { Badge, Card, ErrorBox, GuardedButton, Hash, Json, LiveRegion, Notice, PageHeader, PermissionNote, Table, useAction } from "@/components/ui";
+import { Badge, Card, ErrorBox, GuardedButton, Hash, Json, LiveRegion, Notice, PageHeader, PermissionNote, Table, pagerFooter, useAction } from "@/components/ui";
 import { AssurancePeriod, AssuranceStatus } from "@/components/obligations/AssuranceStatus";
 
 export function AuditPackages() {
-  const { data, error, reload } = useApi<any[]>("/packages");
+  // Newest first, a page at a time (T3, lib/usePagedList.ts); a package built here is newest, so the first page is read again.
+  const list = usePagedList<any>("/packages");
+  const { items: data, error, restart } = list;
   const { data: org } = useApi<any>("/org/tenant");
   const { data: obls } = useApi<any[]>("/obligations");
   const { data: pk } = useApi<any>("/trust/public-key");
@@ -34,12 +37,12 @@ export function AuditPackages() {
     try {
       await api("/packages", { method: "POST", json: { ...f, period_from: new Date(f.period_from).toISOString(), period_to: new Date(f.period_to).toISOString(), obligation_lineage_ids: sel } });
     } catch (e) {
-      if (mayHaveBeenSaved(e)) { reload(); setBuilt({ tone: "warn", text: "The package may have been built. Check the list before trying again." }); }
+      if (mayHaveBeenSaved(e)) { restart(); setBuilt({ tone: "warn", text: "The package may have been built. Check the list before trying again." }); }
       throw e;
     }
     setSel([]);
     setBuilt({ tone: "good", text: "Signed package built successfully." });
-    reload();
+    restart();
   }));
   // The last verification's report, with the file it was run on. It goes as soon as another file is chosen or a new run
   // starts, so a report is only ever shown for the file it describes, never as the answer to a later attempt.
@@ -108,8 +111,8 @@ export function AuditPackages() {
         </Card>
       </div>
       {report && <div className="mt-4"><VerifyReport r={report.r} file={report.file} /></div>}
-      <Card className="mt-4" title="Packages">
-        <Table head={["Package", "Entity", "Period", "Cutoff", "Manifest hash", "Status", "Created", ""]} empty={data?.length === 0} loading={!data && !error}>
+      <Card className="mt-4" title="Packages" footer={pagerFooter(list, "Packages")}>
+        <Table head={["Package", "Entity", "Period", "Cutoff", "Manifest hash", "Status", "Created", ""]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}>
           {data?.map((p) => <PackageRow key={p.package_id} p={p} />)}
         </Table>
       </Card>

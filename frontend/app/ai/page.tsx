@@ -145,11 +145,12 @@ function AgBom({ components }: { components: any[] }) {
 
 /* Applicability outcome and determination are separate (ZA-GLS-001 §11: never show Applies without determination status).
    /ai/assets returns outcomes only, so the determination comes from the subject's evaluations
-   (GET /applicability/evaluations?subject_id=…, as on the subject page), matched by evaluation ID and never inferred.
+   (GET /applicability/evaluations?subject_id=…, as on the subject page; summary rows, view=summary, T4.5: the
+   determination is all this card takes from them), matched by evaluation ID and never inferred.
    /ai/assets lists every evaluation, newest first: each requirement shows its latest one, with the obligation it led to;
    earlier evaluations stay in the same table behind a toggle. */
 function Applicability({ asset }: { asset: any }) {
-  const evals = useApi<any[]>(`/applicability/evaluations?subject_id=${asset.subject_id}`);
+  const evals = useApi<any[]>(`/applicability/evaluations?subject_id=${asset.subject_id}&view=summary`);
   const [showOlder, setShowOlder] = useState(false);
   // undefined: not in the response (still loading, failed, or not returned); null: no determination recorded.
   const determinationOf = new Map<string, any>((evals.data ?? []).map((e) => [e.evaluation_id, e.current_determination]));

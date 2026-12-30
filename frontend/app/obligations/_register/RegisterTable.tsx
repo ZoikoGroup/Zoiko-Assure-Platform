@@ -26,7 +26,7 @@ function LifecycleBadge({ code }: { code: string }) {
 }
 
 function ExceptionsBadge({ n }: { n: number }) {
-  return <Badge tone="exception" label={`${n} APPROVED`} title="Approved exceptions are shown beside the assessment and never change it." />;
+  return <Badge tone="exception" label={`${n} APPROVED`} title="Approved exceptions in force now. They are shown beside the assessment and never change it." />;
 }
 
 const exceptionsOf = (o: ObligationRecord) => (typeof o.open_exceptions === "number" ? o.open_exceptions : null);

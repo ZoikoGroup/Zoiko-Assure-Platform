@@ -11,6 +11,7 @@ import { APPROVAL_STATUS_PATH, isPendingReview, isPublicAuthPath, publicPageTitl
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
 import { countOf } from "@/lib/codes";
 import { needsKeyConfirmation } from "@/lib/webauthn";
+import { WATERMARK_POLL_MS, pollWhileVisible, watermarkPolled } from "@/lib/visiblePoll";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
 import { AccessDenied } from "./AccessDenied";
@@ -478,17 +479,17 @@ function Header({ path, org, synthetic, alerts, alertState, onMenu }:
   const [mac, setMac] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // The record watermark, polled only for someone the server will serve it to (lib/screen-access.json `shell`); for
-  // anyone else every poll would be a refusal recorded in the audit trail.
+  // The record watermark, read only by a header that shows it (the staff header below; the organisation header does
+  // not) and only for someone the server will serve it to (lib/screen-access.json `shell`): for anyone else every read
+  // would be a refusal recorded in the audit trail. It is read every 10 s while the tab is visible, not at all while it
+  // is hidden, and at once on return if a read is due (lib/visiblePoll.ts).
   const watermarkReadable = mayRead(SHELL.watermark, me?.permissions);
+  const watermarkShown = !org;
   useEffect(() => {
     setWm(null);
-    if (!watermarkReadable) return;
-    const t = () => api("/watermark").then(setWm).catch(() => setWm(null));
-    t();
-    const h = setInterval(t, 10000);
-    return () => clearInterval(h);
-  }, [watermarkReadable]);
+    if (!watermarkPolled({ shown: watermarkShown, readable: watermarkReadable })) return;
+    return pollWhileVisible(() => { api("/watermark").then(setWm).catch(() => setWm(null)); }, WATERMARK_POLL_MS);
+  }, [watermarkReadable, watermarkShown]);
   // Organisation header: "/" (when not typing) or ⌘K / Ctrl+K moves focus to the search, unless a dialog is open.
   useEffect(() => {
     if (!org) return;

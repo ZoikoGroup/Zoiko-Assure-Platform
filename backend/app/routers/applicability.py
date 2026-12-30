@@ -366,6 +366,12 @@ class EvalIn(BaseModel):
 
 
 _LOOK_UP = object()
+# GET /applicability/evaluations?view=summary (T4.5): the stored columns a summary row leaves out. The trace and input
+# bundle grow with the rule and its inputs; the input bundle hash and the evaluation key are hashes over the facts' values,
+# left out as the subject history summaries leave them (_EVALUATION_SUMMARY_FIELDS). They stay on
+# GET /applicability/evaluations/{id}, which applies the fact-value redaction.
+_EVALUATION_FULL_ONLY = frozenset({"trace", "input_bundle", "input_bundle_hash", "evaluation_key"})
+EvaluationListView = Literal["full", "summary"]
 
 
 def _fact_sensitivities(db, evaluations) -> dict[str, str | None]:
@@ -415,6 +421,23 @@ def _eval_view(db, e: ApplicabilityEvaluation, det=_LOOK_UP, traces: dict | None
         d["regulatory_provenance"] = evaluation_provenance(e, rv, traces[rv.rule_version_id])
     else:
         d["regulatory_provenance"] = evaluation_provenance(e, rv, catalog.trace_rule_version(db, rv))
+    return d
+
+
+def _eval_summary(e: ApplicabilityEvaluation, s: Subject | None, od: ObligationDefinition | None,
+                  rv: RuleVersion | None, det: ApplicabilityDetermination | None) -> dict:
+    """A row of GET /applicability/evaluations?view=summary (T4.5): the full row (_eval_view) without
+    _EVALUATION_FULL_ONLY, evaluation_key_profile and regulatory_provenance, and its rule version without the source
+    mappings. Every value it shows is the full row's, a reference that cannot be found included
+    (tests/test_applicability_list_reads.py); nothing here reads the database."""
+    d = {k: v for k, v in to_dict(e).items() if k not in _EVALUATION_FULL_ONLY}
+    d["obligation_definition"] = ({"key": od.key, "title": od.title, "material": od.material} if od else
+                                  missing_ref("obligation_definition_id", e.obligation_definition_id, "key", "title"))
+    d["subject"] = ({"display_name": s.display_name, "subject_type": s.subject_type} if s else
+                    missing_ref("subject_id", e.subject_id, "display_name", "subject_type"))
+    d["rule_version"] = ({"version": rv.version, "ast_hash": rv.ast_hash, "content_release_id": rv.content_release_id}
+                         if rv else {"rule_version_id": e.rule_version_id, "missing": True})
+    d["current_determination"] = to_dict(det) if det else None
     return d
 
 
@@ -492,7 +515,14 @@ def evaluate_all(subject_id: str, ctx: Ctx = Depends(authorize("request_evaluati
 
 
 @router.get("/applicability/evaluations")
-def list_evaluations(subject_id: str | None = None, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def list_evaluations(subject_id: str | None = None, view: EvaluationListView = "full",
+                     ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's applicability evaluations, newest first (record sequence, then ID), the newest 200 at most;
+    with ``subject_id``, one subject's. ``view`` (T4.5): ``full``, the default and unchanged, gives each row with its
+    frozen input bundle as a response may show it, its trace, its rule's source mappings and its regulatory provenance
+    (_eval_view); ``summary`` gives the same rows in the same order under the same cut, each without those, the input
+    bundle hash, the evaluation key and its profile (_eval_summary): what a list screen shows, without tracing each
+    rule version or reading the facts' sensitivities."""
     q = select(ApplicabilityEvaluation).where(ApplicabilityEvaluation.tenant_id == ctx.tenant)
     if subject_id:
         q = q.where(ApplicabilityEvaluation.subject_id == subject_id)
@@ -506,6 +536,13 @@ def list_evaluations(subject_id: str | None = None, ctx: Ctx = Depends(authorize
                 ObligationDefinition.obligation_definition_id.in_({e.obligation_definition_id for e in evs}))).scalars(),
             *ctx.db.execute(select(RuleVersion).where(RuleVersion.rule_version_id.in_({e.rule_version_id for e in evs}))).scalars()]
     dets = appl.current_determinations(ctx.db, ctx.tenant, {(e.subject_id, e.obligation_definition_id) for e in evs})
+    if view == "summary":
+        subjects = {x.subject_id: x for x in refs if isinstance(x, Subject)}
+        defs = {x.obligation_definition_id: x for x in refs if isinstance(x, ObligationDefinition)}
+        rvs = {x.rule_version_id: x for x in refs if isinstance(x, RuleVersion)}
+        return [_eval_summary(e, subjects.get(e.subject_id), defs.get(e.obligation_definition_id),
+                              rvs.get(e.rule_version_id), dets.get((e.subject_id, e.obligation_definition_id)))
+                for e in evs]
     traces: dict = {}
     sensitivities = _fact_sensitivities(ctx.db, evs)
     out = [_eval_view(ctx.db, e, dets.get((e.subject_id, e.obligation_definition_id)), traces, sensitivities)
@@ -652,17 +689,21 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
                        "input_bundle_hash": out["input_bundle_hash"]})
 
 
-@router.get("/applicability/determinations")
-def determinations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
-    rows = ctx.db.execute(select(ApplicabilityDetermination).where(ApplicabilityDetermination.tenant_id == ctx.tenant,
-                                                                   ApplicabilityDetermination.record_to_seq.is_(None))
-                          .order_by(ApplicabilityDetermination.record_from_seq,
-                                    ApplicabilityDetermination.revision_id)).scalars().all()
+def _determination_items(db, rows: list[ApplicabilityDetermination]) -> list[dict]:
+    """Each current determination revision as the register lists it, with its subject's name and its obligation
+    definition's key, title and coverage mode. The subjects and definitions are read once for all of ``rows`` (T4.5),
+    not once per row: by ID alone, as db.get read each (the request session's row-level security applies to both), so
+    each item is exactly what the per-row reads built (tests/test_applicability_list_reads.py)."""
+    subjects = ({s.subject_id: s for s in db.execute(select(Subject).where(
+        Subject.subject_id.in_(sorted({r.subject_id for r in rows})))).scalars()} if rows else {})
+    defs = ({o.obligation_definition_id: o for o in db.execute(select(ObligationDefinition).where(
+        ObligationDefinition.obligation_definition_id.in_(sorted({r.obligation_definition_id for r in rows}))))
+        .scalars()} if rows else {})
     out = []
     for r in rows:
         d = to_dict(r)
-        s = ctx.db.get(Subject, r.subject_id)
-        od = ctx.db.get(ObligationDefinition, r.obligation_definition_id)
+        s = subjects.get(r.subject_id)
+        od = defs.get(r.obligation_definition_id)
         d["subject"] = s.display_name if s else None
         d["obligation_definition"] = od.key if od else None
         d["obligation_title"] = od.title if od else None
@@ -674,6 +715,15 @@ def determinations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
         d["missing_references"] = [k for k, v in (("subject_id", s), ("obligation_definition_id", od)) if v is None]
         out.append(d)
     return out
+
+
+@router.get("/applicability/determinations")
+def determinations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    rows = ctx.db.execute(select(ApplicabilityDetermination).where(ApplicabilityDetermination.tenant_id == ctx.tenant,
+                                                                   ApplicabilityDetermination.record_to_seq.is_(None))
+                          .order_by(ApplicabilityDetermination.record_from_seq,
+                                    ApplicabilityDetermination.revision_id)).scalars().all()
+    return _determination_items(ctx.db, rows)
 
 
 class AttestIn(BaseModel):
@@ -783,18 +833,57 @@ def challenge(lineage_id: str, body: ChallengeIn, ctx: Ctx = Depends(authorize("
     return to_dict(c)
 
 
-@router.get("/fact-requests")
-def fact_requests(ctx: Ctx = Depends(authorize(*READ))):
+FactRequestStatus = Literal["OPEN", "IN_PROGRESS", "RESOLVED"]
+
+
+def _fact_request_items(db, rows: list[FactRequest]) -> list[dict]:
+    """Each fact request as the list shows it, with its fact definition's key, label, type, domain and attestation policy
+    and its subject's name. The definitions and subjects are read once for all of ``rows`` (T3), not once per request;
+    each item is exactly what the per-request reads built."""
+    defs = ({d.fact_definition_id: d for d in db.execute(select(FactDefinition).where(
+        FactDefinition.fact_definition_id.in_(sorted({fr.fact_definition_id for fr in rows})))).scalars()} if rows else {})
+    names = ({s.subject_id: s.display_name for s in db.execute(select(Subject).where(
+        Subject.subject_id.in_(sorted({fr.subject_id for fr in rows})))).scalars()} if rows else {})
     out = []
-    for fr in ctx.db.execute(select(FactRequest).where(FactRequest.tenant_id == ctx.tenant)
-                             .order_by(FactRequest.created_at.desc(), FactRequest.request_id)).scalars():
+    for fr in rows:
         d = to_dict(fr)
-        fd = ctx.db.get(FactDefinition, fr.fact_definition_id)
+        fd = defs[fr.fact_definition_id]
         d["fact_key"], d["fact_label"], d["data_type"], d["enum_domain"] = fd.key, fd.label, fd.data_type, fd.enum_domain
         d["manual_attestation_policy"] = fd.manual_attestation_policy
-        d["subject"] = ctx.db.get(Subject, fr.subject_id).display_name
+        d["subject"] = names[fr.subject_id]
         out.append(d)
     return out
+
+
+@router.get("/fact-requests")
+def fact_requests(status: list[FactRequestStatus] | None = Query(None), limit: pagination.PageLimit = None,
+                  cursor: pagination.PageCursor = None, include_total: pagination.IncludeTotal = False,
+                  ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's missing-fact requests, newest first, then request ID. ``status`` (repeatable; T3): only
+    requests in one of these statuses (OPEN and IN_PROGRESS are the open ones). Without it the response is unchanged.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3) in the same order, the cursor bound to
+    ``status``. A request row carries no record sequence; its created_at is set when it is raised and never changed, so a
+    request raised during a walk sorts before every page already read and is listed by the next walk. A request
+    resolved during a walk leaves a status-filtered walk from the next page on. With ``include_total`` the page also
+    gives page.total, the requests matching the same filter when the page is read."""
+    F = FactRequest
+    q = select(F).where(F.tenant_id == ctx.tenant)
+    statuses = sorted(set(status)) if status else None
+    if statuses:
+        q = q.where(F.status.in_(statuses))
+    if not pagination.paged(limit, cursor):
+        return _fact_request_items(ctx.db, ctx.db.execute(q.order_by(F.created_at.desc(), F.request_id)).scalars().all())
+    pg = pagination.ListPage(ctx.db, f"fact-requests:{ctx.tenant}",
+                             {"sort": "created_at:desc,request_id", "status": statuses}, limit, cursor,
+                             pagination.instant, str)
+    base = q
+    if pg.after is not None:
+        q = q.where(pagination.after_newest_first(F.created_at, F.request_id, pg.after))
+    rows = ctx.db.execute(q.order_by(F.created_at.desc(), F.request_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: _fact_request_items(ctx.db, page),
+                     lambda fr: [pagination.instant_text(fr.created_at), fr.request_id],
+                     total=pg.count(base) if include_total else None)
 
 
 def _fact_request_entity(db, fr: FactRequest) -> str | None:

@@ -10,9 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 from sqlalchemy import and_, func, or_, select, tuple_
 
 from .. import pagination
+from ..pagination import (LIST_PAGE_DEFAULT, LIST_PAGE_MAX, IncludeTotal, PageCursor, PageLimit,  # noqa: F401
+                          after_newest_first as _after_newest_first, instant as _instant, instant_text as _instant_text,
+                          paged as _paged)
 from ..engines import assurance as asr
 from ..db import CELL_ID
 from ..engines import catalog, decision_history, governance, idempotency, satisfaction, selection, test_results
+from ..engines import control_status
 from ..engines.current_assurance import current_assurance
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       Compensation, RuleVersion,
@@ -113,58 +117,17 @@ EXCEPTION = entity_of(ExceptionRecord, "exception_id", "exception", entity=_exce
 # workflow state an exception, compensation or issue is in now. Rows versioned in record time are the exception: an
 # obligation is listed as the revision current at the watermark (see _obligations_page). Page size: 50 by default, at
 # most 200, as on the other cursor-paginated reads (GET /catalog/requirements, /catalog/inbox, /audit-events).
-LIST_PAGE_DEFAULT, LIST_PAGE_MAX = pagination.LIST_PAGE_DEFAULT, pagination.LIST_PAGE_MAX
-PageLimit, PageCursor = pagination.PageLimit, pagination.PageCursor
+# The page session itself is app/pagination.py ListPage (with LIST_PAGE_DEFAULT/MAX, PageLimit, PageCursor and the
+# order helpers imported above), shared with the other organisation lists that page (T3); with ``include_total`` the
+# four governance lists also give page.total (T3).
 
 
-def _paged(limit: int | None, cursor: str | None) -> bool:
-    return limit is not None or cursor is not None
-
-
-def _instant_text(value: datetime) -> str:
-    """A sort-position instant as a cursor carries it: the stored value's UTC instant (a naive value is that instant, as
-    ensure_utc reads it), so it compares equal to the stored value again on either database."""
-    return ensure_utc(value).isoformat()
-
-
-def _instant(text: str) -> datetime:
-    if not isinstance(text, str):
-        raise ValueError("not an instant")
-    return ensure_utc(datetime.fromisoformat(text))
-
-
-def _after_newest_first(column, id_column, after: tuple):
-    """The rows after ``after`` = (value, ID) in the order (column DESC, ID ASC). The mixed directions cannot be one
-    row-value comparison; ``column <= value`` is implied by the disjunction and is the bound an index can seek on (as
-    GET /catalog/inbox)."""
-    value, last_id = after
-    return and_(column <= value, or_(column < value, and_(column == value, id_column > last_id)))
-
-
-class _Page:
-    """One page of an assurance list's page session: the record watermark it is pinned to (the current one on the first
-    page, the cursor's after it), where the page starts, and the envelope it is answered in."""
+class _Page(pagination.ListPage):
+    """One page of an assurance list's page session (app/pagination.py ListPage), its cursor bound to the organisation,
+    the list and its sort as before."""
 
     def __init__(self, ctx: Ctx, register: str, sort: str, limit: int | None, cursor: str | None, *position_types):
-        self.limit = limit if limit is not None else LIST_PAGE_DEFAULT
-        self.fingerprint = pagination.query_fingerprint({"limit": self.limit, "sort": sort})
-        self.scope = f"assurance-{register}:{ctx.tenant}"
-        if cursor is None:
-            self.pinned, self.after, self.context = current_watermark(ctx.db)["record_seq"], None, None
-        else:
-            c = pagination.decode_cursor(cursor, scope=self.scope, query=self.fingerprint)
-            self.pinned, self.after, self.context = c["watermark"], pagination.position(c, *position_types), c["context"]
-
-    def answer(self, rows: list, items_of, position_of, context: dict | None = None) -> dict:
-        """``rows``: at most limit + 1 rows in the list's order, of which the page is the first ``limit``; the extra one
-        only says whether there is a next page. ``items_of(page rows)`` builds the items, ``position_of(row)`` the sort
-        position the next page starts after."""
-        more = len(rows) > self.limit
-        rows = rows[:self.limit]
-        nxt = (pagination.encode_cursor(scope=self.scope, query=self.fingerprint, position=position_of(rows[-1]),
-                                        watermark=self.pinned, context=context) if more else None)
-        return pagination.page(items_of(rows) if rows else [], next_cursor=nxt, limit=self.limit,
-                               watermark=_current_watermark(self.pinned))
+        super().__init__(ctx.db, f"assurance-{register}:{ctx.tenant}", {"sort": sort}, limit, cursor, *position_types)
 
 
 def _invalid_cursor() -> HTTPException:
@@ -218,10 +181,15 @@ def _obligations_page(ctx: Ctx, limit: int | None, cursor: str | None) -> dict:
 def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids, lineage_ids: list | None = None,
                     known_at: int | None = None) -> list[dict]:
     """The register items of ``rows``: each obligation revision with its definition, subject, current assurance, last frozen
-    snapshot and approved-exception count. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
+    snapshot and open-exception count. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
     subquery over the register's own predicate, or a page's IDs); ``lineage_ids``: the lineages whose snapshots and
     exceptions are read (None: the whole organisation's, as the default register reads them); ``known_at``: the
-    watermark a page is pinned to, past which a revision's closing is not yet known."""
+    watermark a page is pinned to, past which a revision's closing is not yet known.
+
+    ``open_exceptions`` counts the exceptions active now (T2, product-owner decision): APPROVED and in force at the
+    instant of the read (governance.in_force: valid_from at or before it, valid_to after it). An approved exception
+    that has expired or not yet started is not counted, nor is a revoked or rejected one; requests awaiting approval are
+    counted apart, as pending approvals (GET /dashboard/summary, GET /dashboard/tab-counts)."""
     definitions = {r.obligation_definition_id: r for r in db.execute(
         select(ObligationDefinition.obligation_definition_id, ObligationDefinition.key, ObligationDefinition.title,
                ObligationDefinition.schedule_kind, ObligationDefinition.coverage_mode)
@@ -229,14 +197,15 @@ def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids,
     subjects = {s.subject_id: s for s in db.execute(select(Subject).where(
         Subject.subject_id.in_(subject_ids))).scalars()}
     # Each lineage's current assurance (engines/current_assurance.py: of the period containing today, as the dashboard and
-    # the dossier choose it), its last frozen snapshot of any period, and the approved exceptions per target, over the
-    # organisation's rows. Every lineage of the organisation has a current revision, so these are the register's rows; a
+    # the dossier choose it), its last frozen snapshot of any period, and the open exceptions (approved, in force now) per
+    # target, over the organisation's rows. Every lineage of the organisation has a current revision, so these are the register's rows; a
     # row of another target is never looked up. Neither read is joined to the obligation table: a correlated join, planned
     # before a bulk load is analysed, re-read the obligation rows once per snapshot or exception. Scoped to the caller's
     # organisation in the query itself, as every other read here, not only by row-level security (which the SQLite
     # runtime does not have). A page reads its own lineages'.
     current = current_assurance(db, tenant, lineage_ids)
-    exception_scope = [ExceptionRecord.tenant_id == tenant, ExceptionRecord.state == "APPROVED"]
+    exception_scope = [ExceptionRecord.tenant_id == tenant, ExceptionRecord.state == "APPROVED",
+                       governance.in_force(ExceptionRecord, datetime.now(timezone.utc))]
     if lineage_ids is not None:
         exception_scope.append(ExceptionRecord.target_id.in_(lineage_ids))
     open_exceptions = dict(db.execute(
@@ -288,7 +257,10 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     # Only this organisation's records are shown; another's is treated as not found (DOM-INV-11), as on PostgreSQL.
     det = det if det is not None and det.tenant_id == ctx.tenant else None
     att = att if att is not None and att.tenant_id == ctx.tenant else None
-    exprs = satisfaction.versions(ctx.db, ctx.tenant, lineage)
+    # Read once: those recorded by the cutoff list the controls and the expression versions; all of them check each
+    # snapshot's pins (_expression_pins).
+    all_exprs = satisfaction.versions(ctx.db, ctx.tenant, lineage)
+    exprs = all_exprs
     if as_of_record_seq is not None:
         exprs = [e for e in exprs if e.record_seq <= as_of_record_seq]
     keys = set()
@@ -297,13 +269,20 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     subject = ctx.db.get(Subject, o.subject_id)
     controls = []
     now = datetime.now(timezone.utc)
-    for k in sorted(keys) if subject else []:  # without its subject no implementation can be resolved
+    resolving = sorted(keys) if subject else []  # without its subject no implementation can be resolved
+    # Read once for every key instead of per key: the keys' definitions (catalogue rows; a key is unique) and the
+    # subjects a selector leaf of this subject may resolve to (asr._leaf_subject_ids), as _resolve_impl reads them.
+    definitions = {d.key: d for d in ctx.db.execute(select(ControlDefinition).where(
+        ControlDefinition.key.in_(resolving))).scalars()} if resolving else {}
+    scope = asr._leaf_subject_ids(ctx.db, ctx.tenant, subject) if definitions else None
+    for k in resolving:
         # Known by the record watermark this answer echoes (TIM-REQ-017): the requested cutoff, or for a current read
         # the watermark read above (ZA-TIM-001 §03 CURRENT: known_at = latest committed watermark), never a record
         # committed while the dossier is being read.
         ci = asr._resolve_impl(ctx.db, ctx.tenant, k, subject, now - timedelta(days=1), now,
-                               as_of_record_seq if as_of_record_seq is not None else now_seq)
-        cd = ctx.db.execute(select(ControlDefinition).where(ControlDefinition.key == k)).scalars().first()
+                               as_of_record_seq if as_of_record_seq is not None else now_seq,
+                               definition=definitions.get(k), scope=scope)
+        cd = definitions.get(k)
         controls.append({"control_key": k, "title": cd.title if cd else k,
                          "implementation": to_dict(ci) if ci else None})
     rev_q = select(ObligationInstance).where(ObligationInstance.tenant_id == ctx.tenant,
@@ -311,22 +290,26 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     if as_of_record_seq is not None:
         rev_q = rev_q.where(ObligationInstance.record_from_seq <= as_of_record_seq)
     as_known = lambda row: _as_known(to_dict(row), as_of_record_seq)  # noqa: E731
-    revisions = [as_known(r) for r in ctx.db.execute(rev_q.order_by(ObligationInstance.record_from_seq,
-                                                                    ObligationInstance.revision_id)).scalars()]
+    # Read once: decision_history explains these same revisions (its query is this one).
+    revision_rows = ctx.db.execute(rev_q.order_by(ObligationInstance.record_from_seq,
+                                                  ObligationInstance.revision_id)).scalars().all()
+    revisions = [as_known(r) for r in revision_rows]
 
     snap_q = select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == ctx.tenant,
                                              AssuranceSnapshot.obligation_lineage_id == lineage)
     if as_of_record_seq is not None:
         snap_q = snap_q.where(AssuranceSnapshot.record_cutoff_seq <= as_of_record_seq)
-    by_id = {e.expression_version_id: e for e in satisfaction.versions(ctx.db, ctx.tenant, lineage)}
+    by_id = {e.expression_version_id: e for e in all_exprs}
     snap_rows = ctx.db.execute(snap_q.order_by(AssuranceSnapshot.created_at.desc(),
                                                AssuranceSnapshot.snapshot_id.desc())).scalars().all()
-    unplaced = 0
+    read_snapshots = {s.snapshot_id: s for s in snap_rows}  # the issues' source snapshots are among them
+    unplaced, seqs_read = 0, None
     if as_of_record_seq is not None:
         # A snapshot computed later for an earlier cutoff (AS_KNOWN_THEN) was not known at that cutoff: a historical read
         # lists only snapshots recorded by it (TIM-REQ-005/006). Their record sequence is the one their creation took
         # (the assurance.snapshot_created event written in the same transaction; the row has no column for it).
         recorded = _snapshot_record_seqs(ctx.db, ctx.tenant, [s.snapshot_id for s in snap_rows])
+        seqs_read = (set(read_snapshots), recorded)
         unplaced = sum(1 for s in snap_rows if s.snapshot_id not in recorded)
         snap_rows = [s for s in snap_rows if recorded.get(s.snapshot_id, as_of_record_seq + 1) <= as_of_record_seq]
     snapshots = [{**{k: v for k, v in to_dict(s).items() if k != "dependency_manifest"},
@@ -355,9 +338,12 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
 
     def at_cutoff(kind: str, key: str, row) -> dict:
         return {**to_dict(row), **then[kind][getattr(row, key)]} if then is not None else to_dict(row)
-    provenance = _provenance(ctx, det, as_of_record_seq, o=o)
-    history = decision_history.obligation_decision_history(ctx.db, ctx.tenant, lineage, as_of_record_seq)
-    issues, unplaced_issues = _issues_as_of(ctx, lineage, as_of_record_seq)
+    held: list = []  # rows read for one section and read again by a later one: held, they are not read twice
+    provenance = _provenance(ctx, det, as_of_record_seq, o=o, keep=held)
+    history = decision_history.obligation_decision_history(ctx.db, ctx.tenant, lineage, as_of_record_seq,
+                                                           revisions=revision_rows)
+    issues, unplaced_issues = _issues_as_of(ctx, lineage, as_of_record_seq, snapshots=read_snapshots,
+                                            recorded=seqs_read)
     return utc_instants({  # every instant on the wire as a UTC instant with "Z" (ZA-API-001 §03)
         "obligation": as_known(o),
         "definition": to_dict(od) if od else _missing("obligation_definition_id", o.obligation_definition_id, "key", "title"),
@@ -402,34 +388,40 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
     })
 
 
-def _issues_as_of(ctx: Ctx, lineage: str, as_of: int | None) -> tuple[list[dict], int]:
+def _issues_as_of(ctx: Ctx, lineage: str, as_of: int | None, *, snapshots: dict | None = None,
+                  recorded: tuple[set, dict] | None = None) -> tuple[list[dict], int]:
     """The obligation's issues, current or as known at ``as_of`` (governance.issue_states_at). A historical read lists
     only issues recorded by the cutoff, with the state and owner recorded by then; later remediation, verification or
-    closure events are not shown (TIM-REQ-006/015). Returns (issues, number not placeable at the cutoff)."""
+    closure events are not shown (TIM-REQ-006/015). Returns (issues, number not placeable at the cutoff).
+
+    ``snapshots``: snapshots the caller has already read, by ID; ``recorded``: the snapshot IDs whose record sequence the
+    caller has already looked up (_snapshot_record_seqs) and the sequences found. Neither is read again here."""
     rows = ctx.db.execute(select(Issue).where(Issue.tenant_id == ctx.tenant, Issue.dedupe_key.like(f"%{lineage}%"))
                           .order_by(Issue.created_at, Issue.issue_id)).scalars().all()
-    # STA §17 constituent control issues of each obligation-level issue (governance.constituent_control_issues: derived
-    # read-only from the issue's source snapshot; nothing is stored).
-    seqs = _snapshot_record_seqs(ctx.db, ctx.tenant, sorted({i.source_ref_id for i in rows
-                                                             if i.source_ref_type == "AssuranceSnapshot"}))
-
-    def with_trace(i: Issue, d: dict) -> dict:
-        trace = governance.constituent_control_issues(ctx.db, ctx.tenant, i, snapshot_seq=seqs.get(i.source_ref_id),
-                                                      as_of=as_of)
-        return {**d, "constituent_control_issues": trace} if trace is not None else d
+    listed, unplaced = [], 0
     if as_of is None:
-        return [with_trace(i, to_dict(i)) for i in rows], 0
-    hist = governance.issue_states_at(ctx.db, ctx.tenant, rows, as_of)
-    out, unplaced = [], 0
-    for i in rows:
-        h = hist[i.issue_id]
-        if h["known"] is None:
-            unplaced += 1
-        if not h["known"]:
-            continue
-        out.append(with_trace(i, {**to_dict(i), "state": h["state"], "owner_actor_id": h["owner_actor_id"],
-                                  "historical_state": {k: h[k] for k in ("source", "problem", "event_ids", "created_seq")}}))
-    return out, unplaced
+        listed = [(i, to_dict(i)) for i in rows]
+    else:
+        hist = governance.issue_states_at(ctx.db, ctx.tenant, rows, as_of)
+        for i in rows:
+            h = hist[i.issue_id]
+            if h["known"] is None:
+                unplaced += 1
+            if not h["known"]:
+                continue
+            listed.append((i, {**to_dict(i), "state": h["state"], "owner_actor_id": h["owner_actor_id"],
+                               "historical_state": {k: h[k] for k in ("source", "problem", "event_ids", "created_seq")}}))
+    # STA §17 constituent control issues of each listed obligation-level issue (governance.constituent_control_issues:
+    # derived read-only from the issue's source snapshot; nothing is stored), for all of them from one read per kind of
+    # record (governance.constituent_control_issues_for).
+    wanted = sorted({i.source_ref_id for i, _ in listed if i.source_ref_type == "AssuranceSnapshot"})
+    looked_up, found = recorded if recorded is not None else (set(), {})
+    seqs = {s: found[s] for s in wanted if s in found}
+    seqs.update(_snapshot_record_seqs(ctx.db, ctx.tenant, [s for s in wanted if s not in looked_up]))
+    traces = governance.constituent_control_issues_for(ctx.db, ctx.tenant, [i for i, _ in listed], snapshot_seqs=seqs,
+                                                       as_of=as_of, snapshots=snapshots)
+    return [{**d, "constituent_control_issues": traces[i.issue_id]} if traces[i.issue_id] is not None else d
+            for i, d in listed], unplaced
 
 
 def _snapshot_record_seqs(db, tenant: str, snapshot_ids: list[str]) -> dict[str, int]:
@@ -513,14 +505,18 @@ def create_expression_version(lineage: str, body: ExpressionVersionIn,
     return satisfaction.view(ctx.db, e)
 
 
-def _provenance(ctx: Ctx, det, as_of_record_seq: int | None = None, *, o: ObligationInstance | None = None) -> dict:
+def _provenance(ctx: Ctx, det, as_of_record_seq: int | None = None, *, o: ObligationInstance | None = None,
+                keep: list | None = None) -> dict:
     """Obligation -> adopted determination -> its evaluation -> the exact RuleVersion -> requirement versions,
     provisions and source snapshots (DOM §1 canonical chain; DOM §16 end-to-end trace).
 
     A link that cannot be followed is reported (INCOMPLETE, with the ID that could not be resolved), never shown as an
     absent provenance: another organisation's determination or evaluation is treated as not found (DOM-INV-11; row-level
     security hides it on PostgreSQL). The checks that the decision records agree with each other and with the obligation
-    are decision_history's; this section adds that the evaluation ran a rule of the obligation's own definition."""
+    are decision_history's; this section adds that the evaluation ran a rule of the obligation's own definition.
+
+    ``keep``: a list the caller holds, to which the evaluation and rule version read here are added, so a later read of
+    them in the same request (the dossier's decision_history) is answered by the session instead of the database."""
     p = catalog._problem
     head = [] if o is None or ctx.db.get(ObligationDefinition, o.obligation_definition_id) else [
         p("OBLIGATION_DEFINITION_MISSING", "INCOMPLETE", obligation_definition_id=o.obligation_definition_id)]
@@ -536,6 +532,8 @@ def _provenance(ctx: Ctx, det, as_of_record_seq: int | None = None, *, o: Obliga
         return {"binding_basis": "INCOMPLETE", "missing": True, "rule_version_id": None,
                 "determination_revision_id": det_ref, "integrity": catalog.integrity_verdict([*head, missing])}
     rule = ctx.db.get(RuleVersion, ev.rule_version_id)
+    if keep is not None:
+        keep += [ev, rule]
     evaluation = {"evaluation_id": ev.evaluation_id, "outcome": ev.outcome, "effective_at": ev.effective_at,
                   "record_cutoff_seq": ev.record_cutoff_seq, "input_bundle_hash": ev.input_bundle_hash,
                   "evaluator_build": ev.evaluator_build}
@@ -847,26 +845,40 @@ def _controls_page(ctx: Ctx, limit: int | None, cursor: str | None) -> dict:
 
 def _control_items(db, cis: list, window_from: datetime, now: datetime, cutoff: int) -> list[dict]:
     """The list items of ``cis``: each control with its definition, subject and current state derived over
-    [window_from, now] at record cutoff ``cutoff``."""
+    [window_from, now] at record cutoff ``cutoff``.
+
+    Added for the organisation dashboard (T1), every other field unchanged: ``latest_evaluation``, the control's latest
+    valid stored evaluation as known at ``cutoff`` for a window ended by ``now`` (null when it has none), and
+    ``needs_action``, whether it is in force at ``now`` and that evaluation is not OPERATING or missing
+    (engines/control_status; GET /dashboard/summary counts the same). Read for the whole page in one query.
+
+    The current states are derived for all of ``cis`` together (asr.control_states_at, T4.4): each row's state is
+    exactly control_state_at's for that control, and the records behind them are read once for the list, not once per
+    control, so the number of statements does not grow with the number of controls."""
     out = []
+    latest = (control_status.latest_valid_evaluations(db, cis[0].tenant_id, now, cutoff,
+                                                      [ci.control_implementation_id for ci in cis]) if cis else {})
     # The definitions and subjects the rows refer to, read once and held here so db.get() below finds them in the
     # session instead of querying for every control.
     refs = [*db.execute(select(ControlDefinition).where(
                 ControlDefinition.control_definition_id.in_({ci.control_definition_id for ci in cis}))).scalars(),
             *db.execute(select(Subject).where(Subject.subject_id.in_({ci.subject_id for ci in cis}))).scalars()]
-    for ci in cis:
+    states = asr.control_states_at(db, cis, window_from, now, cutoff)
+    for ci, ce in zip(cis, states):
         d = to_dict(ci)
         cd = db.get(ControlDefinition, ci.control_definition_id)
         d["definition"] = to_dict(cd)
         d["subject"] = db.get(Subject, ci.subject_id).display_name
-        try:
-            ce = asr.control_state_at(db, ci, window_from, now, cutoff)
+        if isinstance(ce, asr.AssuranceConfigurationError):  # shown as an error, never as a control state (STA §16)
+            d["current_state"] = {"state": None, "configuration_error": ce.detail, "window": "last 24h"}
+        else:
             d["current_state"] = {"state": ce["state"], "reason_codes": ce["reason_codes"], "window": "last 24h",
                                   "note": "Convenience view; authoritative state is the immutable ControlEvaluation.",
                                   "evaluation_id": ce["evaluation_id"], "record_watermark": _current_watermark(cutoff),
                                   "window_from": window_from, "window_to": now}
-        except asr.AssuranceConfigurationError as e:  # shown as an error, never as a control state (STA §16)
-            d["current_state"] = {"state": None, "configuration_error": e.detail, "window": "last 24h"}
+        row = latest.get(ci.control_implementation_id)
+        d["latest_evaluation"] = control_status.view(row)
+        d["needs_action"] = control_status.needs_action(ci, row, now)
         out.append(d)
     del refs
     return out
@@ -1236,24 +1248,27 @@ class ExceptionIn(BaseModel):
 
 
 @router.get("/exceptions")
-def list_exceptions(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def list_exceptions(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+                    ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     """The organisation's exceptions, newest valid_from first, then ID.
 
     With ``limit`` or ``cursor``: one page (T2-13, above). An exception is listed on the pages of a walk when it was
     requested by the walk's watermark (its record_seq, set when it is requested and never changed); a decision only
-    changes its state, which the item shows as it is when the page is read."""
+    changes its state, which the item shows as it is when the page is read. With ``include_total`` the page also gives
+    page.total, the walk's exceptions counted under the same watermark (T3)."""
     if not _paged(limit, cursor):
         return [to_dict(x) for x in ctx.db.execute(select(ExceptionRecord).where(ExceptionRecord.tenant_id == ctx.tenant)
                                                    .order_by(ExceptionRecord.valid_from.desc(),
                                                              ExceptionRecord.exception_id)).scalars()]
     X = ExceptionRecord
     pg = _Page(ctx, "exceptions", "valid_from:desc,exception_id", limit, cursor, _instant, str)
-    q = select(X).where(X.tenant_id == ctx.tenant, X.record_seq <= pg.pinned)
+    base = q = select(X).where(X.tenant_id == ctx.tenant, X.record_seq <= pg.pinned)
     if pg.after is not None:
         q = q.where(_after_newest_first(X.valid_from, X.exception_id, pg.after))
     rows = ctx.db.execute(q.order_by(X.valid_from.desc(), X.exception_id).limit(pg.limit + 1)).scalars().all()
     return pg.answer(rows, lambda page: [to_dict(x) for x in page],
-                     lambda x: [_instant_text(x.valid_from), x.exception_id])
+                     lambda x: [_instant_text(x.valid_from), x.exception_id],
+                     total=pg.count(base) if include_total else None)
 
 
 @router.post("/exceptions")
@@ -1359,25 +1374,27 @@ def propose_compensation(body: CompIn, ctx: Ctx = Depends(authorize("request_exc
 
 
 @router.get("/compensations")
-def list_compensations(limit: PageLimit = None, cursor: PageCursor = None,
+def list_compensations(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
                        ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     """The organisation's compensations, newest valid_from first, then ID.
 
     With ``limit`` or ``cursor``: one page (T2-13, above). A compensation is listed on the pages of a walk when it was
     proposed by the walk's watermark (its record_seq, set when it is proposed and never changed); a decision only changes
-    its status, which the item shows as it is when the page is read."""
+    its status, which the item shows as it is when the page is read. With ``include_total`` the page also gives
+    page.total, the walk's compensations counted under the same watermark (T3)."""
     if not _paged(limit, cursor):
         return [to_dict(c) for c in ctx.db.execute(select(Compensation).where(Compensation.tenant_id == ctx.tenant)
                                                    .order_by(Compensation.valid_from.desc(),
                                                              Compensation.compensation_id)).scalars()]
     C = Compensation
     pg = _Page(ctx, "compensations", "valid_from:desc,compensation_id", limit, cursor, _instant, str)
-    q = select(C).where(C.tenant_id == ctx.tenant, C.record_seq <= pg.pinned)
+    base = q = select(C).where(C.tenant_id == ctx.tenant, C.record_seq <= pg.pinned)
     if pg.after is not None:
         q = q.where(_after_newest_first(C.valid_from, C.compensation_id, pg.after))
     rows = ctx.db.execute(q.order_by(C.valid_from.desc(), C.compensation_id).limit(pg.limit + 1)).scalars().all()
     return pg.answer(rows, lambda page: [to_dict(c) for c in page],
-                     lambda c: [_instant_text(c.valid_from), c.compensation_id])
+                     lambda c: [_instant_text(c.valid_from), c.compensation_id],
+                     total=pg.count(base) if include_total else None)
 
 
 @router.post("/compensations/{comp_id}/decide")
@@ -1404,7 +1421,8 @@ def compensation_events(comp_id: str, ctx: Ctx = Depends(authorize(*DOSSIER_READ
 
 # ------------------------------------------------------------------ issues
 @router.get("/issues")
-def issues(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def issues(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+           ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     """The organisation's issues, newest first, then ID.
 
     With ``limit`` or ``cursor``: one page (T2-13, above). The issue row carries no record sequence; when an issue was
@@ -1413,7 +1431,8 @@ def issues(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depend
     by a cutoff). So an issue whose CREATED event is after the walk's watermark is not listed on its pages. An issue
     without one (raised before migration 0008, whose history starts with the 0008 BASELINE event) predates every walk
     and is always listed. A transition or an assignment changes only state and owner, which the item shows as they are
-    when the page is read."""
+    when the page is read. With ``include_total`` the page also gives page.total, the walk's issues counted by the same
+    rule (T3)."""
     # Newest first, as before; issues created at the same instant are ordered by their unique issue_id, never by
     # PostgreSQL's physical row order, which an UPDATE (a transition, an assignment) changes.
     if not _paged(limit, cursor):
@@ -1423,12 +1442,13 @@ def issues(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depend
     recorded_later = select(IssueEvent.event_id).where(
         IssueEvent.tenant_id == ctx.tenant, IssueEvent.issue_id == Issue.issue_id, IssueEvent.event_type == "CREATED",
         IssueEvent.record_seq > pg.pinned).exists()
-    q = select(Issue).where(Issue.tenant_id == ctx.tenant, ~recorded_later)
+    base = q = select(Issue).where(Issue.tenant_id == ctx.tenant, ~recorded_later)
     if pg.after is not None:
         q = q.where(_after_newest_first(Issue.created_at, Issue.issue_id, pg.after))
     rows = ctx.db.execute(q.order_by(Issue.created_at.desc(), Issue.issue_id).limit(pg.limit + 1)).scalars().all()
     return pg.answer(rows, lambda page: [to_dict(i) for i in page],
-                     lambda i: [_instant_text(i.created_at), i.issue_id])
+                     lambda i: [_instant_text(i.created_at), i.issue_id],
+                     total=pg.count(base) if include_total else None)
 
 
 class IssueRaiseIn(BaseModel):
@@ -1580,7 +1600,8 @@ def accept_risk(body: RiskIn, ctx: Ctx = Depends(authorize("approve_exception", 
 
 
 @router.get("/risk-acceptances")
-def risks(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def risks(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
+          ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     """The organisation's risk acceptances, newest valid_from first, then ID.
 
     With ``limit`` or ``cursor``: one page (T2-13, above), in the same stable order, so no risk acceptance is listed
@@ -1588,7 +1609,9 @@ def risks(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depends
     weakly consistent listing"): governance_risk_acceptance_revision records no record sequence or creation time, so a
     risk acceptance recorded during a walk is listed on a later page when its valid_from sorts after the page already
     read. page.watermark is the walk's watermark; this list's rows are not bounded by it. Bounding them needs a
-    record sequence on the row (a schema change), or an owner's acceptance of the weak consistency."""
+    record sequence on the row (a schema change), or an owner's acceptance of the weak consistency. With
+    ``include_total`` the page also gives page.total, the organisation's risk acceptances counted when the page is read
+    (as weakly consistent as the rows: one recorded during a walk is counted from then on) (T3)."""
     # The same order as the sibling governance lists (/exceptions, /compensations): newest valid_from first, then ID.
     if not _paged(limit, cursor):
         return [to_dict(r) for r in ctx.db.execute(select(RiskAcceptance).where(RiskAcceptance.tenant_id == ctx.tenant)
@@ -1596,9 +1619,10 @@ def risks(limit: PageLimit = None, cursor: PageCursor = None, ctx: Ctx = Depends
                                                              RiskAcceptance.risk_acceptance_id)).scalars()]
     R = RiskAcceptance
     pg = _Page(ctx, "risk-acceptances", "valid_from:desc,risk_acceptance_id", limit, cursor, _instant, str)
-    q = select(R).where(R.tenant_id == ctx.tenant)
+    base = q = select(R).where(R.tenant_id == ctx.tenant)
     if pg.after is not None:
         q = q.where(_after_newest_first(R.valid_from, R.risk_acceptance_id, pg.after))
     rows = ctx.db.execute(q.order_by(R.valid_from.desc(), R.risk_acceptance_id).limit(pg.limit + 1)).scalars().all()
     return pg.answer(rows, lambda page: [to_dict(r) for r in page],
-                     lambda r: [_instant_text(r.valid_from), r.risk_acceptance_id])
+                     lambda r: [_instant_text(r.valid_from), r.risk_acceptance_id],
+                     total=pg.count(base) if include_total else None)

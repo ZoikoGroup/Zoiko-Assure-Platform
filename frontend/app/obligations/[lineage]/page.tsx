@@ -24,6 +24,7 @@ import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceH
 import { codeLabel, countOf } from "@/lib/codes";
 import { AssuranceStatus } from "@/components/obligations/AssuranceStatus";
 import { isLookBack, snapshotStanding } from "@/lib/currentAssurance";
+import { dossierTabCounts } from "@/lib/tabCounts";
 
 export default function Dossier() {
   const { lineage } = useParams<{ lineage: string }>();
@@ -67,7 +68,9 @@ export default function Dossier() {
               ["Coverage mode (definition)", <CoverageBadge key="cov" mode={d.definition.coverage_mode} showMeaning />],
             ]} />
           </Card>
-          <Tabs tabs={["Overview", "Period assurance", "Expression & controls", "Occurrences", "Exceptions & compensation", "Legal basis", "Revisions"]} value={tab} onChange={setTab} id={tabsId} />
+          {/* Counts from this dossier as loaded, read again with it after every change (T2; lib/tabCounts.ts). */}
+          <Tabs tabs={["Overview", "Period assurance", "Expression & controls", "Occurrences", "Exceptions & compensation", "Legal basis", "Revisions"]} value={tab} onChange={setTab} id={tabsId}
+            counts={dossierTabCounts(d, Date.now())} />
           <TabPanel id={tabsId} value={tab}>
           {tab === "Overview" && <Overview d={d} name={name} go={setTab} freshIssueId={raised?.issue.issue_id ?? null} />}
           {tab === "Period assurance" && <Period d={d} lineage={lineage} reload={reload} onRaise={canRaise ? openRaise : undefined} />}

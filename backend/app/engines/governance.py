@@ -15,7 +15,7 @@ import copy
 from datetime import datetime, timezone
 from typing import Any
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -37,6 +37,14 @@ from ..models import (
     SatisfactionExpressionVersion,
 )
 from ..platform import audit, digest, emit, ensure_utc, lock_record_seq, next_record_seq
+
+
+def in_force(model, at: datetime):
+    """SQL predicate: a time-bounded governance record (an exception, a compensation or a risk acceptance) whose validity
+    [valid_from, valid_to) covers `at`: half-open, as every validity interval here (ZA-TIM-001), and open-ended when it
+    has no valid_to. The time test only; whether the record is APPROVED is the caller's to add (the obligation register's
+    open exceptions, the T2 tab counts)."""
+    return and_(model.valid_from <= at, or_(model.valid_to.is_(None), model.valid_to > at))
 
 
 # ==============================================================================
@@ -1116,12 +1124,26 @@ def issue_states_at(db: Session, tenant_id: str, issues, cutoff: int) -> dict[st
         ISSUE_HISTORY_INCONSISTENT (ambiguous order, a first event that is not CREATED/BASELINE, a broken from_state
         chain, a transition the workflow does not allow, or a projection that disagrees with a fully known history).
     Nothing is written; the current projection is never substituted for a missing history."""
+    return _issue_states(issues, _issue_events(db, tenant_id, issues), cutoff)
+
+
+def _issue_events(db: Session, tenant_id: str, issues) -> dict[str, list]:
+    """The recorded events of each of ``issues`` (this organisation's only), by issue ID, each issue's in record order
+    (record_seq, then event ID): one read for all of them."""
     ids = [i.issue_id for i in issues]
-    events = db.execute(select(IssueEvent).where(IssueEvent.tenant_id == tenant_id, IssueEvent.issue_id.in_(ids or ["-"]))
-                        .order_by(IssueEvent.record_seq, IssueEvent.event_id)).scalars().all()
+    by_issue: dict[str, list] = {}
+    for e in db.execute(select(IssueEvent).where(IssueEvent.tenant_id == tenant_id, IssueEvent.issue_id.in_(ids or ["-"]))
+                        .order_by(IssueEvent.record_seq, IssueEvent.event_id)).scalars():
+        by_issue.setdefault(e.issue_id, []).append(e)
+    return by_issue
+
+
+def _issue_states(issues, events: dict[str, list], cutoff: int) -> dict[str, dict]:
+    """issue_states_at() from the issues' events already read (_issue_events, which may hold other issues' events too):
+    nothing is read here, so one read can answer several cutoffs."""
     out: dict[str, dict] = {}
     for i in issues:
-        own = [e for e in events if e.issue_id == i.issue_id]
+        own = events.get(i.issue_id, [])
         recorded = [e for e in own if e.event_type != MIGRATION_BASELINE_EVENT]
         known = [e for e in own if e.record_seq <= cutoff]
         res = {"known": None, "state": None, "owner_actor_id": None, "source": None, "problem": None,
@@ -1177,56 +1199,107 @@ def constituent_control_issues(db: Session, tenant_id: str, issue: Issue, *, sna
     reported in ``problems`` (catalog._problem classes), never guessed.
 
     Returns None for an issue that is not raised from an obligation snapshot."""
+    seqs = {} if snapshot_seq is None else {issue.source_ref_id: snapshot_seq}
+    return constituent_control_issues_for(db, tenant_id, [issue], snapshot_seqs=seqs, as_of=as_of)[issue.issue_id]
+
+
+def constituent_control_issues_for(db: Session, tenant_id: str, issues, *, snapshot_seqs: dict[str, int],
+                                   as_of: int | None = None, snapshots: dict | None = None) -> dict[str, dict | None]:
+    """constituent_control_issues() of each of ``issues``, by issue ID: the same answer for each, from one read per kind
+    of record for all of them instead of reads per issue and per failing leaf (the dossier lists every issue of an
+    obligation, and each failure episode adds one whose leaves name the same implementations): the source snapshots,
+    the control evaluations and implementations their leaves name, the control issues with those conditions' identities,
+    and those issues' events (issue_states_at's, evaluated at each snapshot's record sequence and at ``as_of``).
+
+    ``snapshot_seqs``: by snapshot ID, the record sequence of each source snapshot that has one (the per-issue
+    ``snapshot_seq``). ``snapshots``: source snapshots the caller has already read, by ID; the others are read here.
+    Every read is limited to ``tenant_id``: another organisation's record is not found, which is what the per-issue
+    checks conclude from one (row-level security hides it on PostgreSQL). Problems and links keep each issue's leaf
+    order."""
     from ..models import AssuranceSnapshot, ControlEvaluation, ControlImplementation
     from .catalog import _problem
-    if issue.issue_type not in SNAPSHOT_VERIFIED_ISSUE_TYPES:
-        return None
-    out = {"basis": "DERIVED", "snapshot_id": None, "snapshot_record_seq": snapshot_seq, "control_issues": [],
-           "problems": []}
-    snap = db.get(AssuranceSnapshot, issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
-    if snap is None or snap.tenant_id != tenant_id:
-        out["problems"].append(_problem("SOURCE_SNAPSHOT_NOT_FOUND", "INCOMPLETE", snapshot_id=issue.source_ref_id))
-        return out
-    out["snapshot_id"] = snap.snapshot_id
-    leaves: dict[str, dict] = {}
-    for seg in snap.segments or []:
-        for leaf in seg.get("leaf_evaluations") or []:
-            if leaf.get("control_state") in CONTROL_ISSUE_TYPES and leaf.get("control_evaluation_id"):
-                leaves.setdefault(leaf["control_evaluation_id"], leaf)
-    if leaves and snapshot_seq is None:
-        out["problems"].append(_problem("SNAPSHOT_RECORD_SEQ_UNKNOWN", "INCOMPLETE", snapshot_id=snap.snapshot_id))
-        return out
-    for evaluation_id, leaf in leaves.items():
-        ce = db.get(ControlEvaluation, evaluation_id)
-        ci = db.get(ControlImplementation, ce.control_implementation_id) if ce is not None else None
-        if ce is None or ce.tenant_id != tenant_id or ci is None or ci.tenant_id != tenant_id:
-            out["problems"].append(_problem("CONTROL_EVALUATION_NOT_FOUND", "INCOMPLETE", control_evaluation_id=evaluation_id))
+    out: dict[str, dict | None] = {i.issue_id: None for i in issues}
+    traced = [i for i in issues if i.issue_type in SNAPSHOT_VERIFIED_ISSUE_TYPES]
+    held = dict(snapshots or {})
+    wanted = sorted({i.source_ref_id for i in traced if i.source_ref_type == "AssuranceSnapshot"} - held.keys())
+    if wanted:
+        held.update((s.snapshot_id, s) for s in db.execute(select(AssuranceSnapshot).where(
+            AssuranceSnapshot.tenant_id == tenant_id, AssuranceSnapshot.snapshot_id.in_(wanted))).scalars())
+    pending = []  # (trace, snapshot, its record sequence, its failing leaves by evaluation ID)
+    for issue in traced:
+        seq = snapshot_seqs.get(issue.source_ref_id)
+        trace = {"basis": "DERIVED", "snapshot_id": None, "snapshot_record_seq": seq, "control_issues": [],
+                 "problems": []}
+        out[issue.issue_id] = trace
+        snap = held.get(issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
+        if snap is None or snap.tenant_id != tenant_id:
+            trace["problems"].append(_problem("SOURCE_SNAPSHOT_NOT_FOUND", "INCOMPLETE", snapshot_id=issue.source_ref_id))
             continue
-        if ce.state != leaf["control_state"] or ci.control_implementation_id != leaf.get("control_implementation_id"):
-            out["problems"].append(_problem("CONTROL_EVALUATION_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id))
+        trace["snapshot_id"] = snap.snapshot_id
+        leaves: dict[str, dict] = {}
+        for seg in snap.segments or []:
+            for leaf in seg.get("leaf_evaluations") or []:
+                if leaf.get("control_state") in CONTROL_ISSUE_TYPES and leaf.get("control_evaluation_id"):
+                    leaves.setdefault(leaf["control_evaluation_id"], leaf)
+        if leaves and seq is None:
+            trace["problems"].append(_problem("SNAPSHOT_RECORD_SEQ_UNKNOWN", "INCOMPLETE", snapshot_id=snap.snapshot_id))
             continue
-        if ci.entity_id != snap.entity_id:
-            out["problems"].append(_problem("CONTROL_SCOPE_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id,
-                                            control_implementation_id=ci.control_implementation_id))
-            continue
-        kind, key = control_issue_identity(ci, ce)
-        candidates = db.execute(select(Issue).where(Issue.tenant_id == tenant_id, Issue.dedupe_key == key)
-                                .order_by(Issue.created_at, Issue.issue_id)).scalars().all()
-        then = issue_states_at(db, tenant_id, candidates, snapshot_seq)
-        active = [c for c in candidates if then[c.issue_id]["known"] and then[c.issue_id]["state"] is not None
-                  and then[c.issue_id]["state"] not in TERMINAL_ISSUE_STATES]
-        if len(active) != 1:
-            out["problems"].append(_problem("CONTROL_ISSUE_AMBIGUOUS" if active else "CONTROL_ISSUE_NOT_FOUND",
-                                            "MISMATCH" if active else "INCOMPLETE", control_evaluation_id=evaluation_id))
-            continue
-        linked = active[0]
-        entry = {"control_implementation_id": ci.control_implementation_id, "control_evaluation_id": evaluation_id,
-                 "control_state": ce.state, "control_issue_id": linked.issue_id, "issue_type": kind,
-                 "state": linked.state, "history_problem": None}
-        if as_of is not None:
-            h = issue_states_at(db, tenant_id, [linked], as_of)[linked.issue_id]
-            entry["state"], entry["history_problem"] = h["state"], h["problem"]
-        out["control_issues"].append(entry)
+        pending.append((trace, snap, seq, leaves))
+    evaluation_ids = sorted({e for *_, leaves in pending for e in leaves})
+    ces = {c.evaluation_id: c for c in db.execute(select(ControlEvaluation).where(
+        ControlEvaluation.tenant_id == tenant_id,
+        ControlEvaluation.evaluation_id.in_(evaluation_ids))).scalars()} if evaluation_ids else {}
+    implementation_ids = sorted({c.control_implementation_id for c in ces.values()})
+    cis = {c.control_implementation_id: c for c in db.execute(select(ControlImplementation).where(
+        ControlImplementation.tenant_id == tenant_id,
+        ControlImplementation.control_implementation_id.in_(implementation_ids))).scalars()} if implementation_ids else {}
+    plans, keys = [], set()  # per trace, each leaf's outcome in leaf order: a problem, or the control issue to look up
+    for trace, snap, seq, leaves in pending:
+        plan = []
+        for evaluation_id, leaf in leaves.items():
+            ce = ces.get(evaluation_id)
+            ci = cis.get(ce.control_implementation_id) if ce is not None else None
+            if ce is None or ce.tenant_id != tenant_id or ci is None or ci.tenant_id != tenant_id:
+                plan.append(_problem("CONTROL_EVALUATION_NOT_FOUND", "INCOMPLETE", control_evaluation_id=evaluation_id))
+            elif ce.state != leaf["control_state"] or ci.control_implementation_id != leaf.get("control_implementation_id"):
+                plan.append(_problem("CONTROL_EVALUATION_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id))
+            elif ci.entity_id != snap.entity_id:
+                plan.append(_problem("CONTROL_SCOPE_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id,
+                                     control_implementation_id=ci.control_implementation_id))
+            else:
+                kind, key = control_issue_identity(ci, ce)
+                keys.add(key)
+                plan.append((evaluation_id, ce, ci, kind, key))
+        plans.append((trace, seq, plan))
+    candidates: dict[str, list] = {}
+    if keys:
+        for c in db.execute(select(Issue).where(Issue.tenant_id == tenant_id, Issue.dedupe_key.in_(sorted(keys)))
+                            .order_by(Issue.created_at, Issue.issue_id)).scalars():
+            candidates.setdefault(c.dedupe_key, []).append(c)
+    events = _issue_events(db, tenant_id, [c for found in candidates.values() for c in found]) if candidates else {}
+    for trace, seq, plan in plans:
+        for step in plan:
+            if isinstance(step, dict):
+                trace["problems"].append(step)
+                continue
+            evaluation_id, ce, ci, kind, key = step
+            found = candidates.get(key, [])
+            then = _issue_states(found, events, seq)
+            active = [c for c in found if then[c.issue_id]["known"] and then[c.issue_id]["state"] is not None
+                      and then[c.issue_id]["state"] not in TERMINAL_ISSUE_STATES]
+            if len(active) != 1:
+                trace["problems"].append(_problem("CONTROL_ISSUE_AMBIGUOUS" if active else "CONTROL_ISSUE_NOT_FOUND",
+                                                  "MISMATCH" if active else "INCOMPLETE",
+                                                  control_evaluation_id=evaluation_id))
+                continue
+            linked = active[0]
+            entry = {"control_implementation_id": ci.control_implementation_id, "control_evaluation_id": evaluation_id,
+                     "control_state": ce.state, "control_issue_id": linked.issue_id, "issue_type": kind,
+                     "state": linked.state, "history_problem": None}
+            if as_of is not None:
+                h = _issue_states([linked], events, as_of)[linked.issue_id]
+                entry["state"], entry["history_problem"] = h["state"], h["problem"]
+            trace["control_issues"].append(entry)
     return out
 
 

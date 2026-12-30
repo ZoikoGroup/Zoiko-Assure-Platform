@@ -3,22 +3,24 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { api, useApi } from "@/lib/api";
+import { usePagedList } from "@/lib/usePagedList";
 import { ApiError } from "@/lib/errors";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
+import { invalidateActorDirectory } from "@/lib/useActorDirectory";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
 import { codeLabel, countOf } from "@/lib/codes";
 import { assignmentSourceText, permissionText, ROLE_CODES, roleLabel } from "@/lib/roles";
 import {
   accountChangeBlocked, accountRefusal, accountTarget, assignableRoles, canRevoke, changeReasonMax, changeRole, eventChange,
-  filterAssignments, filterByStatus, historyEvents, REASON_MAX, REASON_MIN, reasonProblem, retryRevocation, roleChangeRefusal, sameAssignment,
+  filterAssignments, historyEvents, REASON_MAX, REASON_MIN, reasonProblem, retryRevocation, roleChangeRefusal, sameAssignment,
   statusOf, type Assignment, type AssignmentEvent, type AssignmentView, type CatalogueRole, type ChangeOutcome,
   type DirectoryRow, type EffectiveAccess, type Read, type RetryOutcome, type Send,
 } from "@/lib/teamAccess";
 import {
   Badge, Card, Drawer, ErrorBox, ErrorState, Field, KV, LiveRegion, LoadingSkeleton, Modal, Notice, PageHeader, SearchInput, Select, Table,
-  TabPanel, Tabs, useAction, useToast,
+  TabPanel, Tabs, pagerFooter, useAction, useToast,
 } from "@/components/ui";
 import {
   canManage, deliveryText, inviteBody, inviteProblem, newRoleDraft, STATUS_TEXT as INVITATION_STATUS_TEXT, validityText,
@@ -28,6 +30,8 @@ import { AccountStatusBadge } from "@/components/AccountStatus";
 import { PlatformUsers } from "@/components/PlatformUsers";
 import { YourAccess } from "@/components/your-access/YourAccess";
 import { MemberSessions, YourSessions, type Session } from "@/components/your-access/Sessions";
+import { tabCountsChanged, type TabSection } from "@/lib/tabCounts";
+import { useTabCounts } from "@/lib/useTabCounts";
 
 /* Team & Access (WF-IAM-01 Identity & Access Directory, WF-IAM-02 Effective Access; ZA-IAM-001 §08, §22, §23).
    Everyone sees their own access and sessions. The directory and the role registry appear only for the roles the
@@ -98,6 +102,10 @@ function TeamAndAccess() {
   const pathname = usePathname();
   const tabsId = useId();
   const tab = directory && params.get("tab") !== "account" ? PEOPLE : ACCOUNT;
+  // The People tab's count (T2): active people, and open invitations apart, for those the invitations are served to;
+  // one read when the page opens, again after an invitation or account change made here (lib/tabCounts.ts).
+  const counted: TabSection[] = tenant && directory ? ["people", ...(canInvite ? ["invitations" as const] : [])] : [];
+  const count = useTabCounts(counted);
   const setTab = (t: string) => {
     const q = new URLSearchParams(window.location.search);
     if (t === ACCOUNT) q.set("tab", "account"); else q.delete("tab");
@@ -115,7 +123,8 @@ function TeamAndAccess() {
       {tenant ? (
         directory ? (
           <>
-            <Tabs id={tabsId} tabs={[PEOPLE, ACCOUNT]} value={tab} onChange={setTab} />
+            <Tabs id={tabsId} tabs={[PEOPLE, ACCOUNT]} value={tab} onChange={setTab}
+              counts={{ [PEOPLE]: count("people") }} secondaryCounts={{ [PEOPLE]: count("invitations") }} />
             <TabPanel id={tabsId} value={tab}>
               <div className="space-y-4">
                 {tab === PEOPLE ? (
@@ -138,7 +147,7 @@ function TeamAndAccess() {
       )}
       {/* Outside the tabs: if the address changes tab while the invitation is open (the browser's Back), the drawer and
           the request it may be sending stay where they are. */}
-      {inviting && <InviteMember onClose={() => setInviting(false)} onSent={() => setSent((n) => n + 1)} />}
+      {inviting && <InviteMember onClose={() => setInviting(false)} onSent={() => { setSent((n) => n + 1); tabCountsChanged(); }} />}
     </>
   );
 }
@@ -155,20 +164,25 @@ function Directory({ onInvite }: { onInvite?: () => void }) {
   if (q) qs.set("q", q);
   if (type) qs.set("actor_type", type);
   if (role) qs.set("role", role);
+  if (status) qs.set("status", status);
   const query = qs.toString();
-  const { data, error, loading, reload } = useApi<DirectoryRow[]>(`/actors${query ? `?${query}` : ""}`);
-  // The account status is read from the directory's own rows (GET /actors returns it); the server filters the rest.
-  const rows = data ? filterByStatus(data, status) : undefined;
+  // The server filters and counts, and the directory is read a page at a time (T3, lib/usePagedList.ts), by name. The
+  // account status filter reads an account with no status recorded as active, as this screen always did
+  // (lib/teamAccess.ts filterByStatus). New filters start again at the first page.
+  const list = usePagedList<DirectoryRow>(`/actors${query ? `?${query}` : ""}`);
+  const { items: rows, error, loading, reload } = list;
   const manage = tenant && holds(PANELS.role_registry.perms, me?.permissions);
   const [open, setOpen] = useState<DirectoryRow | null>(null);
   // The open person as the directory last read them (it is read again after every change), so the drawer shows their
-  // current account status; from the unfiltered rows, so a change that moves them out of the status filter keeps it open.
-  const openRow = open ? data?.find((r) => r.actor_id === open.actor_id) ?? open : null;
+  // current account status. A change that moves them out of the filters or off the page shown keeps the drawer open, on
+  // the row it was opened from; the drawer keeps the account status the change answered with.
+  const openRow = open ? rows?.find((r) => r.actor_id === open.actor_id) ?? open : null;
   const filtered = !!(q || type || role || status);
   return (
     <Card title={tenant ? `People and agents in ${me?.tenant_name ?? "your organisation"}` : "Zoiko staff accounts"}
       subtitle="Only people and external auditors can sign in. Agents and services act only through the authority granted to them."
-      actions={onInvite && <button type="button" className="btn-primary" onClick={onInvite}>Invite member</button>}>
+      actions={onInvite && <button type="button" className="btn-primary" onClick={onInvite}>Invite member</button>}
+      footer={pagerFooter(list, "Directory")}>
       <form className="mb-3 flex flex-wrap items-end gap-2" role="search" aria-label="Filter the directory"
         onSubmit={(e) => { e.preventDefault(); setQ(text.trim()); }}>
         <SearchInput aria-label="Name or email" placeholder="Name or email" maxLength={100} value={text} onChange={(e) => setText(e.target.value)}
@@ -181,7 +195,8 @@ function Directory({ onInvite }: { onInvite?: () => void }) {
         {filtered && <button type="button" className="btn-ghost" onClick={() => { setText(""); setQ(""); setType(""); setRole(""); setStatus(""); }}>Clear</button>}
       </form>
       <ErrorBox error={error} />
-      <Table head={["Actor", "Type", "Account", "Roles", "Authority basis", ...(manage ? [""] : [])]} empty={rows?.length === 0} loading={loading && !data}
+      <Table head={["Actor", "Type", "Account", "Roles", "Authority basis", ...(manage ? [""] : [])]} empty={rows?.length === 0} loading={loading && !rows}
+        busy={!!rows && !list.onPage}
         emptyTitle={filtered ? "No one matches these filters" : "No one in the directory yet"}
         emptyDescription={filtered ? "Change or clear the search and filters." : undefined}>
         {rows?.map((a) => (
@@ -197,8 +212,8 @@ function Directory({ onInvite }: { onInvite?: () => void }) {
           </tr>
         ))}
       </Table>
-      {filtered && rows && <p className="mt-2 text-[12px] text-slate-500">{rows.length} matching {rows.length === 1 ? "principal" : "principals"}. The role filter counts roles in force now at any scope.</p>}
-      {openRow && <Principal key={openRow.actor_id} actor={openRow} onClose={() => setOpen(null)} onChanged={reload} />}
+      {filtered && list.total !== undefined && <p className="mt-2 text-[12px] text-slate-500">{list.total} matching {list.total === 1 ? "principal" : "principals"}. The role filter counts roles in force now at any scope.</p>}
+      {openRow && <Principal key={openRow.actor_id} actor={openRow} onClose={() => setOpen(null)} onChanged={() => { reload(); tabCountsChanged(); invalidateActorDirectory(); }} />}
     </Card>
   );
 }
@@ -729,7 +744,7 @@ function Invitations({ version }: { version: number }) {
   const [withdraw, setWithdraw] = useState<Invitation | null>(null);
   const resend = useAction();
   const toast = useToast();
-  const reload = () => setLocal((n) => n + 1);
+  const reload = () => { setLocal((n) => n + 1); tabCountsChanged(); };
   const scope = (r: Invitation["roles"][number]) => r.scope_type === "LEGAL_ENTITY" ? (r.entity_name ?? "One legal entity") : "Whole organisation";
   return (
     <Card title="Invitations" subtitle="People invited to join the organisation. A link works once and expires; acceptance grants only the roles the inviter can still grant then."

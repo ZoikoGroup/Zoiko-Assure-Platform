@@ -5,6 +5,7 @@ import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { IMPLEMENT_PERMISSION, controlHref, controlsReturnHref, dossierHref, readShortcut } from "@/lib/controlShortcut";
 import { codeLabel } from "@/lib/codes";
+import { controlNeedsAction } from "@/lib/dashboardRules";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
@@ -19,7 +20,8 @@ export default function ControlsPage() {
 }
 
 type Initial = { control_key: string; subject_id: string };
-/** "attention": every control that is not operating, as the Overview's "Controls need action" counts them. */
+/** "attention": every control the server says needs action (GET /controls `needs_action`: in force, and its latest valid
+ *  evaluation is not operating or there is none), as the Overview's "Controls need action" counts them. */
 const ATTENTION = "attention";
 type Created = { id: string; key: string; subject: string };
 
@@ -43,7 +45,7 @@ function Controls() {
   const all = data ?? [];
   const states = [...new Set(all.map((c) => c.current_state.state).filter(Boolean) as string[])].sort();
   const stateOf = (c: any) => c.current_state.state as string | null;
-  const rows = all.filter((c) => (!stateFilter || (stateFilter === ATTENTION ? stateOf(c) !== "OPERATING" : stateOf(c) === stateFilter))
+  const rows = all.filter((c) => (!stateFilter || (stateFilter === ATTENTION ? controlNeedsAction(c) : stateOf(c) === stateFilter))
     && (!q || `${c.definition.title} ${c.definition.key} ${c.subject} ${c.method}`.toLowerCase().includes(q.toLowerCase())));
   const filtered = !!(stateFilter || q);
   const [form, setForm] = useState<{ initial?: Initial } | null>(null);
@@ -69,6 +71,7 @@ function Controls() {
         help={<>
           <p>Each control is implemented once per scope and reused by every obligation that references it. Its tests and their evidence show whether it operated.</p>
           <p>The current state is a convenience view, refreshed within 24 hours. The formal record is each control evaluation: it is fixed to its test window and to the records known when it was made, and it never changes afterwards.</p>
+          <p>&ldquo;Need action&rdquo; uses each control&apos;s latest valid evaluation: one made under its current test policy by the current evaluator, for a window that has ended. A control in force needs action when that evaluation is not operating, or when it has none.</p>
         </>}
         actions={<GuardedButton className="btn-primary" blocked={canImplement ? undefined : why(IMPLEMENT_PERMISSION)} onClick={() => { setCreated(null); setForm({}); }}>Implement control</GuardedButton>} />
       <PermissionNote perms={[IMPLEMENT_PERMISSION]} />
@@ -90,13 +93,13 @@ function Controls() {
           <ToolbarSearch label="Search controls by name, scope or method" placeholder="Search controls" value={q} onChange={(e) => setQ(e.target.value)} />
           <ToolbarSelect label="Filter by current state" value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}>
             <option value="">All states{data ? ` (${all.length})` : ""}</option>
-            <option value={ATTENTION}>Need action{data ? ` (${all.filter((c) => stateOf(c) !== "OPERATING").length})` : ""}</option>
+            <option value={ATTENTION}>Need action{data ? ` (${all.filter(controlNeedsAction).length})` : ""}</option>
             {states.map((x) => <option key={x} value={x}>{codeLabel(x)}{data ? ` (${all.filter((c) => stateOf(c) === x).length})` : ""}</option>)}
             {stateFilter && stateFilter !== ATTENTION && !states.includes(stateFilter) && <option value={stateFilter}>{codeLabel(stateFilter)} (0)</option>}
           </ToolbarSelect>
         </>}
         refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
-        <Table head={["Control", "Scope", "Method", "Owner", "Since", "Current state", "Reasons"]} empty={!!data && rows.length === 0} loading={!data && !error}
+        <Table head={["Control", "Scope", "Method", "Owner", "Since", "Current state", "Reasons", "Latest evaluation"]} empty={!!data && rows.length === 0} loading={!data && !error}
           emptyTitle={all.length ? "No controls match these filters" : "No controls implemented yet"}
           emptyDescription={all.length ? undefined : canImplement ? "Implement a control to start recording its tests and evidence." : "Controls appear here once a Control Owner implements them."}
           emptyAction={filtered && all.length ? <button type="button" className="btn-ghost" onClick={() => { setQ(""); setStateFilter(""); }}>Clear filters</button> : undefined}>
@@ -109,6 +112,7 @@ function Controls() {
               <td className="td text-xs">{fmtDate(c.valid_from)}</td>
               <td className="td"><Badge code={c.current_state.state} /></td>
               <td className="td text-xs text-slate-600"><ReasonList codes={c.current_state.reason_codes} /></td>
+              <td className="td"><LatestEvaluation e={c.latest_evaluation} /></td>
             </tr>
           ))}
         </Table>
@@ -121,6 +125,18 @@ function Controls() {
         if (ctx.implement) router.replace(controlsReturnHref(ctx.from), { scroll: false });
       }} />}
     </>
+  );
+}
+
+/** The control's latest valid evaluation (GET /controls `latest_evaluation`), which "Need action" is judged on: its state
+ *  and the end of its test window, or that there is none. */
+function LatestEvaluation({ e }: { e?: { state: string; window_from: string; window_to: string } | null }) {
+  if (!e) return <span className="whitespace-nowrap text-xs text-slate-500">None valid</span>;
+  return (
+    <span title={`Evaluation window ${fmtDate(e.window_from, true)} → ${fmtDate(e.window_to, true)}`}>
+      <Badge code={e.state} />
+      <span className="mt-0.5 block whitespace-nowrap text-[11px] text-slate-500">to {fmtDate(e.window_to)}</span>
+    </span>
   );
 }
 

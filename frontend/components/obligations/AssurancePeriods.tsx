@@ -43,7 +43,7 @@ export function AssurancePeriods() {
         ? <span className="text-xs text-slate-600" title={`Recorded as ${o.current_assurance.perspective}`}>{codeLabel(o.current_assurance.perspective)}</span> : "—" },
     { key: "cutoff", header: "Record cutoff", render: (o) => <span className="mono text-[11px] text-slate-600">{o.current_assurance?.record_cutoff_seq != null ? `#${o.current_assurance.record_cutoff_seq}` : "—"}</span> },
     { key: "exc", header: "Exceptions", sortValue: (o) => o.open_exceptions ?? 0,
-      render: (o) => o.open_exceptions ? <Badge tone="exception" label={`${o.open_exceptions} approved`} title="Approved exceptions are shown beside the state and never change it" /> : <span className="text-xs text-slate-500">None</span> },
+      render: (o) => o.open_exceptions ? <Badge tone="exception" label={`${o.open_exceptions} approved`} title="Approved exceptions in force now. They are shown beside the state and never change it" /> : <span className="text-xs text-slate-500">None</span> },
     { key: "snap", header: "Snapshot frozen", render: (o) => o.current_assurance?.created_at ? <span className="text-xs text-slate-500">{fmtDate(o.current_assurance.created_at, true)}</span> : "—" },
   ];
 

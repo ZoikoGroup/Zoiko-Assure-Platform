@@ -8,6 +8,8 @@ memory. Pinned here:
     across the cases they handled: no obligation; a definition or subject that cannot be found; no snapshot; snapshots
     tied on created_at (the snapshot ID decides, descending); closed earlier revisions (not listed); APPROVED and other
     exception states; another organisation's rows naming the same obligation lineage;
+  * the open-exception count is of the approved exceptions in force at the read (T2 product-owner decision): an expired
+    or not yet started approved exception is not counted, as no other state is;
   * the number of SQL statements does not grow with the number of obligations;
   * the order stays the record order (record_from_seq, then revision ID), ties included;
   * `current_assurance`, added since (H-A), is the exact per-snapshot answer; what it may state is in
@@ -28,13 +30,16 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select
 
 from conftest import H, add_principal
 from key_evidence_support import today_is
 
 TAG = secrets.token_hex(3).lower()
 AT = datetime(2026, 3, 4, 5, 6, 7, 123456, tzinfo=timezone.utc)
+# The end of the synthetic exceptions' validity: still ahead whenever the suite runs, so they are in force at the read
+# (the register counts only approved exceptions in force then, T2).
+IN_FORCE_UNTIL = datetime.now(timezone.utc) + timedelta(days=365)
 LARGE = 400
 
 
@@ -75,8 +80,10 @@ def _count(db, fn):
 
 def _reference(db, tenant):
     """The register as the per-row reads built it (the route before this change), for comparison only, with each row's
-    current assurance as the exact check of its snapshot gives it (engines/assurance.py not_current_because)."""
+    current assurance as the exact check of its snapshot gives it (engines/assurance.py not_current_because); its
+    open-exception count states the T2 rule on its own: approved, and in force at the read."""
     from app.engines.assurance import not_current_because
+    from app.routers import assurance as register
     from app.models import AssuranceSnapshot, ExceptionRecord, ObligationDefinition, ObligationInstance, Subject
     from app.platform import current_watermark, to_dict, utc_instants
     from app.routers.assurance import _missing
@@ -100,15 +107,19 @@ def _reference(db, tenant):
         why = not_current_because(db, snap, "probe") if snap else None
         shown = {k: getattr(snap, k) if snap else None for k in ("snapshot_id", "period_from", "period_to", "perspective",
                                                                  "record_cutoff_seq", "created_at")}
-        now = current_watermark(db)
+        known = current_watermark(db)
         d["current_assurance"] = utc_instants({
             "status": "NO_SNAPSHOT" if snap is None else "NOT_CURRENT" if why else snap.state,
             "state": snap.state if snap and not why else None, **shown, "not_current_because": why,
             "valid_at": datetime(2026, 3, 20, 12, tzinfo=timezone.utc),
-            "record_watermark": {"cell_id": now["cell_id"], "record_seq": now["record_seq"]}})
+            "record_watermark": {"cell_id": known["cell_id"], "record_seq": known["record_seq"]}})
+        now = register.datetime.now(timezone.utc)  # the read's own clock (within_the_period)
         d["open_exceptions"] = db.query(ExceptionRecord).filter(ExceptionRecord.tenant_id == tenant,
                                                                 ExceptionRecord.target_id == o.lineage_id,
-                                                                ExceptionRecord.state == "APPROVED").count()
+                                                                ExceptionRecord.state == "APPROVED",
+                                                                ExceptionRecord.valid_from <= now,
+                                                                or_(ExceptionRecord.valid_to.is_(None),
+                                                                    ExceptionRecord.valid_to > now)).count()
         out.append(d)
     return out
 
@@ -188,11 +199,11 @@ class _World:
             created_by="probe", created_at=at))
         return sid
 
-    def exception(self, tenant, target, state):
+    def exception(self, tenant, target, state, *, valid_from=AT, valid_to=IN_FORCE_UNTIL):
         from app.models import ExceptionRecord
         self.db.add(ExceptionRecord(exception_id=self._id("x"), tenant_id=tenant, target_type="OBLIGATION",
                                     target_id=target, reason="probe", state=state, requested_by="probe",
-                                    valid_from=AT, valid_to=AT + timedelta(days=90), record_seq=self.seq()))
+                                    valid_from=valid_from, valid_to=valid_to, record_seq=self.seq()))
 
     def flush(self):
         self.db.flush()
@@ -240,6 +251,8 @@ def test_the_register_is_the_per_row_result_on_mixed_data():
         no_subject = w.obligation(a, missing_subject, w.defs[2])
         for state in ("APPROVED", "APPROVED", "PENDING_APPROVAL", "REJECTED", "REVOKED"):
             w.exception(a, tied, state)
+        w.exception(a, tied, "APPROVED", valid_to=AT + timedelta(days=9))                  # expired: not counted
+        w.exception(a, tied, "APPROVED", valid_from=IN_FORCE_UNTIL - timedelta(days=30))   # not started: not counted
         w.exception(a, no_subject, "APPROVED")
         # Another organisation naming the same lineage: never counted, never shown.
         w.exception(b, tied, "APPROVED")

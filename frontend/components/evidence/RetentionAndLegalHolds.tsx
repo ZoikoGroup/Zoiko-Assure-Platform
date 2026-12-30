@@ -5,7 +5,7 @@ import { Lock } from "lucide-react";
 import { useApi } from "@/lib/api";
 import { codeText, DATA_CLASS_CODES } from "@/lib/codes";
 import { fmtDate } from "@/lib/format";
-import { A, Badge, Card, EmptyState, ErrorBox, KV, PageHeader, Table } from "@/components/ui";
+import { A, Badge, Card, EmptyState, ErrorBox, KV, ListTitle, PageHeader, Table } from "@/components/ui";
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 
 export function RetentionAndLegalHolds() {
@@ -21,10 +21,11 @@ export function RetentionAndLegalHolds() {
         help="Holds block erasure. Place or release a hold, or erase a payload, from the evidence record; each action is recorded on your organisation's evidence ledger." />
       <ErrorBox error={error} />
       <div className="space-y-4">
-        <Card title={`Active legal holds · ${held.length}`}>
+        {/* A count only once the list has loaded: never "· 0" while it loads or after it failed (T2, assessment item 4). */}
+        <Card title={<ListTitle label="Active legal holds" total={data ? held.length : undefined} />}>
           <EvidenceTable rows={held} loaded={data !== null} emptyText="No evidence is under legal hold." onHistory={setHistoryOf} />
         </Card>
-        <Card title={`Erased evidence · ${erased.length}`} subtitle="The active payload and its data key are destroyed; backup copies are retired as those backups expire. The manifest and ledger history remain.">
+        <Card title={<ListTitle label="Erased evidence" total={data ? erased.length : undefined} />} subtitle="The active payload and its data key are destroyed; backup copies are retired as those backups expire. The manifest and ledger history remain.">
           <EvidenceTable rows={erased} loaded={data !== null} emptyText="No evidence payload has been erased." />
         </Card>
         <Card title="Retention policies">

@@ -151,7 +151,12 @@ test("the staff directory is served to the Super Admin, lists tenant-less accoun
   assert.match(actors, /Depends\(authorize\([^)]*\*PLATFORM_READERS/);
   assert.match(actors, /else Actor\.tenant_id\.is_\(None\)/);
   assert.doesNotMatch(actors, /\baudit\(/, "a directory read writes no audit record");
-  assert.match(actors, /d = to_dict\(a\)/, "each row carries the actor's own columns (actor_id, display_name, tenant_id)");
+  // Each row carries the actor's own columns (actor_id, display_name, tenant_id): every row, whole list or page (T3), is
+  // made by _actor_items from the org_actor row itself.
+  assert.match(actors, /return _actor_items\(db, \[a for a in db\.execute\(query\)\.scalars\(\) if holders is None or a\.actor_id in holders\]\)/);
+  assert.match(actors, /lambda page: _actor_items\(db, \[a for a, _ in page\]\)/);
+  assert.match(block(CORE, "def _actor_items("), /d = to_dict\(a\)/, "each row carries the actor's own columns (actor_id, display_name, tenant_id)");
+  assert.doesNotMatch(block(CORE, "def _actor_items("), /\baudit\(/, "a directory read writes no audit record");
 });
 
 /* ------------------------------------------------------------------------------------------------------- helpers */
@@ -340,7 +345,9 @@ test("BE-02: which staff accounts the Super Admin may change: people only, never
 
 test("BE-02: the status the page shows comes from the record or the staff directory", () => {
   assert.match(PLATFORM, /"email": a\.email,\n\s+"status": a\.status\}/, "the record's admins carry their account status");
-  assert.match(block(CORE, '@router.get("/actors")'), /d = to_dict\(a\)/, "the staff directory serialises every column, status included");
+  // Every row, whole list or page (T3), is made by _actor_items, which serialises every column, status included.
+  assert.equal(block(CORE, '@router.get("/actors")').match(/_actor_items\(db, /g)?.length, 2, "the whole list and a page");
+  assert.match(block(CORE, "def _actor_items("), /d = to_dict\(a\)/, "the staff directory serialises every column, status included");
   assert.match(MODELS, /status: Mapped\[str\] = mapped_column\(String\(16\), default=ACCOUNT_ACTIVE/);
   assert.equal(accountStatus("ACTIVE"), "ACTIVE");
   assert.equal(accountStatus("DEACTIVATED"), "DEACTIVATED");

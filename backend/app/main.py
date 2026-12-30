@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import auth, cors, environment, federation, invitations, logs, mfa_pause, ratelimit, registration, step_up, webauthn_config
+from .compression import GZipJSONMiddleware
 from .copilot import router as copilot_router
 from .db import check_database
 from .limits import BodyLimit, default_limit
@@ -107,6 +108,9 @@ app.add_middleware(BodyLimit, default=default_limit(), paths={
     "/api/packages/verify-upload": evidence.verify_upload_body_limit,
     "/api/evidence/upload": evidence.upload_body_limit})
 app.add_middleware(logs.RequestContext)  # around the body limit, whose 413 has a reference too; inside CORS, as above
+# Response compression (T4.9, app/compression.py): gzip for JSON responses of 1 KiB or more, never under /api/auth/ or
+# for a response marked no-store. Added before CORS, so CORS stays the outer layer.
+app.add_middleware(GZipJSONMiddleware)
 cors.install(app)  # exact ZA_CORS origins; anything else in it stops the API here (app/cors.py)
 
 ROUTERS = (auth.router, registration.router, federation.router, step_up.router, core.router, catalog.router, rules.router, applicability.router, assurance.router, evidence.router,

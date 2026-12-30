@@ -2,22 +2,31 @@
 
 import { type ReactNode, Suspense, useId, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { ApiError, api, useApi } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
+import { usePagedList } from "@/lib/usePagedList";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
 import { useAuth } from "@/lib/actor";
 import { closureKind, singleFlight, type Issue, type IssueAction } from "@/lib/issues";
-import { A, Badge, Card, ConfirmDialog, ErrorBox, GuardedButton, ExceptionBadge, KV, ListCard, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, useAction, useRetrievedAt, useToast } from "@/components/ui";
+import { A, Badge, Card, ConfirmDialog, ErrorBox, GuardedButton, ExceptionBadge, KV, ListCard, LiveRegion, Modal, Notice, PageHeader, PermissionNote, ReasonField, Table, TabPanel, Tabs, pagerFooter, useAction, useRetrievedAt, useToast } from "@/components/ui";
 import { CompensationSoDNote } from "@/components/CompensationSoD";
 import { AssignOwnerDialog, IssueActionButtons, IssueDrawer, SeverityBadge, TransitionDialog, VerifiedCloseDialog } from "@/components/issues/IssueLifecycle";
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 import { codeLabel } from "@/lib/codes";
+import { GOVERNANCE_TAB_COUNTS, tabCountsChanged, type TabCount } from "@/lib/tabCounts";
+import { useTabCounts } from "@/lib/useTabCounts";
 
 /* The open tab is part of the address (?tab=compensations|issues|risks; none for Exceptions), so the links that lead to
    the Issues tab (an obligation's dossier, a control evaluation, an evidence integrity failure, the Overview) open it,
    and Back returns to it (H16). Other parameters in the address are kept. */
 const GOV_TABS = [["exceptions", "Exceptions"], ["compensations", "Compensations"], ["issues", "Issues"], ["risks", "Risk acceptances"]] as const;
+/* Each tab's count (T2): pending approvals (the viewer's own included), open issues, risk acceptances in force; one read
+   when the page opens, again after a change made here or a list's Refresh (lib/tabCounts.ts). */
+/* Each list is read a page at a time (T3, lib/usePagedList.ts), in the server's order (newest validity or creation
+   first), with its total counted by the server. A decision re-reads the page on screen; a new risk acceptance, which may
+   sort onto any page, reads the first page again. */
+const COUNTED = Object.values(GOVERNANCE_TAB_COUNTS);
 
 export default function Governance() {
   return <Suspense fallback={null}><GovernanceView /></Suspense>;
@@ -36,6 +45,9 @@ function GovernanceView() {
     router.replace(s ? `${pathname}?${s}` : pathname, { scroll: false });
   };
   const tabsId = useId();
+  const count = useTabCounts(COUNTED);
+  const counts: Record<string, TabCount | undefined> = Object.fromEntries(
+    Object.entries(GOVERNANCE_TAB_COUNTS).map(([label, section]) => [label, count(section)]));
   return (
     <>
       <PageHeader spec="WF-STA-04 · ZA-STA-001 §§12-15" title="Findings & Actions"
@@ -43,7 +55,7 @@ function GovernanceView() {
         help="Governance treatments are recorded beside assurance state and never rewrite it. Approval needs an authorised human, and an exception cannot be approved by the person who requested it. New exceptions and compensating controls are requested from an obligation's dossier." />
       <PermissionNote perms={["approve_exception", "approve_compensation", "manage_issues"]}
         actions={{ approve_exception: "Decide exceptions and risk acceptances", approve_compensation: "Decide compensating controls", manage_issues: "Assign, move and close issues" }} />
-      <Tabs id={tabsId} tabs={["Exceptions", "Compensations", "Issues", "Risk acceptances"]} value={tab} onChange={setTab} />
+      <Tabs id={tabsId} tabs={["Exceptions", "Compensations", "Issues", "Risk acceptances"]} value={tab} onChange={setTab} counts={counts} />
       <TabPanel id={tabsId} value={tab}>
         {tab === "Exceptions" && <Exceptions />}
         {tab === "Compensations" && <Compensations />}
@@ -55,7 +67,9 @@ function GovernanceView() {
 }
 
 function Exceptions() {
-  const { data, error, loading, reload } = useApi<any[]>("/exceptions");
+  const list = usePagedList<any>("/exceptions");
+  const { items: data, error, loading } = list;
+  const reload = () => { list.reload(); tabCountsChanged(); };  // the tab counts are read again with the list
   const retrievedAt = useRetrievedAt({ loading, error, data });
   const { can, why } = useCan();
   // The server refuses an approval by the person who requested the exception (engines/governance.py decide_exception:
@@ -74,9 +88,9 @@ function Exceptions() {
     <p>Exception on {x.target_type.toLowerCase()} <span className="mono text-xs">{x.target_id.slice(0, 8)}…</span>, valid {fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}. Requested because: &ldquo;{x.reason}&rdquo;</p>
   );
   return (
-    <ListCard title="Exceptions" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
+    <ListCard title="Exceptions" total={list.total} refresh={{ loading, onRefresh: reload, at: retrievedAt }} footer={pagerFooter(list, "Exceptions")}>
       <ErrorBox error={error} />
-      <Table head={["Target", "Reason", "Validity", "State", "Requested by", "Approved by", ""]} empty={data?.length === 0} loading={!data && !error}
+      <Table head={["Target", "Reason", "Validity", "State", "Requested by", "Approved by", ""]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
         emptyTitle="No exceptions recorded" emptyDescription="Exceptions are requested from an obligation's dossier.">
         {data?.map((x) => (
           <tr key={x.exception_id}>
@@ -120,7 +134,9 @@ function Exceptions() {
 }
 
 function Compensations() {
-  const { data, error, loading, reload } = useApi<any[]>("/compensations");
+  const list = usePagedList<any>("/compensations");
+  const { items: data, error, loading } = list;
+  const reload = () => { list.reload(); tabCountsChanged(); };  // the tab counts are read again with the list
   const retrievedAt = useRetrievedAt({ loading, error, data });
   const a = useAction();
   const { can, why } = useCan();
@@ -132,12 +148,12 @@ function Compensations() {
   const decide = (id: string, decision: string) => a.run(() => send(id, decision));
   const compensating = (c: any) => c.compensating_expression.control_key ?? c.compensating_expression.children?.map((k: any) => k.control_key).join(" AND ");
   return (
-    <ListCard title="Compensations" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
+    <ListCard title="Compensations" total={list.total} refresh={{ loading, onRefresh: reload, at: retrievedAt }} footer={pagerFooter(list, "Compensations")}>
       <Notice>Approving a compensation creates a new versioned satisfaction expression with an explicit compensation branch. The trace then shows “satisfied via approved compensation”.</Notice>
       <div className="mt-3"><CompensationSoDNote id={sodId} stage="approve" /></div>
       <ErrorBox error={error || a.error} />
       <div className="mt-3">
-        <Table head={["Obligation", "Primary control", "Compensating expression", "Rationale", "Validity", "Status", "Proposed / approved by", ""]} empty={data?.length === 0} loading={!data && !error}
+        <Table head={["Obligation", "Primary control", "Compensating expression", "Rationale", "Validity", "Status", "Proposed / approved by", ""]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
           emptyTitle="No compensating controls proposed" emptyDescription="Compensating controls are proposed from an obligation's dossier.">
           {data?.map((c) => (
             <tr key={c.compensation_id}>
@@ -211,7 +227,8 @@ function CompensationSummary({ c, id, compensating, name }: { c: any; id: string
    successful request shows the issue it returned and re-reads the list and history; a refused one re-reads them too,
    so no state the backend no longer holds stays on screen. */
 function Issues() {
-  const { data, error, loading, reload, setData } = useApi<Issue[]>("/issues");
+  const list = usePagedList<Issue>("/issues");
+  const { items: data, error, loading, reload } = list;
   const retrievedAt = useRetrievedAt({ loading, error, data });
   const { can, why } = useCan();
   const name = useActorNames();
@@ -221,9 +238,9 @@ function Issues() {
   const [version, setVersion] = useState(0);  // bumped after every request, so open history and candidate reads refresh
   const allowed = can("manage_issues");
   const find = (id: string) => data?.find((i) => i.issue_id === id);
-  const refresh = () => { reload(); setVersion((v) => v + 1); };
+  const refresh = () => { reload(); setVersion((v) => v + 1); tabCountsChanged(); };
   const done = (result: Issue, message: string) => {
-    setData((rows) => rows?.map((r) => (r.issue_id === result.issue_id ? result : r)) ?? rows);
+    list.setItems((rows) => rows.map((r) => (r.issue_id === result.issue_id ? result : r)));
     setPending(null);
     refresh();
     toast(message, "good");
@@ -237,9 +254,9 @@ function Issues() {
   const common = target ? { issue: target, name, onClose: () => setPending(null), onDone: done, onFailed: refresh } : null;
   return (
     <ListCard title="Issues" subtitle="Closing an issue never changes assurance state. A new evaluation has to prove the remediation."
-      total={data?.length} refresh={{ loading, onRefresh: refresh, at: retrievedAt }}>
+      total={list.total} refresh={{ loading, onRefresh: refresh, at: retrievedAt }} footer={pagerFooter(list, "Issues")}>
       <ErrorBox error={error} />
-      <Table head={["Issue", "Type", "Severity", "Priority", "State", "Owner", "Source", "Created", "Actions"]} empty={data?.length === 0} loading={!data && !error}
+      <Table head={["Issue", "Type", "Severity", "Priority", "State", "Owner", "Source", "Created", "Actions"]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
         emptyTitle="No issues raised" emptyDescription="Issues are raised from an obligation's dossier, a control evaluation or an evidence record.">
         {data?.map((i) => (
           <tr key={i.issue_id}>
@@ -303,7 +320,11 @@ function ReasonDialog({ title, children, label, required, confirm, dismiss = "Ca
 }
 
 function Risks() {
-  const { data, error, loading, reload } = useApi<any[]>("/risk-acceptances");
+  const list = usePagedList<any>("/risk-acceptances");
+  const { items: data, error, loading } = list;
+  const reload = () => { list.reload(); tabCountsChanged(); };  // the tab counts are read again with the list
+  // After a new acceptance (or one that may have been recorded): the first page again, as it may sort onto any page.
+  const restart = () => { list.restart(); tabCountsChanged(); };
   const retrievedAt = useRetrievedAt({ loading, error, data });
   // Today on this computer's calendar, as the date input holds it (YYYY-MM-DD): never empty, and never the previous day
   // as the UTC date would be shortly after midnight east of Greenwich.
@@ -324,18 +345,18 @@ function Risks() {
     try {
       await api("/risk-acceptances", { method: "POST", json: { ...f, valid_from: new Date(f.valid_from).toISOString(), valid_to: f.valid_to ? new Date(f.valid_to).toISOString() : null } });
     } catch (e) {
-      if (mayHaveBeenSaved(e)) { reload(); setOutcome({ tone: "warn", text: "The risk acceptance may have been recorded. Check the list before trying again." }); }
+      if (mayHaveBeenSaved(e)) { restart(); setOutcome({ tone: "warn", text: "The risk acceptance may have been recorded. Check the list before trying again." }); }
       throw e;
     }
     setF({ scope_ref: "", residual_risk_statement: "", valid_from: today(), valid_to: "" });
     setOutcome({ tone: "good", text: "Risk acceptance recorded." });
-    reload();
+    restart();
   }));
   return (
     <div className="grid gap-4 lg:grid-cols-2">
-      <ListCard title="Risk acceptances" total={data?.length} refresh={{ loading, onRefresh: reload, at: retrievedAt }}>
+      <ListCard title="Risk acceptances" total={list.total} refresh={{ loading, onRefresh: reload, at: retrievedAt }} footer={pagerFooter(list, "Risk acceptances")}>
         <ErrorBox error={error} />
-        <Table head={["Scope", "Residual risk", "Approver", "Validity"]} empty={data?.length === 0} loading={!data && !error}
+        <Table head={["Scope", "Residual risk", "Approver", "Validity"]} empty={data?.length === 0} loading={!data && !error} busy={!!data && !list.onPage}
           emptyTitle="No risk acceptances recorded">
           {data?.map((r) => (
             <tr key={r.risk_acceptance_id}><td className="td mono text-xs">{r.scope_ref}</td><td className="td text-sm">{r.residual_risk_statement}</td>

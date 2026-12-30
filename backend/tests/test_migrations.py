@@ -95,7 +95,13 @@ POST_BASELINE_COLUMNS = {("auth_session", "token_hash"): "0006", ("org_actor", "
                          ("org_tenant", "size_band"): "0019", ("org_tenant", "business_phone"): "0019",
                          ("org_tenant", "business_address"): "0019"}
 # Indexes that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
-POST_BASELINE_INDEXES = {("org_actor", "uq_org_actor_email_lower"): "0014"}
+POST_BASELINE_INDEXES = {("org_actor", "uq_org_actor_email_lower"): "0014",
+                         ("assurance_obligation_instance_revision", "ix_obligation_instance_subject"): "0025",
+                         ("evidence_source_run", "ix_source_run_installation_started"): "0025",
+                         ("assurance_control_evaluation", "ix_control_evaluation_digest"): "0025",
+                         ("platform_audit_event", "ix_audit_event_tenant_seq"): "0025",
+                         ("applicability_determination_revision", "ix_determination_current"): "0025",
+                         ("evidence_ledger_checkpoint", "ix_ledger_checkpoint_tenant"): "0025"}
 POST_BASELINE_TABLES = {
     "assurance_exception_event": "0008",
     "assurance_compensation_event": "0008",

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, bindparam, func, select, text
 from sqlalchemy.orm import Session
 
 from ..db import CELL_ID, DATA_DIR
@@ -193,6 +193,7 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
 # invalidated or erased evidence (EVD §13 "supersede/invalidate prior as appropriate") does not make the item usable
 # again, and nothing brings an erased payload back (EVD §14 "The current artifact projection is ERASED").
 _ENDINGS = {"SUPERSEDED": "SUPERSEDED", "INVALIDATED": "INVALIDATED", "PAYLOAD_ERASED": "ERASED"}
+LIFECYCLE_EVENT_TYPES = tuple(_ENDINGS)  # the only events _fold_lifecycle acts on
 
 
 def _fold_lifecycle(event_types) -> str:
@@ -209,9 +210,11 @@ def lifecycle(db: Session, art: EvidenceArtifact) -> str:
 
 def lifecycles(db: Session, tenant_id: str, arts: list) -> dict[str, str]:
     """lifecycle() for a tenant's artifacts (or rows with their evidence_id) from one read of its ledger, for list
-    views (one query, not one per artifact). For one page, only the events of its artifacts are read."""
+    views (one query, not one per artifact). Only the event types _fold_lifecycle acts on are read (every other event
+    leaves the lifecycle as it was, T1), and for one page only the events of its artifacts."""
     events: dict[str, list[str]] = {}
-    q = select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type).where(EvidenceLedgerEvent.tenant_id == tenant_id)
+    q = select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type).where(
+        EvidenceLedgerEvent.tenant_id == tenant_id, EvidenceLedgerEvent.event_type.in_(LIFECYCLE_EVENT_TYPES))
     if len(arts) <= 200:
         q = q.where(EvidenceLedgerEvent.evidence_id.in_([a.evidence_id for a in arts]))
     for evidence_id, event_type in db.execute(q.order_by(EvidenceLedgerEvent.ledger_seq)):
@@ -240,10 +243,24 @@ def active_hold(db: Session, art: EvidenceArtifact) -> LegalHold | None:
                                               LegalHold.status == "ACTIVE")).scalars().first()
 
 
+def _active_holds(tenant_id: str) -> tuple:
+    """The tenant's legal holds in force (status ACTIVE): what held_evidence_ids and held_evidence_count read."""
+    return LegalHold.tenant_id == tenant_id, LegalHold.status == "ACTIVE"
+
+
 def held_evidence_ids(db: Session, tenant_id: str) -> set[str]:
     """The tenant's artifacts that active_hold() would find a hold for, in one query (list views)."""
-    return set(db.execute(select(LegalHold.evidence_id).where(LegalHold.tenant_id == tenant_id,
-                                                              LegalHold.status == "ACTIVE")).scalars())
+    return set(db.execute(select(LegalHold.evidence_id).where(*_active_holds(tenant_id))).scalars())
+
+
+def held_evidence_count(db: Session, tenant_id: str) -> int:
+    """How many of the tenant's artifacts are under a legal hold in force: the artifacts GET /evidence shows with
+    legal_hold true (held_evidence_ids), each counted once however many holds it has, counted in the database (T2 tab
+    counts: the Retention & Legal Holds tab)."""
+    return db.execute(select(func.count(func.distinct(LegalHold.evidence_id))).select_from(LegalHold)
+                      .join(EvidenceArtifact, and_(EvidenceArtifact.evidence_id == LegalHold.evidence_id,
+                                                   EvidenceArtifact.tenant_id == tenant_id))
+                      .where(*_active_holds(tenant_id))).scalar_one()
 
 
 def _key_opens_neighbours(db: Session, art: EvidenceArtifact) -> bool:
@@ -457,12 +474,38 @@ def tenant_leaf(cp: LedgerCheckpoint, tenant_id: str) -> dict | None:
     return None
 
 
-def tenant_checkpoints(db: Session, tenant_id: str) -> list[tuple[LedgerCheckpoint, dict]]:
-    """The organisation's own checkpoints (tenant_leaf), newest first, each with its leaf. evidence_ledger_checkpoint has
-    no tenant column and no RLS: every organisation's checkpoints are in it, so this filter is what keeps another
-    organisation's checkpoints, and the cell checkpoints, out of an organisation's view (security review L1)."""
-    rows = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().all()
-    return [(cp, leaf) for cp in rows if (leaf := tenant_leaf(cp, tenant_id)) is not None]
+# tenant_leaf's test in SQL, for each database the app runs on: exactly one leaf, an object whose tenant_id is the
+# organisation's ID as a JSON string. The database then returns the organisation's own checkpoints instead of every
+# checkpoint in the cell (T4.11). The JSON path is written out rather than bound, so the statement's expression is the
+# same on every call. The CASE keeps json_array_length (which PostgreSQL refuses for a value that is not an array) from
+# seeing any other value.
+_OWN_CHECKPOINT_SQL = {
+    "postgresql": "(CASE WHEN json_typeof(evidence_ledger_checkpoint.leaves) = 'array' "
+                  "THEN json_array_length(evidence_ledger_checkpoint.leaves) END = 1 "
+                  "AND json_typeof(evidence_ledger_checkpoint.leaves -> 0 -> 'tenant_id') = 'string' "
+                  "AND (evidence_ledger_checkpoint.leaves -> 0 ->> 'tenant_id') = :checkpoint_tenant)",
+    "sqlite": "(CASE WHEN json_type(evidence_ledger_checkpoint.leaves) = 'array' "
+              "THEN json_array_length(evidence_ledger_checkpoint.leaves) END = 1 "
+              "AND json_type(evidence_ledger_checkpoint.leaves, '$[0].tenant_id') = 'text' "
+              "AND json_extract(evidence_ledger_checkpoint.leaves, '$[0].tenant_id') = :checkpoint_tenant)",
+}
+
+
+def tenant_checkpoints(db: Session, tenant_id: str, *, limit: int | None = None) -> list[tuple[LedgerCheckpoint, dict]]:
+    """The organisation's own checkpoints (tenant_leaf), newest first, each with its leaf: with ``limit``, the newest
+    ``limit`` of them. evidence_ledger_checkpoint has no tenant column and no RLS (open finding EIP-26), so every
+    organisation's checkpoints are in it. The database selects the organisation's own rows by tenant_leaf's test in SQL
+    (_OWN_CHECKPOINT_SQL), so other organisations' checkpoints are neither read nor parsed here (T4.11). tenant_leaf is
+    still applied to every row read: it remains what keeps another organisation's checkpoints, and the cell checkpoints,
+    out of an organisation's view (security review L1)."""
+    query = select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())
+    own_sql = _OWN_CHECKPOINT_SQL.get(db.get_bind().dialect.name)
+    if own_sql is not None:
+        query = query.where(text(own_sql).bindparams(bindparam("checkpoint_tenant", tenant_id)))
+        if limit is not None:
+            query = query.limit(limit)
+    own = [(cp, leaf) for cp in db.execute(query).scalars() if (leaf := tenant_leaf(cp, tenant_id)) is not None]
+    return own if limit is None else own[:limit]
 
 
 def create_checkpoint(db: Session, *, tenant_id: str | None) -> LedgerCheckpoint | None:
@@ -482,10 +525,10 @@ def create_checkpoint(db: Session, *, tenant_id: str | None) -> LedgerCheckpoint
     if tenant_id is None:
         heads = db.execute(select(TenantLedgerHead)).scalars().all()
         changed = [h for h in heads if h.current_seq > (h.last_checkpointed_seq or 0)]
-        prev = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc())).scalars().first()
+        prev = db.execute(select(LedgerCheckpoint).order_by(LedgerCheckpoint.created_at.desc()).limit(1)).scalars().first()
     else:
         head = db.execute(select(TenantLedgerHead).where(TenantLedgerHead.tenant_id == tenant_id)).scalars().first()
-        own = tenant_checkpoints(db, tenant_id)
+        own = tenant_checkpoints(db, tenant_id, limit=1)
         prev, covered = (own[0][0], own[0][1]["head_seq"]) if own else (None, 0)
         changed = [head] if head is not None and head.current_seq > covered else []
     if not changed:
@@ -560,7 +603,7 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
         db.refresh(art)
     cp = create_checkpoint(db, tenant_id=tenant_id)
     if cp is None:  # nothing new since the organisation's latest own checkpoint, which then anchors the package
-        own = tenant_checkpoints(db, tenant_id)
+        own = tenant_checkpoints(db, tenant_id, limit=1)
         cp = own[0][0] if own else None
     leaf = tenant_leaf(cp, tenant_id) if cp is not None else None
     if leaf is None:
