@@ -37,8 +37,31 @@ def _title_score(q: set[str], title: set[str]) -> float:
     return min(inter / len(q), inter / len(title)) if inter else 0.0
 
 
+# Common ways of asking for a reviewed FAQ that share too few words with its title. Each pattern must match the WHOLE message,
+# and only routes to the already-approved FAQ with exactly that title: it adds no wording and no source of its own.
+DEMO_TITLE = "How can I request a product demonstration?"
+CONTACT_TITLES = (DEMO_TITLE, "How do I contact Zoiko Assure?")
+_NAME = r"(?:zoiko ?assure|this|it|your (?:product|platform|tool))"
+_ALIASES = tuple((re.compile(rf"(?:{p})[ ?.!]*"), title) for p, title in (
+    (rf"(?:what(?: is|'s|s)|tell me about|explain) {_NAME}|what do you (?:offer|sell)|what(?: is|'s|s) your (?:product|platform)", "What is Zoiko Assure?"),
+    (rf"who (?:should|would|could|can|might) use {_NAME}|who is {_NAME} (?:for|meant for|aimed at)", "Who is Zoiko Assure designed for?"),
+    (r"(?:(?:can|could|may) (?:i|we) |how (?:do|can) (?:i|we) |(?:i|we) (?:want|would like) to )?(?:book|request|schedule|get|see|arrange) (?:a |an )?(?:product )?demo(?:nstration)?(?: please)?", DEMO_TITLE),
+    (r"(?:is|will) (?:my|our) (?:data|information) (?:be )?(?:safe|secure|protected|private)(?: with you| here)?|how (?:safe|secure) is (?:my|our) (?:data|information)", "How is customer information protected?"),
+    (r"(?:(?:can|could) you )?(?:explain )?how (?:are |do )?controls (?:get |are )?tested|how (?:are|do you test) controls(?: tested)?", "How does the regulation-to-assurance process work?"),
+))
+
+
+def alias_title(question: str) -> str | None:
+    q = " ".join(question.lower().replace("\u2019", "'").split())
+    return next((title for pattern, title in _ALIASES if pattern.fullmatch(q)), None)
+
+
 def faq_match(records: list[dict], question: str, titles: dict[str, str]) -> Match:
     """Reviewed-FAQ lookup by question/title similarity. `titles` maps kb_id -> reviewed title."""
+    wanted = alias_title(question)
+    aliased = [r for r in records if titles.get(r["kb_id"]) == wanted] if wanted else []
+    if len(aliased) == 1:
+        return Match("exact", aliased)
     q = set(tokens(question))
     q_all = {w for w in re.findall(r"[a-z0-9]+", question.lower())}
     scored = []

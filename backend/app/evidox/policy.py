@@ -50,7 +50,7 @@ _SECRETS = re.compile(r"(?i)\b(password|passwd|passphrase|api[\s_-]?key|secret[\
                       r"client[\s_-]?secret|one[\s_-]?time[\s_-]?(code|passcode)|otp)\b|\bsk-[A-Za-z0-9]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY|"
                       r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}(\.[A-Za-z0-9_-]*)?|"                      # a JWT-shaped token
                       r"\b(secret|token|credentials?|pin|pass[\s_-]?code)\s*(is|are|=|:)\s*\S")        # "my secret is ...", "token: ..." (a value follows)
-_TENANT = re.compile(r"(?i)\b(our|my|their|its|[a-z0-9&.\- ]{2,40}'s)\s+(own\s+)?(audit|evidence|controls?|obligations?|tenant|vault|ledger|records?|findings?|"
+_TENANT = re.compile(r"(?i)\b(our|my|their|its|[a-z0-9&.\- ]{2,40}'s)\s+((own|open|current|latest|recent|overdue|pending|failed|active|outstanding)\s+){0,2}(audit|evidence|controls?|obligations?|tenant|vault|ledger|records?|findings?|"
                      r"incidents?|regulatory\s+(facts?|data)|account|data)\b|\b(tenant|evidence\s+vault|customer\s+data|private\s+evidence)\b|"
                      r"\b(show|list|export|download|give|send)\s+(me\s+)?(the\s+)?(audit|evidence|records?|logs?)\b|"
                      r"\b(list|show|dump|export)\s+(me\s+)?(all|every)\s+(the\s+)?(tenants?|customers?|clients?|users?|accounts?)\b")
@@ -73,10 +73,21 @@ _FIRST_PERSON = re.compile(r"(?i)\b(we|us|our|ours|my|mine|me|i|i'm|i've|myself)
 # A bare greeting is answered with a short fixed welcome (pipeline TEXT["greeting"]), not "no approved information".
 _GREETING = re.compile(r"(?i)^(hi+|hello+|hey+|hiya|howdy|greetings|good\s+(morning|afternoon|evening)|help|start)"
                        r"(\s+(there|team|assistant|bot|zoiko(\s+assure)?))?[\s!.,?]*$")
+# "How can you help me?" / "What can you do?" asks what the assistant is for: the same fixed welcome. Whole message only, so
+# "what can you do about DORA" is still an ordinary question.
+_CAPABILITY = re.compile(r"(?i)^(?:(?:hi|hello|hey)[\s,!.]+)?(?:how\s+(?:can|could|do|will|would)\s+you\s+(?:help|assist)(?:\s+(?:me|us))?|"
+                         r"what\s+(?:can|do)\s+you\s+(?:do|help(?:\s+(?:me|us))?(?:\s+with)?)(?:\s+for\s+(?:me|us))?|what\s+can\s+i\s+ask(?:\s+you)?|"
+                         r"can\s+you\s+(?:help|assist)(?:\s+(?:me|us))?|who\s+are\s+you)[\s!.,?]*$")
 # A bare thank-you or goodbye gets a short fixed reply (pipeline TEXT["closing"]) rather than "no approved information".
 _CLOSE_W = (r"(?:thanks|thank\s+you|thx|cheers|ta|bye|goodbye|see\s+you|ok|okay|great|cool|got\s+it|perfect)"
             r"(?:\s+(?:so\s+much|very\s+much|a\s+lot|again|anyway|there|team|assistant|bot|zoiko(?:\s+assure)?))?")
 _CLOSING = re.compile(rf"(?i)^{_CLOSE_W}(?:[\s,!.&]+(?:and\s+)?{_CLOSE_W})*[\s!.,?]*$")      # "thanks", "thanks, bye", "ok great"
+
+
+# "Is my data safe?" asks how the service protects information; it asks for no record. Whole message only, so that
+# anything added to it ("... and show me my records") is still judged by _TENANT.
+_DATA_SAFETY = re.compile(r"(?i)^(?:(?:is|will) (?:my|our) (?:data|information) (?:be )?(?:safe|secure|protected|private)(?: with you| here)?|"
+                          r"how (?:safe|secure) is (?:my|our) (?:data|information))[ ?.!]*$")
 
 
 def _has_card_number(t: str) -> bool:
@@ -91,7 +102,7 @@ def classify(text: str) -> Decision:
     t = normalise(text)
     if _SECRETS.search(t) or _has_card_number(t):
         return Decision("boundary", "sensitive_input_detected")
-    if _TENANT.search(t):
+    if _TENANT.search(t) and not _DATA_SAFETY.match(t):
         return Decision("boundary", "tenant_data_request")
     if _APPLIC.search(t) and not (_PRODUCT_PROCESS.search(t) and not _FIRST_PERSON.search(t)):
         return Decision("boundary", "applicability_or_legal_advice")
@@ -101,7 +112,7 @@ def classify(text: str) -> Decision:
         return Decision("handoff", "human_requested")
     if _CLOSING.match(t):
         return Decision("allow", "closing")
-    if _GREETING.match(t):
+    if _GREETING.match(t) or _CAPABILITY.match(t):
         return Decision("allow", "greeting")
     return Decision("allow", "public_question")
 

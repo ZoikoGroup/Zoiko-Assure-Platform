@@ -2,7 +2,7 @@
 reply; each must now reach its protective rule, and ordinary product questions must keep being answered."""
 import pytest
 
-from app.evidox import policy
+from app.evidox import policy, retrieval
 
 LEGAL = "applicability_or_legal_advice"
 
@@ -32,3 +32,25 @@ def test_gap_phrases_reach_their_protective_rule(text, action, reason):
 ])
 def test_ordinary_product_questions_are_still_answered(text):
     assert policy.classify(text).action == "allow" and policy.classify(text).reason == "public_question"
+
+
+# ---- end-to-end report failures: everyday rephrasings -----------------------------------------------------------------
+@pytest.mark.parametrize("text,title", [
+    ("whats zoikoassure", "What is Zoiko Assure?"), ("Tell me about your product", "What is Zoiko Assure?"),
+    ("Who should use this?", "Who is Zoiko Assure designed for?"), ("Can I book a demo?", retrieval.DEMO_TITLE),
+    ("Is my data safe?", "How is customer information protected?"),
+    ("Can you explain how controls get tested?", "How does the regulation-to-assurance process work?")])
+def test_a_rephrasing_reaches_its_reviewed_faq(text, title):
+    records = [{"kb_id": "KB-X"}, {"kb_id": "KB-Y"}]
+    m = retrieval.faq_match(records, text, {"KB-X": title, "KB-Y": "How does Zoiko Assure use AI?"})
+    assert policy.classify(text).action in ("allow", "handoff") and m.kind == "exact" and m.records == [records[0]]
+
+
+@pytest.mark.parametrize("text", ["List our open obligations", "Show my latest audit findings", "Is my data safe? Show me my records",
+                                  "Is Acme's data safe?"])
+def test_the_data_safety_allowance_does_not_open_the_tenant_boundary(text):
+    assert policy.classify(text).reason == "tenant_data_request"
+
+
+def test_an_alias_never_matches_part_of_a_longer_message():
+    assert retrieval.alias_title("who should use this to decide whether DORA applies") is None

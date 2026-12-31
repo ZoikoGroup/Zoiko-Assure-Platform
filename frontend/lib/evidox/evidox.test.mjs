@@ -198,12 +198,39 @@ test("release control: renders nothing unless enabled, and not with draft copy i
 test("close resets to the welcome screen, except while a contact request is unconfirmed", async () => {
   const c = await import("./conversation.ts");
   const chatted = c.reduce(c.initial, { type: "SEND", id: "m1", requestId: "evx_req_1", text: "hello" });
-  assert.deepEqual(c.reduce(chatted, { type: "RESET" }), c.initial);                       // close: next open is a new chat
-  const ans = c.reduce(c.reduce(chatted, { type: "RESET" }), { type: "ANSWER", id: "m2", requestId: "evx_req_1", answer: {} });
-  assert.deepEqual(ans, c.initial);                                                       // a late reply to the abandoned question is ignored
+  const closed = c.reduce(chatted, { type: "RESET" });                                     // close: next open is a new chat...
+  assert.deepEqual(closed, { ...c.initial, history: [{ id: "m1", title: "hello", messages: chatted.messages }] });   // ...with the old one in history
+  const ans = c.reduce(closed, { type: "ANSWER", id: "m2", requestId: "evx_req_1", answer: {} });
+  assert.equal(ans, closed);                                                              // a late reply to the abandoned question is ignored
   const open = c.reduce(c.initial, { type: "HANDOFF_OPEN", idempotencyKey: "k", requestId: "evx_req_2" });
   const sending = c.reduce(open, { type: "HANDOFF_SUBMIT" });
   assert.equal(c.reduce(sending, { type: "RESET" }), sending);                             // the idempotency key must survive
+});
+
+test("new chat files the current one; history reopens and deletes; nothing switches while a reply is pending", async () => {
+  const c = await import("./conversation.ts");
+  const ask = (s, n, text) => c.reduce(c.reduce(s, { type: "SEND", id: `m${n}`, requestId: `evx_req_${n}`, text }), { type: "ANSWER", id: `a${n}`, requestId: `evx_req_${n}`, answer: {} });
+  const pending = c.reduce(c.initial, { type: "SEND", id: "m0", requestId: "evx_req_0", text: "wait" });
+  assert.equal(c.reduce(pending, { type: "NEW_CHAT" }), pending);
+  assert.equal(c.reduce(c.initial, { type: "NEW_CHAT" }), c.initial);                      // an empty chat is never filed
+  const second = ask(c.reduce(ask(c.initial, 1, "first question"), { type: "NEW_CHAT" }), 2, "second question");
+  assert.deepEqual(second.history.map((h) => h.title), ["first question"]);
+  const back = c.reduce(second, { type: "OPEN_CHAT", chatId: "m1" });
+  assert.equal(back.messages[0].text, "first question");
+  assert.deepEqual(back.history.map((h) => h.title), ["second question"]);                 // swapped, never duplicated
+  assert.deepEqual(c.reduce(back, { type: "DELETE_CHAT", chatId: "m2" }).history, []);
+  let many = c.initial;
+  for (let n = 1; n <= c.MAX_CHATS + 3; n++) many = c.reduce(ask(many, n, `q${n}`), { type: "NEW_CHAT" });
+  assert.equal(many.history.length, c.MAX_CHATS);
+});
+
+test("dictation: the product name is put back when speech recognition mishears it", async () => {
+  const { fixProductName } = await import("../voice/voice.ts");
+  for (const heard of ["psycho assure", "loyco assure", "Soiko Ashore", "zoico insure", "Zico sure", "soy co assure", "zoiko assure"])
+    assert.equal(fixProductName(`What is ${heard}`), "What is Zoiko Assure", heard);
+  assert.equal(fixProductName("What is Zoic"), "What is Zoiko");
+  for (const same of ["I am not so sure", "How do I make sure controls work", "Is this like Azure", "psycho analysis", "What is the question"])
+    assert.equal(fixProductName(same), same);
 });
 
 test("normaliseAnswer: suggestions are plain, unique, capped at three, and absent ones are an empty list", () => {

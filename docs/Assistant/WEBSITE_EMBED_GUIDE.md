@@ -10,14 +10,18 @@ Draft. I have not seen the website repository, so this assumes it is a React or 
 | Evidox API (own process, own database) | `backend/app/evidox/` in this repo | Deploy as a separate service. Never inside the tenant API. |
 | Widget UI | `frontend/components/evidox/EvidoxWidget.tsx` | Self-contained. Imports only React, `lucide-react` and `lib/evidox/*`. |
 | Widget client and state | `frontend/lib/evidox/evidox.ts`, `conversation.ts` | Pure TypeScript, no tenant imports. |
+| Logo mark | `frontend/components/evidox/ZoikoMark.tsx` | Imported by the widget. |
+| Voice (dictation, read aloud) | `frontend/lib/voice/voice.ts`, `frontend/components/voice/VoiceControls.tsx` | Browser speech only, no tenant imports. |
 | Tests | `frontend/lib/evidox/evidox.test.mjs` | Copy with the code. |
 
 ## Steps in the website repo
 
-1. Copy `lib/evidox/evidox.ts`, `lib/evidox/conversation.ts`, `lib/evidox/evidox.test.mjs` and `components/evidox/EvidoxWidget.tsx`.
-   Keep the `@/lib/evidox/...` import alias working, or change the two imports at the top of the widget.
+1. Copy `lib/evidox/evidox.ts`, `lib/evidox/conversation.ts`, `lib/evidox/evidox.test.mjs`, `components/evidox/EvidoxWidget.tsx`,
+   `components/evidox/ZoikoMark.tsx`, `lib/voice/voice.ts` and `components/voice/VoiceControls.tsx`. Copy them again whenever they change here.
+   Keep the `@/...` import alias working, or change the imports at the top of the widget.
 2. Install `lucide-react` if the site lacks it. The widget uses Tailwind utility classes, so the site needs Tailwind (the colour
-   names `navy-*` and `slate-*` should map to the site's palette, or edit the classes).
+   names `navy-*` and `slate-*` should map to the site's palette, or edit the classes). Tailwind has no `navy` scale of its own:
+   copy the `--color-navy-*` values from `frontend/app/globals.css`, and the `za-*` animations from the same file.
 3. Render `<EvidoxWidget />` once in the public layout. It renders nothing unless enabled.
 4. Environment (build time, no secrets):
    ```

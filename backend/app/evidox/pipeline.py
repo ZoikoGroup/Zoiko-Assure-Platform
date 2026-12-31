@@ -126,7 +126,9 @@ def run(*, db, settings: Settings, gateway: Gateway, session, text: str, locale:
                     return done(_env("boundary", r["text"], rid, cid, release=rel_id, span_ids=[s["span_id"] for s in r["sources"]],
                                      citations=_citations(db, r["sources"]), actions=ACTIONS_CONTACT, flags_=[d.reason, d.rule]), d.reason)
         return fixed("boundary", f"boundary:{d.reason}", d.reason, rel_id, extra_flags=[d.rule])
-    if d.action == "handoff":
+    # asking for a demo while contact requests are off gets the reviewed demo answer, not "I can't act as a person"
+    demo_faq = not settings.handoff_enabled and retrieval.alias_title(text) == retrieval.DEMO_TITLE and retrieval.DEMO_TITLE in titles.values()
+    if d.action == "handoff" and not demo_faq:
         return fixed("handoff", "handoff_enabled" if settings.handoff_enabled else "handoff", d.reason, rel_id,
                      actions=["offer_handoff"] if settings.handoff_enabled else ACTIONS_CONTACT)
 
@@ -152,7 +154,9 @@ def run(*, db, settings: Settings, gateway: Gateway, session, text: str, locale:
         return done(_env("boundary" if r["answer_kind"] == "boundary" else "approved_faq", r["text"], rid, cid, release=rel_id,
                          claims=[{"text": r["text"], "span_ids": [s["span_id"] for s in r["sources"]]}],
                          span_ids=[s["span_id"] for s in r["sources"]], citations=_citations(db, r["sources"]),
-                         actions=[], flags_=[f"stage:{r['stage']}"]), "approved_faq")
+                         # the contact form is offered only when the server can actually accept the request
+                         actions=["offer_handoff"] if settings.handoff_enabled and titles.get(r["kb_id"]) in retrieval.CONTACT_TITLES else [],
+                         flags_=[f"stage:{r['stage']}"]), "approved_faq")
 
     # A3/A4 -- generation: flag + kill switch + configured provider + budget + breaker, otherwise the approved fallback
     if not flags.effective_generation_db(settings, db):

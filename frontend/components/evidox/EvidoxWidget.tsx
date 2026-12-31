@@ -4,7 +4,7 @@
 // WF-04 narrow-screen reflow (the panel becomes full-width below 640px). BLD-018 / BLD-019 / BLD-020 (UI) / BLD-022 (UI).
 // Self-contained: imports nothing from the tenant application. Renders nothing unless explicitly enabled by build config.
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
-import { AlertCircle, ArrowRight, BadgeCheck, CalendarCheck, CheckCircle2, Copy, Maximize2, Minimize2, ExternalLink, FileText, Info, Loader2, MessageCircle, Minus, Send, ShieldCheck, Database, ThumbsDown, ThumbsUp, X } from "lucide-react";
+import { AlertCircle, ArrowRight, BadgeCheck, CalendarCheck, CheckCircle2, Copy, History, Maximize2, Minimize2, SquarePen, Trash2, ExternalLink, FileText, Info, Loader2, MessageCircle, Minus, Send, ShieldCheck, Database, ThumbsDown, ThumbsUp, X } from "lucide-react";
 import { ZoikoTile } from "./ZoikoMark";
 import { useSpeechInput, useSpeechOutput } from "@/lib/voice/voice";
 import { ListenButton, MicButton, VoiceStatus } from "@/components/voice/VoiceControls";
@@ -30,9 +30,12 @@ const STARTERS = [
   { label: "Find applicable obligations", q: "How does applicability get assessed?", icon: FileText },
   { label: "Explore verifiable evidence", q: "How is evidence traceability intended to work?", icon: Database },
   { label: "Govern AI & agents", q: "How does Zoiko Assure use AI?", icon: ShieldCheck },
+  { label: "Book a guided demo", q: "How can I request a product demonstration?", icon: CalendarCheck },   // the answer offers the contact form only if the server can take it
 ] as const;
 const REASONS = [["missing_detail", "Missing detail"], ["incorrect", "Incorrect"], ["unclear", "Unclear"], ["unrelated", "Unrelated"]] as const;
 
+// Reserved example domains are stand-ins in a draft corpus: name the source, but never send a visitor to a dead link.
+const PLACEHOLDER_URL = /^https:\/\/([^/]*\.)?example\.(com|org|net)(\/|$)/;
 const focusRing = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0f766e]";
 const btn = `inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-4 text-sm font-medium ${focusRing} disabled:cursor-not-allowed disabled:opacity-60`;
 const primary = `${btn} bg-navy-700 text-white hover:bg-navy-800`;
@@ -49,11 +52,17 @@ function Panel({ docked }: { docked: boolean }) {
   const [open, setOpen] = useState(false);
   const [wide, setWide] = useState(false);
   const [big, setBig] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   useEffect(() => { if (docked && window.matchMedia("(min-width: 1024px)").matches) { setOpen(true); setWide(true); } }, [docked]);
   const [s, dispatch] = useReducer(reduce, initial);
   const [draft, setDraft] = useState("");
   const dictBase = useRef("");
-  const mic = useSpeechInput({ lang: "en-GB", onText: (t) => setDraft((dictBase.current ? dictBase.current + " " : "") + t) });
+  const spoken = (t: string) => (dictBase.current ? dictBase.current + " " : "") + t;
+  const voiceAsk = useRef<string | null>(null);                 // the request asked by voice: its answer is read aloud
+  const hidden = useRef(true);
+  hidden.current = !open;
+  // a spoken question is sent as soon as the person stops talking
+  const mic = useSpeechInput({ lang: "en-GB", onText: (t) => setDraft(spoken(t)), onDone: (t) => send(spoken(t), true) });
   const voice = useSpeechOutput("en-GB");
   const autoRef = useRef(false);
   autoRef.current = voice.auto;
@@ -66,26 +75,74 @@ function Panel({ docked }: { docked: boolean }) {
 
   useEffect(() => { if (open) input.current?.focus(); }, [open]);
   useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }); }, [s.messages.length, s.phase]);
-  const minimise = () => { mic.stop(); voice.cancel(); setOpen(false); launcher.current?.focus(); };      // keeps the conversation
-  const close = () => { mic.stop(); voice.cancel(); dispatch({ type: "RESET" }); setDraft(""); setOpen(false); launcher.current?.focus(); };   // next open: welcome screen
+  const minimise = () => { mic.cancel(); voice.cancel(); voiceAsk.current = null; setOpen(false); launcher.current?.focus(); };      // keeps the conversation
+  const close = () => { mic.cancel(); voice.cancel(); voiceAsk.current = null; dispatch({ type: "RESET" }); setDraft(""); setShowHistory(false); setOpen(false); launcher.current?.focus(); };   // next open: welcome screen
+  /** Leave the current chat (for a new one, or an earlier one): stop voice, clear the draft, return to the conversation. */
+  const switchTo = (action: { type: "NEW_CHAT" } | { type: "OPEN_CHAT"; chatId: string }) => {
+    mic.cancel(); voice.cancel(); dispatch(action); setDraft(""); setShowHistory(false); input.current?.focus();
+  };
+
+  // A press anywhere outside the panel minimises it (the conversation is kept). Not while a contact form holds typed details,
+  // which minimising would lose. The page's own scrollbar does not count.
+  const panel = useRef<HTMLDivElement>(null);
+  const minimiseRef = useRef(minimise);
+  minimiseRef.current = minimise;
+  const formOpen = s.handoff.step !== "closed" && s.handoff.step !== "accepted";
+  useEffect(() => {
+    if (!open || formOpen) return;
+    const outside = (e: PointerEvent) => {
+      if (e.clientX >= document.documentElement.clientWidth || (panel.current && e.composedPath().includes(panel.current))) return;
+      minimiseRef.current();
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open, formOpen]);
+
+  // Scrolling over the panel never moves the page behind it: the wheel or finger only scrolls a list or box inside the panel
+  // that still has somewhere to go; otherwise (header, footer, short chat, top or bottom reached) it does nothing.
+  useEffect(() => {
+    const root = panel.current;
+    if (!open || !root) return;
+    const canScroll = (from: EventTarget | null, dy: number) => {
+      for (let el = from instanceof Element ? from : null; el && el !== root; el = el.parentElement) {
+        if (el.scrollHeight <= el.clientHeight || !/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+        if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return true;
+      }
+      return false;
+    };
+    const wheel = (e: WheelEvent) => { if (!e.ctrlKey && e.deltaY && !canScroll(e.target, e.deltaY)) e.preventDefault(); };   // ctrl = zoom
+    let y = 0;
+    const start = (e: TouchEvent) => { y = e.touches[0].clientY; };
+    const move = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;                                                                                      // pinch zoom
+      const dy = y - e.touches[0].clientY;
+      y = e.touches[0].clientY;
+      if (dy && e.cancelable && !canScroll(e.target, dy)) e.preventDefault();
+    };
+    root.addEventListener("wheel", wheel, { passive: false });
+    root.addEventListener("touchstart", start, { passive: true });
+    root.addEventListener("touchmove", move, { passive: false });
+    return () => { root.removeEventListener("wheel", wheel); root.removeEventListener("touchstart", start); root.removeEventListener("touchmove", move); };
+  }, [open]);
 
   const run = useCallback(async (requestId: string, text: string) => {
     try {
       const answer = await client.ask(text, requestId);
       const id = newId("m_");
       dispatch({ type: "ANSWER", id, requestId, answer });
-      if (autoRef.current) voice.speak(id, answer.answer_text);
+      if (!hidden.current && (autoRef.current || voiceAsk.current === requestId)) voice.speak(id, answer.answer_text);
     } catch (e) {
       const err = e instanceof EvidoxError ? e : new EvidoxError("unknown", 0);
       dispatch({ type: "FAIL", requestId, code: err.code, retryable: err.retryable, retryAfterSec: err.retryAfterSec });
     }
   }, [client, voice.speak]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  const send = (text: string) => {
+  const send = (text: string, byVoice = false) => {
     const t = text.trim();
     if (!t || t.length > MAX_QUESTION_CHARS || s.phase === "sending") return;
-    mic.stop(); voice.cancel();
+    mic.cancel(); voice.cancel(); setShowHistory(false);
     const requestId = newId("evx_req_");
+    voiceAsk.current = byVoice ? requestId : null;
     dispatch({ type: "SEND", id: newId("m_"), requestId, text: t });
     setDraft("");
     void run(requestId, t);
@@ -102,25 +159,46 @@ function Panel({ docked }: { docked: boolean }) {
   }
   const welcome = s.messages.length === 0;
   const over = draft.length > MAX_QUESTION_CHARS;
+  const busy = s.phase === "sending" || s.handoff.step === "submitting" || s.handoff.step === "unknown";
+  const tool = `${btn} w-9 shrink-0 !px-0 text-slate-700 hover:bg-slate-100`;   // five of these share the top bar
   const shell = docked && wide
-    ? `za-panel-in fixed bottom-4 right-4 top-[93px] z-50 flex flex-col rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl ${big ? "w-[min(62vw,56rem)]" : "w-[min(40vw,38rem)]"}`
-    : "za-panel-in fixed inset-0 z-50 flex flex-col bg-white text-slate-900 shadow-2xl sm:inset-auto sm:bottom-4 sm:right-4 sm:h-[min(40rem,calc(100vh-2rem))] sm:w-[24rem] sm:rounded-2xl sm:border sm:border-slate-200";
+    ? `za-panel-in fixed bottom-4 right-4 top-[93px] z-[10000] flex flex-col rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl ${big ? "w-[min(62vw,56rem)]" : "w-[min(40vw,38rem)]"}`
+    : `za-panel-in fixed inset-0 z-[10000] flex flex-col bg-white text-slate-900 shadow-2xl sm:inset-auto sm:bottom-4 sm:right-4 sm:rounded-2xl sm:border sm:border-slate-200 ${big ? "sm:h-[calc(100vh-2rem)] sm:w-[min(56rem,calc(100vw-2rem))]" : "sm:h-[min(40rem,calc(100vh-2rem))] sm:w-[24rem]"}`;
   return (
-    <div role="dialog" aria-modal="false" aria-labelledby={titleId}
-      onKeyDown={(e) => { if (e.key === "Escape") minimise(); }}
+    <div ref={panel} role="dialog" aria-modal="false" aria-labelledby={titleId}
+      onKeyDown={(e) => { if (e.key !== "Escape") return; if (showHistory) setShowHistory(false); else minimise(); }}
       className={shell}>
-      <header className="flex items-center gap-3 border-b border-slate-200 px-4 py-3 sm:rounded-t-2xl">
-        <ZoikoTile className="h-12 w-12" />
+      <header className="flex items-center gap-0.5 border-b border-slate-200 py-3 pl-3 pr-2 sm:rounded-t-2xl">
+        <ZoikoTile className="mr-1.5 h-10 w-10 shrink-0" />
         <div className="min-w-0 flex-1">
           <h2 id={titleId} className="break-words text-base font-semibold leading-tight text-navy-900">{NAME}</h2>
           <p className="text-xs text-slate-600">AI assistant · Public guidance</p>
         </div>
-        <button type="button" onClick={minimise} aria-label="Minimise assistant" className={`${btn} min-w-11 px-2 text-slate-700 hover:bg-slate-100`}><Minus className="h-5 w-5" aria-hidden /></button>
-        {docked && wide && <button type="button" onClick={() => setBig((v) => !v)} aria-label={big ? "Make assistant smaller" : "Make assistant larger"} className={`${btn} min-w-11 px-2 text-slate-700 hover:bg-slate-100`}>{big ? <Minimize2 className="h-5 w-5" aria-hidden /> : <Maximize2 className="h-5 w-5" aria-hidden />}</button>}
-        <button type="button" onClick={close} aria-label="Close assistant" className={`${btn} min-w-11 px-2 text-slate-700 hover:bg-slate-100`}><X className="h-5 w-5" aria-hidden /></button>
+        <button type="button" onClick={() => switchTo({ type: "NEW_CHAT" })} disabled={busy || (welcome && !showHistory)} aria-label="New chat" title="New chat" className={tool}><SquarePen className="h-5 w-5" aria-hidden /></button>
+        <button type="button" onClick={() => setShowHistory((v) => !v)} aria-expanded={showHistory} aria-label={showHistory ? "Back to chat" : "Chat history"} title={showHistory ? "Back to chat" : "Chat history"} className={`${tool} ${showHistory ? "bg-slate-100 text-navy-700" : ""}`}><History className="h-5 w-5" aria-hidden /></button>
+        <button type="button" onClick={minimise} aria-label="Minimise assistant" className={tool}><Minus className="h-5 w-5" aria-hidden /></button>
+        {/* below 640px the panel already fills the screen, so there is nothing to maximise */}
+        <button type="button" onClick={() => setBig((v) => !v)} aria-label={big ? "Restore assistant size" : "Maximise assistant"} title={big ? "Restore size" : "Maximise"} className={`${tool} max-sm:hidden`}>{big ? <Minimize2 className="h-5 w-5" aria-hidden /> : <Maximize2 className="h-5 w-5" aria-hidden />}</button>
+        <button type="button" onClick={close} aria-label="Close assistant" className={tool}><X className="h-5 w-5" aria-hidden /></button>
       </header>
 
-      <div ref={log} role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation" className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
+      {showHistory && (
+        <section aria-label="Chat history" className="flex-1 overscroll-contain overflow-y-auto px-4 py-3">
+          <p className="text-xs text-slate-600">Earlier chats are kept only while this page stays open. Reloading or closing the page removes them.</p>
+          {s.history.length === 0 ? <p className="mt-3 text-sm text-slate-700">No earlier chats yet.</p> : (
+            <ul className="mt-3 space-y-2">
+              {s.history.map((c) => (
+                <li key={c.id} className="flex items-center gap-1 rounded-xl border border-slate-200">
+                  <button type="button" onClick={() => switchTo({ type: "OPEN_CHAT", chatId: c.id })} disabled={busy} className={`min-h-11 min-w-0 flex-1 truncate rounded-xl px-3 py-2 text-left text-sm text-slate-900 hover:bg-slate-50 disabled:opacity-60 ${focusRing}`}>{c.title}</button>
+                  <button type="button" onClick={() => dispatch({ type: "DELETE_CHAT", chatId: c.id })} aria-label={`Delete chat: ${c.title}`} title="Delete chat" className={`${btn} min-w-11 !px-0 text-slate-600 hover:bg-slate-100`}><Trash2 className="h-4 w-4" aria-hidden /></button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <div ref={log} role="log" aria-live="polite" aria-relevant="additions" aria-label="Conversation" className={showHistory ? "hidden" : "flex-1 overscroll-contain space-y-3 overflow-y-auto px-4 py-3"}>
         {welcome && (
           <section aria-label="Welcome">
             <p className="za-rise text-3xl font-bold leading-tight text-navy-900">Welcome to Zoiko Assure.</p>
@@ -134,14 +212,6 @@ function Panel({ docked }: { docked: boolean }) {
                   </button>
                 </li>
               ))}
-              {NOTICE_VERSION && (
-                <li>
-                  <button type="button" onClick={() => dispatch({ type: "HANDOFF_OPEN", idempotencyKey: newId("idem-") + newId("k"), requestId: newId("evx_req_") })}
-                    className={`flex h-full min-h-28 w-full flex-col items-start gap-2 rounded-xl border border-slate-200 bg-white p-3 text-left text-[13px] font-medium text-slate-900 hover:border-navy-300 hover:bg-slate-50 ${focusRing}`}>
-                    <CalendarCheck className="h-6 w-6 text-navy-700" aria-hidden />Book a guided demo<ArrowRight className="mt-auto h-4 w-4 text-[#b45f12]" aria-hidden />
-                  </button>
-                </li>
-              )}
             </ul>
             <p className="mt-3 flex gap-2 rounded-lg bg-slate-50 p-2 text-xs text-slate-700"><Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden /><span>Please don&apos;t share passwords, keys or confidential data.{!COPY_APPROVED && " (Draft wording pending approval.)"}</span></p>
           </section>
@@ -198,9 +268,9 @@ function Message({ m, s, client, dispatch, onHandoff, latest, onAsk, voice }: { 
           <ul className="mt-1 space-y-1">
             {a.citations.map((c) => (
               <li key={c.citation_id} className="text-xs">
-                <a href={c.url} target="_blank" rel="noopener noreferrer nofollow" className={`inline-flex min-h-6 items-center gap-1 break-all text-navy-700 underline ${focusRing}`}>
+                {PLACEHOLDER_URL.test(c.url) ? <span className="text-slate-700">{c.label} (revision {c.source_revision})</span> : <a href={c.url} target="_blank" rel="noopener noreferrer nofollow" className={`inline-flex min-h-6 items-center gap-1 break-all text-navy-700 underline ${focusRing}`}>
                   {c.label}<span className="text-slate-600"> (revision {c.source_revision})</span><ExternalLink className="h-3 w-3 shrink-0" aria-hidden /><span className="sr-only"> opens in a new tab</span>
-                </a>
+                </a>}
               </li>
             ))}
           </ul>

@@ -7,8 +7,10 @@ export type Msg =
   | { id: string; role: "assistant"; answer: Answer };
 
 export type HandoffStep = "closed" | "form" | "submitting" | "accepted" | "failed" | "unknown";
+export type Chat = { id: string; title: string; messages: Msg[] };
 export type State = {
   messages: Msg[];
+  history: Chat[];                                         // earlier chats, newest first; memory only, gone on reload
   phase: "idle" | "sending" | "error";
   pending: { requestId: string; text: string } | null;     // the question in flight, kept so a retry resends the SAME request
   error: { code: ErrorCode; retryable: boolean; retryAfterSec: number | null } | null;
@@ -27,18 +29,41 @@ export type Action =
   | { type: "HANDOFF_FAILED"; code: ErrorCode; unknownOutcome: boolean }
   | { type: "HANDOFF_CLOSE" }
   | { type: "RESET" }
+  | { type: "NEW_CHAT" }
+  | { type: "OPEN_CHAT"; chatId: string }
+  | { type: "DELETE_CHAT"; chatId: string }
   | { type: "RATED"; responseId: string; rating: "helpful" | "not_helpful" };
 
 export const MAX_MESSAGES = 60;
-export const initial: State = { messages: [], phase: "idle", pending: null, error: null,
+export const MAX_CHATS = 20;
+export const initial: State = { messages: [], history: [], phase: "idle", pending: null, error: null,
   handoff: { step: "closed", caseRef: null, error: null, idempotencyKey: null, requestId: null }, rated: {} };
 
 const cap = (m: Msg[]) => (m.length > MAX_MESSAGES ? m.slice(m.length - MAX_MESSAGES) : m);
 
+const unconfirmed = (s: State) => s.handoff.step === "submitting" || s.handoff.step === "unknown";
+
+/** The history with the current chat (if it has one) filed at the top, titled by its first question. */
+function filed(s: State): Chat[] {
+  const first = s.messages.find((m) => m.role === "user");
+  if (!first || first.role !== "user") return s.history;
+  return [{ id: s.messages[0].id, title: first.text.trim(), messages: s.messages }, ...s.history].slice(0, MAX_CHATS);
+}
+const fresh = (s: State, history: Chat[]): State => ({ ...initial, history, rated: s.rated });
+
 export function reduce(s: State, a: Action): State {
   switch (a.type) {
     case "RESET":                                   // the visitor closed the assistant: next time it opens on the welcome screen
-      return s.handoff.step === "submitting" || s.handoff.step === "unknown" ? s : initial;   // never drop the key of an unconfirmed contact request
+      return unconfirmed(s) ? s : fresh(s, filed(s));             // never drop the key of an unconfirmed contact request
+    case "NEW_CHAT":                                // not while a reply or a contact request is in flight
+      return s.phase === "sending" || unconfirmed(s) || !s.messages.length ? s : fresh(s, filed(s));
+    case "OPEN_CHAT": {
+      const chat = s.history.find((c) => c.id === a.chatId);
+      if (!chat || s.phase === "sending" || unconfirmed(s)) return s;
+      return { ...fresh(s, filed(s).filter((c) => c.id !== a.chatId)), messages: chat.messages };
+    }
+    case "DELETE_CHAT":
+      return { ...s, history: s.history.filter((c) => c.id !== a.chatId) };
     case "SEND":
       if (s.phase === "sending" || !a.text.trim()) return s;                       // one question in flight at a time
       return { ...s, phase: "sending", error: null, pending: { requestId: a.requestId, text: a.text }, messages: cap([...s.messages, { id: a.id, role: "user", text: a.text }]) };

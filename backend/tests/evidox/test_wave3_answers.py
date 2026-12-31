@@ -281,7 +281,8 @@ def test_uat32_replay_after_revocation_is_re_evaluated_never_served_from_the_led
 
 
 # ---- website testing round: greeting, and product-process questions that are not legal conclusions -------------------------
-@pytest.mark.parametrize("text", ["hi", "Hello!", "hey there", "Good morning", "help"])
+@pytest.mark.parametrize("text", ["hi", "Hello!", "hey there", "Good morning", "help",
+                                  "How can you help me", "What can you do?", "Hi, how can you assist us?", "who are you"])
 def test_a_bare_greeting_gets_the_fixed_welcome_without_the_model(api, text):
     c, app = api
     b = q(c, text)
