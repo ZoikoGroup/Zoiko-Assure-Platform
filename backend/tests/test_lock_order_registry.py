@@ -222,7 +222,8 @@ STABLE = {
         "catalog_regulatory_instrument", "catalog_requirement_version", "catalog_provision",
         "catalog_obligation_definition", "catalog_rule_draft", "integration_connector_definition",
         "integration_extraction_contract_version", "integration_mapping_contract_version",
-        "assurance_exception_revision", "evidence_conflict", "assurance_obligation_occurrence", "ai_authority_grant",
+        "assurance_exception_revision", "evidence_conflict", "assurance_obligation_occurrence", "platform_outbox_event",
+        "ai_authority_grant",
         "org_invitation")),
 }
 

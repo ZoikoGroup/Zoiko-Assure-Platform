@@ -73,7 +73,11 @@ KNOWN_CATALOGUED = {
     # ZA-EVT-001 "rule.superseded: Prior RuleVersion no longer current for new binding evaluations" (checked against the
     # specification text on 6 November 2026; emitted when a newer RuleVersion in force is published).
     "rule.superseded",
-    "security.content_signature_failed", "temporal.retroactive_change_detected"}
+    "security.content_signature_failed", "temporal.retroactive_change_detected",
+    # Checked against the specification text on 30 December 2026 (BR-18): §15 tenant.created, §17 control.state_changed,
+    # §18 identity.linked and session.revoked, §19 privacy.legal_hold_placed and temporal.correction_recorded.
+    "control.state_changed", "identity.linked", "privacy.legal_hold_placed", "session.revoked",
+    "temporal.correction_recorded", "tenant.created"}
 assert REVIEWED_CATALOGUED <= KNOWN_CATALOGUED and not KNOWN_CATALOGUED & KNOWN_UNCATALOGUED
 
 

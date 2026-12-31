@@ -204,6 +204,8 @@ LOCK_CLASSES: tuple[LockClass, ...] = (
          "engines/governance.py:resolve_evidence_conflict"),
     _row("assurance_obligation_occurrence", "ObligationOccurrence", "An obligation occurrence.",
          "engines/governance.py:fulfil_occurrence"),
+    _row("platform_outbox_event", "OutboxEvent", "An undelivered event. Publishers pass over one that is taken (SKIP LOCKED).",
+         "event_delivery.py:_claim", "event_delivery.py:release"),
     _row("ai_authority_grant", "AuthorityGrant", "An AI authority grant, read FOR SHARE by a decision.",
          "engines/governance.py:revoke_authority_grant", "routers/ai.py:_decide"),
 )

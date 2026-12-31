@@ -66,7 +66,7 @@ keys, and is git-ignored.
 | Organisations and tenancy | Customer organisations (tenants), legal entities and subjects. A platform Super Admin keeps the organisation registry, with no access to customer evidence | Implemented for a single cell (`eu-west-cell-a`) |
 | Identity and authorisation | Password sign-in, server-side sessions, and an authorisation guard on every state-changing route | Partial: no SSO, SCIM or MFA, and the browser token is kept in `localStorage` (P-12, I-06) |
 | Database enforcement | PostgreSQL 17 with row-level security on 41 tenant tables, an append-only ledger and audit log, immutable completed results and published catalogue, and versioned migrations | Implemented, with open findings: the runtime role can switch on the RLS bypass (I-01), RLS is not forced (P-02), and the owner role can disable the immutability triggers (A10) |
-| Audit history and events | Append-only audit log of state transitions and a transactional outbox | Partial: outbox events are written but not delivered to a broker (P-04) |
+| Audit history and events | Append-only audit log of state transitions and a transactional outbox | Partial: outbox events are written to a checked contract, and the publishing step exists, but no broker is chosen, so nothing is delivered yet (P-04) |
 
 The IDs in the State column are findings in the [architecture audit](docs/backend-architecture-audit.md).
 
@@ -460,6 +460,7 @@ See [docs/ci-cd.md](docs/ci-cd.md).
 | [docs/backend-architecture-roadmap.md](docs/backend-architecture-roadmap.md) | Staged remediation plan and its status |
 | [docs/backend-decision-brief-snapshot-versioning.md](docs/backend-decision-brief-snapshot-versioning.md) | Decisions needed on snapshot manifest format and engine versioning |
 | [docs/backend-decision-brief-content-signature-trust.md](docs/backend-decision-brief-content-signature-trust.md) | Decisions needed on content-release signature trust |
+| [governance/adr/register.yaml](governance/adr/register.yaml) | Architecture decisions of the applicability and assurance engines, and what is still undecided. None is accepted yet |
 | [docs/frontend-backend-build-plan.md](docs/frontend-backend-build-plan.md), [backend/backend-build-plan.md](backend/backend-build-plan.md), [frontend/frontend-build-plan.md](frontend/frontend-build-plan.md) | Build plans |
 
 The ZA-* engineering specifications (ARCH, DOM, PRD, GLS, DAT, TEN, IAM, SEC, APP, RUL, TIM, STA, EVD, IPE, TRC, QA
@@ -472,7 +473,7 @@ and others) are kept outside this repository.
 Development stand-ins that must be replaced before production:
 - **Keys:** a local file-based key store (`backend/var/keys/`) stands in for a cloud KMS/HSM. One signing key signs checkpoints, packages and content releases.
 - **Identity:** local password sign-in stands in for OIDC/SAML federation and SCIM provisioning. The session token is kept in browser `localStorage`.
-- **Runtime:** one process plays one cell (`eu-west-cell-a`). Outbox events are not relayed to a broker.
+- **Runtime:** one process plays one cell (`eu-west-cell-a`). Outbox events are not relayed to a broker: `backend/app/event_delivery.py` publishes them in order with retries, but no broker (OPEN-05) and nothing to run it are chosen yet. `python -m app.event_delivery status` shows what is waiting or held, and `release` sends a held event again.
 - **Timestamping:** RFC 3161 timestamping of checkpoints is not implemented.
 
 **Production:** nothing in this README is production configuration, and no hosting target exists yet (G-10). When a

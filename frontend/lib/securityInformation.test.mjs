@@ -295,7 +295,7 @@ test("TENANT_OWNER removal (backend): Super Admin only, key-confirmed, with a re
   assert.match(revoke, /if not 3 <= len\(reason\) <= 500:\n\s+raise HTTPException\(422, "A reason of 3 to 500 characters is required"\)/);
   // The sessions end before the assignments close: the lock order of that person's own requests in flight (the backend's
   // comment there). It is one transaction, committed by the route once both are done, so neither happens without the other.
-  ordered(revoke, ["_keep_an_admin(db, t, p.actor_id)", "revoked = end_sessions(db, p.actor_id)",
+  ordered(revoke, ["_keep_an_admin(db, t, p.actor_id)", "revoked = end_sessions(db, p)",
     "for a in held:\n        close_assignment(db, a, actor=ctx.actor, reason=reason", '"sessions_revoked": revoked}'], "revoke_org_admin");
   assert.doesNotMatch(revoke, /\bcommit\(/);
   assert.match(pyCode(pyFn(PLATFORM, "revoke_organisation_admin")), /out = revoke_org_admin\(ctx, tenant_id, actor_id, body\.reason\)\n\s+ctx\.db\.commit\(\)\n/);

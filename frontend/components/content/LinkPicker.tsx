@@ -3,6 +3,7 @@
 import { useId, useState } from "react";
 import { useApi } from "@/lib/api";
 import { LINKABLE, requirementsPath } from "@/lib/contentOps";
+import { shownText } from "@/lib/sourceRights";
 import { LoadingSkeleton } from "@/components/ui";
 import { SectionRead } from "@/components/ControlRecords";
 import { SelectField } from "@/components/content/ContentShared";
@@ -42,10 +43,10 @@ export function LinkPicker({ instrument, exclude, onPick, pickLabel = "Add link"
                 : !detail.data ? <LoadingSkeleton rows={1} className="p-0" />
                 : provisions.length === 0 ? <p className="text-xs text-slate-600 sm:pb-2">None of its provisions can be linked here (already linked, or not reviewed).</p>
                 : <SelectField id={`${fid}-p`} label="Provision" value={pid} onChange={setPid}
-                    options={provisions.map((x) => ({ value: x.provision_id, label: `${x.locator} · ${x.duty_bearer} ${x.modality} ${x.action}`.slice(0, 120) }))} />}
+                    options={provisions.map((x) => ({ value: x.provision_id, label: `${x.locator} · ${shownText(x.duty_bearer)} ${x.modality} ${shownText(x.action)}`.slice(0, 120) }))} />}
             </div>
             <button type="button" className="btn-ghost" disabled={!v || !p || busy}
-              onClick={() => { if (v && p) { onPick({ requirement_version_id: v.requirement_version_id, provision_id: p.provision_id, requirementLabel: `${v.requirement_key} v${v.version_number}`, provisionLabel: `${p.locator} · ${p.action}` }); setPid(""); } }}>
+              onClick={() => { if (v && p) { onPick({ requirement_version_id: v.requirement_version_id, provision_id: p.provision_id, requirementLabel: `${v.requirement_key} v${v.version_number}`, provisionLabel: `${p.locator} · ${shownText(p.action)}` }); setPid(""); } }}>
               {pickLabel}
             </button>
             {versions.data?.page?.has_more && <p className="text-[11px] text-slate-500 sm:col-span-3">Showing the first {LIMIT} requirement versions of this instrument.</p>}

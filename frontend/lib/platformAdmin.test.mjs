@@ -316,7 +316,7 @@ test("BE-02: one route pair serves admins and staff, each change key-confirmed, 
 test("BE-02: a repeated change is a 409 that writes nothing, so a retry or a re-check is safe", () => {
   const service = block(IAM, "def set_account_status(");
   assert.match(service, /if prior == status:\n\s+raise HTTPException\(409, f"Account is already \{status\}"\)/);
-  assert.match(service, /end_sessions\(db, principal\.actor_id\) if status == ACCOUNT_DEACTIVATED else 0/, "deactivation ends every session");
+  assert.match(service, /end_sessions\(db, principal\) if status == ACCOUNT_DEACTIVATED else 0/, "deactivation ends every session");
   assert.match(service, /action="account\.deactivated" if status == ACCOUNT_DEACTIVATED else "account\.reactivated"/);
   assert.equal(changeOutcome({ status: 409 }), "stale", "a 409 is checked by reading the account again");
   assert.equal(changeOutcome({ status: 0 }), "unknown");

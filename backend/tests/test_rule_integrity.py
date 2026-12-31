@@ -87,7 +87,7 @@ def _assert_refused(resp, before: dict, *, check: str, artifact_id: str | None, 
         au = db.execute(select(AuditEvent).where(AuditEvent.action == "content.verify")
                         .order_by(AuditEvent.record_seq.desc())).scalars().first()
         artifact = artifact_id or detail["rule_version_id"]
-        assert ev.payload == {"content_release_id": ev.aggregate_id, "rule_version_id": detail["rule_version_id"],
+        assert ev.data == {"content_release_id": ev.aggregate_id, "rule_version_id": detail["rule_version_id"],
                               "artifact_id": artifact, "cell_id": "eu-west-cell-a", "verification_result": check}
         assert (ev.tenant_id, au.tenant_id, au.actor_id, au.object_id, au.new_state, au.reason, au.record_seq) == (
             tenant_id, tenant_id, actor, detail["rule_version_id"], "RUL_SIGNATURE_INVALID", f"{check}: {artifact}",

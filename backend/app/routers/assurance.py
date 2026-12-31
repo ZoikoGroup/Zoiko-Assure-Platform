@@ -15,8 +15,8 @@ from ..pagination import (LIST_PAGE_DEFAULT, LIST_PAGE_MAX, IncludeTotal, PageCu
                           paged as _paged)
 from ..engines import assurance as asr
 from ..db import CELL_ID
-from ..engines import catalog, decision_history, governance, idempotency, satisfaction, selection, test_results
-from ..engines import control_status
+from ..engines import (catalog, control_status, decision_history, governance, idempotency, satisfaction, selection,
+                       source_rights, test_results)
 from ..engines.current_assurance import current_assurance
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       Compensation, RuleVersion,
@@ -181,13 +181,13 @@ def _obligations_page(ctx: Ctx, limit: int | None, cursor: str | None) -> dict:
 def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids, lineage_ids: list | None = None,
                     known_at: int | None = None) -> list[dict]:
     """The register items of ``rows``: each obligation revision with its definition, subject, current assurance, last frozen
-    snapshot and open-exception count. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
+    snapshot and count of exceptions in force. ``definition_ids`` / ``subject_ids``: what selects the definitions and subjects (a
     subquery over the register's own predicate, or a page's IDs); ``lineage_ids``: the lineages whose snapshots and
     exceptions are read (None: the whole organisation's, as the default register reads them); ``known_at``: the
     watermark a page is pinned to, past which a revision's closing is not yet known.
 
     ``open_exceptions`` counts the exceptions active now (T2, product-owner decision): APPROVED and in force at the
-    instant of the read (governance.in_force: valid_from at or before it, valid_to after it). An approved exception
+    instant of the read (governance.exception_in_force: valid_from at or before it, valid_to after it). An approved exception
     that has expired or not yet started is not counted, nor is a revoked or rejected one; requests awaiting approval are
     counted apart, as pending approvals (GET /dashboard/summary, GET /dashboard/tab-counts)."""
     definitions = {r.obligation_definition_id: r for r in db.execute(
@@ -197,15 +197,15 @@ def _register_items(db, tenant: str, rows: list, *, definition_ids, subject_ids,
     subjects = {s.subject_id: s for s in db.execute(select(Subject).where(
         Subject.subject_id.in_(subject_ids))).scalars()}
     # Each lineage's current assurance (engines/current_assurance.py: of the period containing today, as the dashboard and
-    # the dossier choose it), its last frozen snapshot of any period, and the open exceptions (approved, in force now) per
-    # target, over the organisation's rows. Every lineage of the organisation has a current revision, so these are the register's rows; a
-    # row of another target is never looked up. Neither read is joined to the obligation table: a correlated join, planned
-    # before a bulk load is analysed, re-read the obligation rows once per snapshot or exception. Scoped to the caller's
-    # organisation in the query itself, as every other read here, not only by row-level security (which the SQLite
-    # runtime does not have). A page reads its own lineages'.
+    # the dossier choose it), its last frozen snapshot of any period, and the exceptions in force per target at that same
+    # instant (approved, and neither ended nor still to begin: governance.exception_in_force), over the organisation's
+    # rows. Every lineage of the organisation has a current revision, so these are the register's rows; a row of another
+    # target is never looked up. Neither read is joined to the obligation table: a correlated join, planned before a bulk
+    # load is analysed, re-read the obligation rows once per snapshot or exception. Scoped to the caller's organisation in
+    # the query itself, as every other read here, not only by row-level security (which the SQLite runtime does not have).
+    # A page reads its own lineages'.
     current = current_assurance(db, tenant, lineage_ids)
-    exception_scope = [ExceptionRecord.tenant_id == tenant, ExceptionRecord.state == "APPROVED",
-                       governance.in_force(ExceptionRecord, datetime.now(timezone.utc))]
+    exception_scope = [ExceptionRecord.tenant_id == tenant, *governance.exception_in_force(current.valid_at)]
     if lineage_ids is not None:
         exception_scope.append(ExceptionRecord.target_id.in_(lineage_ids))
     open_exceptions = dict(db.execute(
@@ -349,7 +349,8 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
         "definition": to_dict(od) if od else _missing("obligation_definition_id", o.obligation_definition_id, "key", "title"),
         "subject": to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name"),
         # In the definition's link order, never the physical row order an UPDATE can change (catalog.definition_provisions).
-        "provisions": [to_dict(p) for p in catalog.definition_provisions(ctx.db, od)] if od else [],
+        # Fields repeating source text a customer may not see are withheld (FR-REG-005).
+        "provisions": source_rights.provision_records(ctx.db, catalog.definition_provisions(ctx.db, od)) if od else [],
         "determination": as_known(det) if det else None, "attestation": to_dict(att) if att else None,
         "revisions": revisions,
         "expression_versions": [{**to_dict(e), "control_mappings": satisfaction.view(ctx.db, e)["control_mappings"]}
@@ -360,7 +361,9 @@ def dossier(lineage: str, as_of_record_seq: int | None = Query(default=None, ge=
         "current_assurance": (current_assurance(ctx.db, ctx.tenant, [lineage], explain=True, valid_at=now,
                                                 known_at=now_seq)[lineage].view() if as_of_record_seq is None else None),
         "snapshots": snapshots,
-        "exceptions": [at_cutoff("exceptions", "exception_id", x) for x in exceptions],
+        # A historical read pins record time only: whether an approval known then has ended is as of now, as for a current
+        # read and as the controls are resolved (controls_valid_time).
+        "exceptions": [_exception_view(x, now, then and then["exceptions"][x.exception_id]) for x in exceptions],
         "compensations": [at_cutoff("compensations", "compensation_id", c) for c in compensations],
         "occurrences": [at_cutoff("occurrences", "occurrence_id", x) for x in occurrences],
         "issues": issues,
@@ -1247,6 +1250,19 @@ class ExceptionIn(BaseModel):
     valid_to: datetime
 
 
+def _exception_view(x: ExceptionRecord, at: datetime, as_known: dict | None = None) -> dict:
+    """An exception as recorded (``as_known``: its state fields as known at a historical cutoff), with
+    ``effective_state``: what its state amounts to at ``at``, EXPIRED once its approved interval has ended
+    (governance.effective_exception_state). ``state`` stays the recorded decision."""
+    d = {**to_dict(x), **(as_known or {})}
+    return {**d, "effective_state": governance.effective_exception_state(d["state"], x.valid_to, at)}
+
+
+def _exception_views(rows) -> list[dict]:
+    now = datetime.now(timezone.utc)  # one instant for the whole answer
+    return [_exception_view(x, now) for x in rows]
+
+
 @router.get("/exceptions")
 def list_exceptions(limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
                     ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
@@ -1257,16 +1273,16 @@ def list_exceptions(limit: PageLimit = None, cursor: PageCursor = None, include_
     changes its state, which the item shows as it is when the page is read. With ``include_total`` the page also gives
     page.total, the walk's exceptions counted under the same watermark (T3)."""
     if not _paged(limit, cursor):
-        return [to_dict(x) for x in ctx.db.execute(select(ExceptionRecord).where(ExceptionRecord.tenant_id == ctx.tenant)
-                                                   .order_by(ExceptionRecord.valid_from.desc(),
-                                                             ExceptionRecord.exception_id)).scalars()]
+        return _exception_views(ctx.db.execute(
+            select(ExceptionRecord).where(ExceptionRecord.tenant_id == ctx.tenant)
+            .order_by(ExceptionRecord.valid_from.desc(), ExceptionRecord.exception_id)).scalars())
     X = ExceptionRecord
     pg = _Page(ctx, "exceptions", "valid_from:desc,exception_id", limit, cursor, _instant, str)
     base = q = select(X).where(X.tenant_id == ctx.tenant, X.record_seq <= pg.pinned)
     if pg.after is not None:
         q = q.where(_after_newest_first(X.valid_from, X.exception_id, pg.after))
     rows = ctx.db.execute(q.order_by(X.valid_from.desc(), X.exception_id).limit(pg.limit + 1)).scalars().all()
-    return pg.answer(rows, lambda page: [to_dict(x) for x in page],
+    return pg.answer(rows, _exception_views,
                      lambda x: [_instant_text(x.valid_from), x.exception_id],
                      total=pg.count(base) if include_total else None)
 
@@ -1295,14 +1311,14 @@ def create_exception(body: ExceptionIn, ctx: Ctx = Depends(authorize("request_ex
     done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=EXCEPTION_OPERATION, key=idempotency_key,
                               request=request)
     if done is not None:
-        return to_dict(ctx.scoped(ctx.db.get(ExceptionRecord, done), "exception"))
+        return _exception_views([ctx.scoped(ctx.db.get(ExceptionRecord, done), "exception")])[0]
     x, _ = governance.request_exception(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id,
                                         target_type=body.target_type, target_id=body.target_id,
                                         reason=body.reason, valid_from=body.valid_from, valid_to=body.valid_to)
     idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=EXCEPTION_OPERATION, key=idempotency_key,
                          request=request, result_ref=x.exception_id)
     ctx.db.commit()
-    return to_dict(x)
+    return _exception_views([x])[0]
 
 
 class DecisionIn(BaseModel):
@@ -1317,7 +1333,7 @@ def decide_exception(exception_id: str, body: DecisionIn, ctx: Ctx = Depends(aut
     x, _ = governance.decide_exception(ctx.db, tenant_id=ctx.tenant, actor_id=ctx.actor.actor_id, actor=ctx.actor,
                                        exception_id=exception_id, decision=body.decision, reason=body.reason)
     ctx.db.commit()
-    return to_dict(x)
+    return _exception_views([x])[0]
 
 
 @router.get("/exceptions/{exception_id}/events")

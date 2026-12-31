@@ -6,6 +6,7 @@ import importlib.util
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -26,6 +27,7 @@ from ..models import (ApplicabilityEvaluation, AssuranceSnapshot, EvidenceArtifa
 from ..pagination import IncludeTotal, PageCursor, PageLimit
 from ..platform import audit, current_watermark, emit, ensure_utc, lock_record_seq, next_record_seq, to_dict
 from ..security import DOSSIER_READ, Ctx, authorize, entity_of
+from .applicability import Instant
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -41,12 +43,14 @@ def _load_verifier():
     return mod
 
 
-def _view(db, a: EvidenceArtifact, lc: str | None = None, held: bool | None = None, ipe_results: dict | None = None) -> dict:
-    """One artifact as the API shows it. The list passes what it read once for all artifacts (lifecycles, legal holds,
-    IPE result per source run) instead of querying per artifact; the values are the same."""
+def _view(db, a: EvidenceArtifact, lc: str | None = None, held: bool | None = None, ipe_results: dict | None = None,
+          integrity: str | None = None) -> dict:
+    """One artifact as the API shows it. The list passes what it read once for all artifacts (lifecycles, integrity, legal
+    holds, IPE result per source run) instead of querying per artifact; the values are the same."""
     d = evd._art_meta(a)
     d["lifecycle"] = lc = evd.lifecycle(db, a) if lc is None else lc
-    d["condition"] = evd.condition_from(a, lc)
+    d["integrity"] = integrity = evd.integrity(db, a) if integrity is None else integrity
+    d["condition"] = evd.condition_from(a, lc, integrity=integrity)
     d["legal_hold"] = bool(evd.active_hold(db, a)) if held is None else held
     d["payload_available"] = a.object_key is not None
     if a.source_run_id:
@@ -75,7 +79,8 @@ def list_evidence(limit: pagination.PageLimit = None, cursor: pagination.PageCur
     bound = ipe_engine.bound_evaluations(ctx.db, found)
     ipe_results = {i: bound[i].overall_result if i in bound else None for i in runs}
     lcs, held = evd.lifecycles(ctx.db, ctx.tenant, arts), evd.held_evidence_ids(ctx.db, ctx.tenant)
-    items = [_view(ctx.db, a, lcs[a.evidence_id], a.evidence_id in held, ipe_results) for a in arts]
+    checked = evd.integrities(ctx.db, ctx.tenant, arts)
+    items = [_view(ctx.db, a, lcs[a.evidence_id], a.evidence_id in held, ipe_results, checked[a.evidence_id]) for a in arts]
     return {**page, "items": items} if page else items
 
 
@@ -101,8 +106,8 @@ MAX_VALIDITY_DAYS = 36_500  # what a date can hold, not a policy: how long evide
 
 
 @router.post("/evidence/upload")
-def upload(file: UploadFile = File(...), entity_id: str = Form(...), title: str = Form(...),
-           coverage_from: datetime = Form(...), coverage_to: datetime = Form(...),
+def upload(*, file: UploadFile = File(...), entity_id: str = Form(...), title: str = Form(...),
+           coverage_from: Annotated[Instant, Form()], coverage_to: Annotated[Instant, Form()],
            validity_days: int = Form(90, ge=1, le=MAX_VALIDITY_DAYS),
            data_classification: str = Form("CUSTOMER_CONFIDENTIAL"), idempotency_key: str | None = Form(None),
            ctx: Ctx = Depends(authorize("submit_evidence"))):
@@ -125,7 +130,7 @@ def upload(file: UploadFile = File(...), entity_id: str = Form(...), title: str 
                                    coverage_from=coverage_from, coverage_to=coverage_to,
                                    valid_until=valid_until,
                                    actor_id=ctx.actor.actor_id,
-                                   data_classification=data_classification, source_system=f"upload:{file.filename}",
+                                   data_classification=data_classification, source_system=f"{evd.UPLOAD_SOURCE}{file.filename}",
                                    idempotency_key=idempotency_key)
     except evd.EvidenceKeyUnavailable:
         record_refused_capture(ctx, entity_id)
@@ -226,7 +231,7 @@ def supersede(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("su
     evd.append_ledger_event(ctx.db, tenant_id=ctx.tenant, evidence_id=evidence_id, event_type="SUPERSEDED",
                             actor_id=ctx.actor.actor_id, reason=body.reason, body={"successor": body.successor_evidence_id})
     emit(ctx.db, event_type="evidence.superseded", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
-         tenant_id=ctx.tenant, payload={"successor": body.successor_evidence_id})
+         tenant_id=ctx.tenant, entity_id=a.entity_id, payload={"successor": body.successor_evidence_id})
     ctx.db.commit()
     return _view(ctx.db, a)
 
@@ -237,7 +242,7 @@ def invalidate(evidence_id: str, body: ReasonIn, ctx: Ctx = Depends(authorize("s
     evd.append_ledger_event(ctx.db, tenant_id=ctx.tenant, evidence_id=evidence_id, event_type="INVALIDATED",
                             actor_id=ctx.actor.actor_id, reason=body.reason, body={})
     emit(ctx.db, event_type="evidence.invalidated", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
-         tenant_id=ctx.tenant, payload={"reason": body.reason})
+         tenant_id=ctx.tenant, entity_id=a.entity_id, payload={"reason": body.reason})
     ctx.db.commit()
     return _view(ctx.db, a)
 

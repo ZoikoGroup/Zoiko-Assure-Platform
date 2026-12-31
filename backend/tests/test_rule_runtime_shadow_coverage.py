@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -261,9 +261,12 @@ def test_an_invalid_ast_is_refused_at_review_with_its_rul_code(client, world, ba
             p["args"][1]["value"] = None
         else:
             p["script"] = "1"
-    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=_body(mutate=corrupt))
-    assert d.status_code == 200, d.text
-    did = d.json()["draft_id"]
+    if bad in ("missing_args", "null_literal"):  # incomplete: saved, and stopped at review
+        d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=_body(mutate=corrupt))
+        assert d.status_code == 200, d.text
+        did = d.json()["draft_id"]
+    else:  # not in the rule language: not saved, and a draft stored before that is stopped at review
+        did = store_refused_draft(client, _body(mutate=corrupt), AUTHOR)
     r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
     assert r.status_code == 409 and code in [i["code"] for i in r.json()["detail"]["validation"]["issues"]], r.text
     assert _draft_row(did).status == "VALIDATION_FAILED"

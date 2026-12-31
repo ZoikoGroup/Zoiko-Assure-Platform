@@ -130,6 +130,21 @@ def H(actor):
     return {"X-Actor-Id": actor}
 
 
+def store_refused_draft(client, body: dict, author: str) -> str:
+    """A draft the API refuses to save because it does not conform to the rule schema (ZA-RUL-001 §11 stage 1), stored as
+    one written before it was refused: every later gate still has to stop it. Returns its draft_id."""
+    from app.db import AdminSession
+    from app.models import RuleDraft
+    from app.routers.rules import DraftIn
+    r = client.post("/api/rules/drafts", headers=H(author), json=body)
+    assert r.status_code == 422 and r.json()["detail"]["message"] == "The rule does not conform to the rule schema", r.text
+    with AdminSession() as db:
+        d = RuleDraft(**DraftIn(**body).model_dump(), author_id=author)
+        db.add(d)
+        db.commit()
+        return d.draft_id
+
+
 def shadow_report_for(db, draft) -> dict:
     """The shadow report a shadow run records for `draft`, for tests that put a draft in a shadowed state below the API:
     its basis is computed as routers/rules.py records it (the executable artifact hash of the draft's current content

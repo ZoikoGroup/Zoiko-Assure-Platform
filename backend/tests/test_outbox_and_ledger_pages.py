@@ -39,13 +39,26 @@ def _organisation(db, name: str) -> tuple[str, str]:
     return tid, reader
 
 
+# Registered types (EVT-REQ-008), with the least their contracts accept (app/events.py).
+EVENTS = {"assurance.issue_created": ("Issue", {"issue_type": "PROBE", "severity": "LOW"}),
+          "assurance.issue_transitioned": ("Issue", {"from_state": "OPEN", "to_state": "TRIAGED"}),
+          "entity.registered": ("LegalEntity", {"home_cell_id": "cell"})}
+
+
+def _event(db, event_type: str, aggregate_id: str, tenant_id: str, **kw) -> None:
+    from app.platform import emit
+    aggregate_type, payload = EVENTS[event_type]
+    emit(db, event_type=event_type, aggregate_type=aggregate_type, aggregate_id=aggregate_id, tenant_id=tenant_id,
+         payload=payload, **kw)
+
+
 @pytest.fixture(scope="module")
 def org(client):
     """An organisation with TOTAL outbox events (three of them recorded with one record sequence) and TOTAL ledger
     events, and another organisation with one of each."""
     from app.db import AdminSession
     from app.models import EvidenceLedgerEvent
-    from app.platform import emit, next_record_seq
+    from app.platform import next_record_seq
 
     def fill(db, tid: str, n: int) -> None:
         for i in range(n):
@@ -54,13 +67,11 @@ def org(client):
                 event_type="VERIFIED" if i % 5 else "CAPTURED", previous_event_hash=f"{i:064x}", event_hash=f"{i + 1:064x}",
                 canonical_event_body={}, actor_id="olp", record_batch_id="olp"))
         for i in range(n - 3 if n > 3 else n):
-            emit(db, event_type="probe.even" if i % 2 else "probe.odd", aggregate_type="Probe", aggregate_id=f"{i}",
-                 tenant_id=tid, payload={"i": i})
+            _event(db, "assurance.issue_transitioned" if i % 2 else "assurance.issue_created", f"{i}", tid)
         if n > 3:
             shared = next_record_seq(db)
             for i in range(3):
-                emit(db, event_type="probe.shared", aggregate_type="Probe", aggregate_id=f"shared-{i}", tenant_id=tid,
-                     payload={}, record_seq=shared)
+                _event(db, "entity.registered", f"shared-{i}", tid, record_seq=shared)
     with AdminSession() as db:
         (a, a_reader), (b, b_reader) = _organisation(db, "Pages A"), _organisation(db, "Pages B")
         db.commit()
@@ -116,23 +127,22 @@ def test_every_ledger_event_is_reached_once_in_order(client, org, limit):
 @pytest.mark.parametrize("limit", [2, 100, MAX])  # 2 splits the three events of one record sequence over two pages
 def test_every_outbox_event_is_reached_once_while_others_are_recorded(client, org, limit):
     from app.db import AdminSession
-    from app.platform import emit
     before = {e["event_id"] for e in _walk(client, "/outbox", org.reader, MAX)}
 
     def write():
         with AdminSession() as db:
-            emit(db, event_type="probe.later", aggregate_type="Probe", aggregate_id="later", tenant_id=org.a, payload={})
+            _event(db, "entity.registered", "later", org.a)
             db.commit()
     seen = [e["event_id"] for e in _walk(client, "/outbox", org.reader, limit, between=write)]
     assert len(seen) == len(set(seen)) and set(seen) == before
 
 
 def test_filters_are_exact_and_typed(client, org):
-    odd = _walk(client, "/outbox", org.reader, MAX, event_type="probe.odd")
-    assert len(odd) == 114 and {e["event_type"] for e in odd} == {"probe.odd"}
+    odd = _walk(client, "/outbox", org.reader, MAX, event_type="assurance.issue_created")
+    assert len(odd) == 114 and {e["event_type"] for e in odd} == {"assurance.issue_created"}
     captured = _walk(client, "/ledger", org.reader, 20, event_type="CAPTURED")
     assert len(captured) == TOTAL // 5 and {e["event_type"] for e in captured} == {"CAPTURED"}
-    for path, value in (("/outbox", "probe.%"), ("/outbox", "x' OR 1=1"), ("/ledger", "captured"), ("/ledger", "%")):
+    for path, value in (("/outbox", "assurance.%"), ("/outbox", "x' OR 1=1"), ("/ledger", "captured"), ("/ledger", "%")):
         _get(client, path, org.reader, 422, event_type=value)
 
 
@@ -148,7 +158,7 @@ def test_a_cursor_belongs_to_its_organisation_list_filter_and_page_size(client, 
     _get(client, path, org.reader, 400, limit=5, cursor=mine[:-2] + "AA")
     _get(client, path, org.reader, 400, limit=5, cursor=cursor("/ledger" if path == "/outbox" else "/outbox"))
     _get(client, path, org.reader, 400, limit=5, cursor=mine,
-         event_type="probe.odd" if path == "/outbox" else "CAPTURED")
+         event_type="assurance.issue_created" if path == "/outbox" else "CAPTURED")
 
 
 def test_another_organisation_sees_its_own_records_only(client, org):

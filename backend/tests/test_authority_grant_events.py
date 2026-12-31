@@ -96,7 +96,7 @@ def test_issuing_a_grant_records_projection_event_audit_and_outbox_together(clie
     (o,) = [o for o in _rows(OutboxEvent, aggregate_id=g["grant_id"])]
     assert (o.event_type, o.aggregate_type, o.record_seq, o.tenant_id) == (
         "authority_grant.issued", "AuthorityGrant", ev.record_seq, TENANT)
-    assert set(o.payload) == {"grant_id", "agent_subject_id", "authority_level", "expires_at"}  # no free text
+    assert set(o.data) == {"grant_id", "agent_subject_id", "authority_level", "expires_at"}  # no free text
     assert _decide(client, g)["decision"] == "PERMIT"
 
 

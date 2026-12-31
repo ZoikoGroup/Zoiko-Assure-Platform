@@ -162,6 +162,8 @@ def test_an_organisation_checkpoint_covers_its_own_head_and_changes_no_other(cli
     # Its event is the organisation's own, without a leaf count, and only that organisation sees it.
     a_events = [e for e in client.get("/api/outbox", headers=H(A_CCO)).json()
                 if e["aggregate_id"] == out["checkpoint_id"]]
+    for e in a_events:
+        e["payload"].pop("meta")  # when it was recorded (app/platform.py emit)
     assert [(e["event_type"], e["tenant_id"], e["payload"]) for e in a_events] == [
         ("evidence.chain_checkpointed", TENANT_A, {"merkle_root": leaf, "tsa_status": out["tsa_status"]})]
     assert out["checkpoint_id"] not in json.dumps(client.get("/api/outbox", headers=H(B_CCO)).json())

@@ -311,7 +311,7 @@ def test_the_locking_read_and_its_lock_order_site_are_unchanged():
 def test_the_status_is_read_under_the_principals_own_context_before_it_is_used():
     from app import auth
     src = inspect.getsource(auth.resolve_token_with_status)
-    assert src.index("set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)") < src.index(
+    assert src.index("set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id, actor.actor_type)") < src.index(
         "status = tenant_status(db, actor)")
     assert inspect.getsource(auth.resolve_token).count("resolve_token_with_status(db, token)") == 1
 

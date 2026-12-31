@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from ..db import CELL_ID, DATA_DIR
 from ..models import (EvidenceArtifact, EvidenceLedgerEvent, EvidencePackage, Issue, LedgerCheckpoint, LegalHold,
                       TenantLedgerHead, new_id, utcnow)
-from ..platform import canonical_json, emit, ensure_utc, lock_record_seq, next_record_seq, sha256_hex
+from ..platform import canonical_json, caused_by, emit, ensure_utc, lock_record_seq, next_record_seq, sha256_hex
 from . import custody, keys
 
 log = logging.getLogger(__name__)
@@ -111,6 +111,39 @@ def _key_for_capture():
         raise EvidenceKeyUnavailable() from None
 
 
+UPLOAD_SOURCE = "upload:"  # an uploaded item's source_system: this and the file name
+
+
+def field_limit(column: str) -> int:
+    """How many characters the database holds of a text that describes an item (PostgreSQL refuses more, SQLite does not)."""
+    return EvidenceArtifact.__table__.c[column].type.length
+
+
+def _require_recordable(stated: dict) -> None:
+    """Refuses, before anything is written, what cannot be recorded as given (ZA-API-001 API-REQ-033 field length; ZA-EVD-001
+    HUMAN_UPLOAD "original filename/content type"): a text longer than its column or with a NUL character, which
+    PostgreSQL would answer with an error, and a blank title or file name. Nothing is shortened. All problems are named at
+    once, in the form of FastAPI's own field errors."""
+    problems = []
+    for column, text in stated.items():
+        if not isinstance(text, str):
+            continue
+        field, label, limit = column, column.replace("_", " "), field_limit(column)
+        if column == "source_system" and text.startswith(UPLOAD_SOURCE):
+            field, label, limit, text = "file", "file name", limit - len(UPLOAD_SOURCE), text.removeprefix(UPLOAD_SOURCE)
+        if field in ("title", "file") and not text.strip():
+            kind, why = "string_too_short", "must not be blank"
+        elif len(text) > limit:
+            kind, why = "string_too_long", f"must have at most {limit} characters; it has {len(text)}"
+        elif "\x00" in text:
+            kind, why = "value_error", "must not contain a NUL character"
+        else:
+            continue
+        problems.append({"type": kind, "loc": ["body", field], "msg": f"The {label} {why}"})
+    if problems:
+        raise HTTPException(422, problems)
+
+
 def _already_captured(db: Session, tenant_id: str, capture_key: str, content: bytes, stated: dict) -> EvidenceArtifact | None:
     """What an earlier, committed capture with this key made. ZA-EVD-001 §03 "Idempotency": a repeated request gets that
     item; another request under the same key is a conflict, in whatever it differs. Only the file used to be compared, so
@@ -140,6 +173,7 @@ def capture_evidence(db: Session, *, tenant_id: str, entity_id: str, content: by
               "coverage_from": ensure_utc(coverage_from), "coverage_to": ensure_utc(coverage_to),
               "valid_until": ensure_utc(valid_until), "source_observed_at": ensure_utc(source_observed_at),
               "source_checksum": source_checksum}
+    _require_recordable(stated)
     with _key_for_capture():  # first: under another key even a repeated capture would look like a different payload
         custody.require_own_master_key(db, tenant_id)
     if existing := _already_captured(db, tenant_id, capture_key, content, stated):
@@ -222,12 +256,32 @@ def lifecycles(db: Session, tenant_id: str, arts: list) -> dict[str, str]:
     return {a.evidence_id: _fold_lifecycle(events.get(a.evidence_id, ())) for a in arts}
 
 
-def condition_from(art, lc: str, at: datetime | None = None) -> str:
-    """condition() for an artifact (or a row with its valid_until) whose lifecycle is already known."""
+# Whether an item is still what was captured: a dimension of its own, never folded into the lifecycle (EVD-REQ-032).
+# ZA-EVD-001 §01 "Integrity verification: VERIFIED, FAILED, NOT_YET_CHECKED".
+INTEGRITY_FAILED, NOT_YET_CHECKED = "FAILED", "NOT_YET_CHECKED"
+
+
+def integrities(db: Session, tenant_id: str, arts: list) -> dict[str, str]:
+    """What the latest recorded check of each artifact (verify_evidence) found; NOT_YET_CHECKED where there was none, which
+    is no failure. The latest decides: an object restored from a backup and verified is intact again (EVD §16)."""
+    q = select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.canonical_event_body).where(
+        EvidenceLedgerEvent.tenant_id == tenant_id, EvidenceLedgerEvent.event_type == "VERIFIED")
+    if len(arts) <= 200:
+        q = q.where(EvidenceLedgerEvent.evidence_id.in_([a.evidence_id for a in arts]))
+    latest = {evidence_id: body["result"] for evidence_id, body in db.execute(q.order_by(EvidenceLedgerEvent.ledger_seq))}
+    return {a.evidence_id: latest.get(a.evidence_id, NOT_YET_CHECKED) for a in arts}
+
+
+def integrity(db: Session, art: EvidenceArtifact) -> str:
+    return integrities(db, art.tenant_id, [art])[art.evidence_id]
+
+
+def condition_from(art, lc: str, at: datetime | None = None, *, integrity: str) -> str:
+    """condition() for an artifact (or a row with its valid_until) whose lifecycle and integrity are already known."""
     at = ensure_utc(at) or datetime.now(timezone.utc)
     if lc == "ERASED":
         return "ERASED"
-    if lc == "INVALIDATED":
+    if lc == "INVALIDATED" or integrity == INTEGRITY_FAILED:  # STA §14 "Evidence integrity check fails: Evidence INVALID"
         return "INVALID"
     if ensure_utc(art.valid_until) < at:
         return "STALE"
@@ -235,7 +289,7 @@ def condition_from(art, lc: str, at: datetime | None = None) -> str:
 
 
 def condition(db: Session, art: EvidenceArtifact, at: datetime | None = None) -> str:
-    return condition_from(art, lifecycle(db, art), at)
+    return condition_from(art, lifecycle(db, art), at, integrity=integrity(db, art))
 
 
 def active_hold(db: Session, art: EvidenceArtifact) -> LegalHold | None:
@@ -328,10 +382,11 @@ def verify_evidence(db: Session, art: EvidenceArtifact, actor_id: str) -> dict:
     append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="VERIFIED",
                         actor_id=actor_id, body={"result": result["result"], "checks": result["checks"]})
     emit(db, event_type="evidence.verified", aggregate_type="EvidenceArtifact", aggregate_id=art.evidence_id,
-         tenant_id=art.tenant_id, payload={"result": result["result"]})
+         tenant_id=art.tenant_id, entity_id=art.entity_id, payload={"result": result["result"]})
     if not ok:
         _integrity_incident(db, art.tenant_id, f"Evidence {art.evidence_id} integrity verification FAILED{why}",
-                            art.evidence_id)
+                            art.evidence_id, scope="EVIDENCE", entity_id=art.entity_id,
+                            failed=[c["check"] for c in result["checks"] if c["result"] != "VERIFIED"])
     return result
 
 
@@ -377,12 +432,16 @@ def erase_payload(db: Session, art: EvidenceArtifact, actor_id: str, reason: str
     stored = OBJECT_DIR / f"{art.object_key}.bin" if art.object_key else None
     art.wrapped_dek = None  # active-store crypto-shred of the per-evidence DEK
     art.object_key = None
-    append_ledger_event(db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="PAYLOAD_ERASED",
-                        actor_id=actor_id, reason=reason,
-                        body={"destruction": "wrapped DEK destroyed; stored object deleted once this is committed",
-                              "backup_note": "Immutable backups expire per retention; restores replay erasure tombstones."})
+    erased = append_ledger_event(
+        db, tenant_id=art.tenant_id, evidence_id=art.evidence_id, event_type="PAYLOAD_ERASED",
+        actor_id=actor_id, reason=reason,
+        body={"destruction": "wrapped DEK destroyed; stored object deleted once this is committed",
+              "backup_note": "Immutable backups expire per retention; restores replay erasure tombstones."})
+    # ZA-EVD-001 §17 evidence.erased: "destruction result; ledger seq". Why it was erased stays in the ledger and the audit
+    # record: a reason can name the person whose data it was (EVT-REQ-025).
     emit(db, event_type="evidence.erased", aggregate_type="EvidenceArtifact", aggregate_id=art.evidence_id,
-         tenant_id=art.tenant_id, payload={"reason": reason})
+         tenant_id=art.tenant_id, entity_id=art.entity_id,
+         payload={"ledger_seq": erased.ledger_seq, "payload_destroyed": True})
     return stored
 
 
@@ -416,23 +475,27 @@ def verify_chain(db: Session, tenant_id: str) -> dict:
     if head and result == "VERIFIED":
         head.last_verified_seq = head.current_seq
     if result == "FAILED":
-        _integrity_incident(db, tenant_id, f"Tenant ledger verification failed at seq {first_fail or 'head'}", tenant_id)
+        _integrity_incident(db, tenant_id, f"Tenant ledger verification failed at seq {first_fail or 'head'}", tenant_id,
+                            failed=["LEDGER_CHAIN" if first_fail else "LEDGER_HEAD"])
     return {"tenant_id": tenant_id, "events_checked": len(events), "result": result, "first_failing_seq": first_fail,
             "head_seq": head.current_seq if head else 0, "head_hash": head.current_event_hash if head else None,
             "verifier_build": "za-ledger-verifier:1.0.0", "completed_at": utcnow().isoformat()}
 
 
-def _integrity_incident(db, tenant_id, title, ref_id):
-    emit(db, event_type="evidence.integrity_failed", aggregate_type="Integrity", aggregate_id=ref_id,
-         tenant_id=tenant_id, payload={"title": title})
-    iss = Issue(tenant_id=tenant_id, title=title, issue_type="INTEGRITY_INCIDENT", severity="CRITICAL", priority="P0",
-                source_ref_type="Integrity", source_ref_id=ref_id, dedupe_key=f"integrity:{ref_id}:{title}")
+def _integrity_incident(db, tenant_id, title, ref_id, *, scope="LEDGER", failed=(), entity_id=None):
+    iss = Issue(issue_id=new_id(), tenant_id=tenant_id, title=title, issue_type="INTEGRITY_INCIDENT", severity="CRITICAL",
+                priority="P0", source_ref_type="Integrity", source_ref_id=ref_id, dedupe_key=f"integrity:{ref_id}:{title}")
+    # ZA-EVD-001 §17 evidence.integrity_failed: "scope; failure code; incident ref; severity" (always SECURITY_CRITICAL)
+    incident = emit(db, event_type="evidence.integrity_failed", aggregate_type="Integrity", aggregate_id=ref_id,
+                    tenant_id=tenant_id, entity_id=entity_id,
+                    payload={"scope": scope, "failed_checks": list(failed), "incident_id": iss.issue_id})
     db.add(iss)
-    db.flush()  # assigns the issue ID and its initial state, which the CREATED event records
+    db.flush()  # assigns its initial state, which the CREATED event records
     # Its creation record, as every other issue producer writes it (governance.record_issue_created), raised by the
     # system; the reason is the helper's default, this incident's own description (the title).
     from .governance import record_issue_created
-    record_issue_created(db, issue=iss, actor_id="system")
+    with caused_by(db, incident.event_id):
+        record_issue_created(db, issue=iss, actor_id="system")
 
 
 # ---------------------------------------------------------------- Merkle checkpointing
@@ -686,8 +749,8 @@ def build_package(db: Session, *, tenant_id: str, entity_id: str, period_from: d
                           created_by=actor_id)
     db.add(pkg)
     emit(db, event_type="evidence.package_signed", aggregate_type="EvidencePackage", aggregate_id=package_id,
-         tenant_id=tenant_id, payload={"manifest_hash": pkg.manifest_hash, "signer_key_id": pkg.signer_key_id,
-                                       "record_cutoff_seq": record_cutoff_seq})
+         tenant_id=tenant_id, entity_id=entity_id, payload={
+             "manifest_hash": pkg.manifest_hash, "signer_key_id": pkg.signer_key_id, "record_cutoff_seq": record_cutoff_seq})
     db.flush()
     # The file is written only once its row and event have flushed, so a build that fails before here leaves no file.
     # The caller removes it if its commit then fails (discard_package_file; EIP-05).

@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 from .db import capability
 from .models import (ACCOUNT_DEACTIVATED, Actor, AuthCredential, AuthSession, LegalEntity, RoleAssignment,
                      RoleAssignmentEvent)
-from .platform import audit, ensure_utc, lock_record_seq, next_record_seq
+from .platform import audit, emit, ensure_utc, lock_record_seq, next_record_seq
 
 TENANT, LEGAL_ENTITY, PLATFORM = "TENANT", "LEGAL_ENTITY", "PLATFORM"
 ACTIVE, REVOKED = "ACTIVE", "REVOKED"
@@ -370,19 +370,31 @@ def sync_role_cache(db: Session, principal: Actor) -> None:
 
 
 # ---------------------------------------------------------------- accounts (SA5 BE-02)
-def end_sessions(db: Session, principal_id: str) -> int:
+def record_sessions_revoked(db: Session, sessions: list[tuple[str, str]], tenant_id: str | None) -> None:
+    """ZA-EVT-001 §18 ``session.revoked`` for each (session ID, principal ID) ended in this transaction, under the
+    organisation of the people whose sessions they were (None: platform staff); the audit record says why. One record
+    sequence for all of them: suspending an organisation can end thousands, and every write in the cell waits for it."""
+    seq = next_record_seq(db) if sessions else None
+    for session_id, principal_id in sessions:
+        emit(db, event_type="session.revoked", aggregate_type="Session", aggregate_id=session_id, tenant_id=tenant_id,
+             record_seq=seq, payload={"principal_id": principal_id})
+
+
+def end_sessions(db: Session, principal: Actor) -> int:
     """Revoke every session of the principal that is not revoked yet, now; returns how many. A request still in flight
     on one of them cannot commit afterwards (app/security.py ``_revalidate_session``). The record sequence is taken
     first (app/platform.py ``lock_record_seq``): such a request may already hold it and need its session to commit. So
     the caller holds every person, credential and organisation it locks, and no role assignment yet."""
     lock_record_seq(db)
-    now, n = _now(), 0
+    now, ended = _now(), []
     with capability(db, "auth"):  # the identity tables are reachable only under this capability (migration 0007)
-        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == principal_id,
+        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == principal.actor_id,
                                                       AuthSession.revoked_at.is_(None))).scalars():
-            s.revoked_at, n = now, n + 1
+            s.revoked_at = now
+            ended.append((s.session_id, s.actor_id))
         db.flush()
-    return n
+    record_sessions_revoked(db, ended, principal.tenant_id)
+    return len(ended)
 
 
 def set_account_status(db: Session, principal: Actor, status: str, *, actor: Actor, tenant_id: str | None, reason: str,
@@ -401,7 +413,7 @@ def set_account_status(db: Session, principal: Actor, status: str, *, actor: Act
         db.get(AuthCredential, principal.actor_id, with_for_update=True)
     principal.status = status
     db.flush()
-    revoked = end_sessions(db, principal.actor_id) if status == ACCOUNT_DEACTIVATED else 0
+    revoked = end_sessions(db, principal) if status == ACCOUNT_DEACTIVATED else 0
     audit(db, action="account.deactivated" if status == ACCOUNT_DEACTIVATED else "account.reactivated",
           object_type="Actor", object_id=principal.actor_id, actor=actor, tenant_id=tenant_id, prior=prior, new=status,
           reason=(reason.strip() + (f" ({revoked} session(s) revoked)" if revoked else "")

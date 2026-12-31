@@ -68,9 +68,10 @@ class _Retests:
                     continue
                 status, _, evidence = asr._evidence_admissible(db, run, self.tests[run.test_definition_id], self.policy, a, b,
                                                                now, control, known)
-                # What it proves ends where its evidence does (asr.evaluate_control).
+                # What it proves ends where its evidence does, and only what can prove it covers it (asr.evaluate_control).
                 b = min([b, *(ensure_utc(e["valid_until"]) for e in evidence)])
-                if status == "OK" and any(max(a, f) < min(b, t) for f, t in (e["coverage"] for e in evidence)):
+                covers = (e["coverage"] for e in asr.automated_rows(self.policy, evidence))
+                if status == "OK" and any(max(a, f) < min(b, t) for f, t in covers):
                     self.passed.add(run.test_definition_id)
                     break
 

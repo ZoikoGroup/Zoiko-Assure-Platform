@@ -215,12 +215,14 @@ def _affected(db: Session, tenant_id: str, snaps: list[AssuranceSnapshot], linea
             s = of_lineage.get(lineage)
             if s is not None and seq > s.record_cutoff_seq:
                 found.add(s.snapshot_id)
-    # The one answer that time alone changes: an unfulfilled occurrence is pending until it is due, then missed.
-    for lineage, due in db.execute(select(OC.obligation_lineage_id, OC.due_at).where(
-            OC.tenant_id == tenant_id, OC.due_at <= now, OC.due_at > min(ensure_utc(s.created_at) for s in snaps),
+    # The one answer that time alone changes: an unfulfilled occurrence is pending until it is due, then missed; one whose
+    # fulfilment was recorded with a date still to come is pending until then.
+    oldest = min(ensure_utc(s.created_at) for s in snaps)
+    for lineage, *instants in db.execute(select(OC.obligation_lineage_id, OC.due_at, OC.fulfilled_at).where(
+            OC.tenant_id == tenant_id, or_(*(and_(t <= now, t > oldest) for t in (OC.due_at, OC.fulfilled_at))),
             *lineages(OC.obligation_lineage_id))):
         s = of_lineage.get(lineage)
-        if s is not None and ensure_utc(due) > ensure_utc(s.created_at):
+        if s is not None and any(t is not None and ensure_utc(s.created_at) < ensure_utc(t) <= now for t in instants):
             unclear.add(s.snapshot_id)
 
     # ---- the controls its expressions name
@@ -351,7 +353,7 @@ def _affected(db: Session, tenant_id: str, snaps: list[AssuranceSnapshot], linea
                                                   or (made is X and inside(s, valid_from, valid_to))):
                     unclear.add(s.snapshot_id)
 
-    # ---- the evidence it rests on: withdrawn, erased, or disputed since
+    # ---- the evidence it rests on: withdrawn, erased, checked or disputed since
     rests_on: dict[str, list[AssuranceSnapshot]] = {}
     for s in snaps:
         for ev in (s.dependency_manifest or {}).get("evidence") or []:
@@ -359,7 +361,8 @@ def _affected(db: Session, tenant_id: str, snaps: list[AssuranceSnapshot], linea
     V = EvidenceConflictEvent
     changed = [(ev, seq) for ev, seq in db.execute(select(OutboxEvent.aggregate_id, OutboxEvent.record_seq).where(
         OutboxEvent.tenant_id == tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
-        OutboxEvent.event_type.in_(sorted(asr.LIFECYCLE_OUTBOX_EVENTS.values())), OutboxEvent.record_seq > since))]
+        OutboxEvent.event_type.in_(sorted([*asr.LIFECYCLE_OUTBOX_EVENTS.values(), asr.INTEGRITY_OUTBOX_EVENT])),
+        OutboxEvent.record_seq > since))]
     changed += [(ev, seq) for members, seq in db.execute(select(V.member_evidence_ids, V.record_seq).where(
         V.tenant_id == tenant_id, V.record_seq > since)) for ev in members or []]
     for ev, seq in changed:

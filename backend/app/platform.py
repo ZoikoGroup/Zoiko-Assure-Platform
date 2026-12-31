@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -10,9 +11,9 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from . import codes, logs
+from . import codes, events, logs
 from .db import CELL_ID
-from .models import AuditEvent, OutboxEvent, RecordSequence, utcnow
+from .models import AuditEvent, OutboxEvent, RecordSequence, new_id, utcnow
 
 
 def _default(o: Any):
@@ -97,16 +98,57 @@ def current_watermark(db: Session) -> dict:
 
 def emit(db: Session, *, event_type: str, aggregate_type: str, aggregate_id: str, payload: dict,
          tenant_id: str | None = None, entity_id: str | None = None, actor: dict | None = None,
-         record_seq: int | None = None, correlation_id: str | None = None) -> OutboxEvent:
+         record_seq: int | None = None, correlation_id: str | None = None, event_id: str | None = None) -> OutboxEvent:
     """Transactional outbox insert — same transaction as the state change (DAT-REQ-014). ``correlation_id``: the
-    request the event was recorded in, unless the caller names another (ZA-EVT-001 "Workflow/request correlation")."""
-    ev = OutboxEvent(tenant_id=tenant_id, entity_id=entity_id, cell_id=CELL_ID,
+    request the event was recorded in, unless the caller names another (ZA-EVT-001 "Workflow/request correlation").
+
+    The type must be registered and the payload must keep its contract (app/events.py), or nothing is recorded and the
+    caller's transaction fails (events.EventContractError, EVT-REQ-008/-025). What the envelope needs and the table has no
+    column for is kept with the payload, under ``meta`` (ZA-EVT-001 §03 ``data.meta``): the time of the record, which a
+    delivery never changes; the event that caused this one (``caused_by``); and the order of several events of one
+    aggregate under one record sequence. ``event_id``: only for an event others are recorded as caused by before it is
+    written itself."""
+    seq = record_seq if record_seq is not None else next_record_seq(db)
+    payload, now = json.loads(canonical_json(payload)), utcnow()
+    events.check(event_type, aggregate_type, payload)
+    meta: dict[str, Any] = {"recorded_at": _default(now)}
+    if db.info.get("event_cause"):
+        meta["causation_id"] = db.info["event_cause"]
+    batch = db.info.setdefault("event_batch", {})
+    lane = (seq, aggregate_type, aggregate_id)
+    if batch.get(lane):
+        meta["batch_ordinal"] = batch[lane]
+    batch[lane] = batch.get(lane, 0) + 1
+    ev = OutboxEvent(event_id=event_id or new_id(), tenant_id=tenant_id, entity_id=entity_id, cell_id=CELL_ID,
                      aggregate_type=aggregate_type, aggregate_id=aggregate_id, event_type=event_type,
-                     dictionary_version=codes.DICTIONARY_VERSION, actor_ref=actor,
-                     record_seq=record_seq if record_seq is not None else next_record_seq(db),
-                     correlation_id=correlation_id or logs.request_id(), payload=json.loads(canonical_json(payload)))
+                     dictionary_version=codes.DICTIONARY_VERSION, actor_ref=_event_actor(db, actor), record_seq=seq,
+                     correlation_id=correlation_id or logs.request_id(), payload={**payload, "meta": meta},
+                     available_at=now)
     db.add(ev)
     return ev
+
+
+def _event_actor(db: Session, actor: dict | None) -> dict | None:
+    """Who acted, as an event names them: an opaque ID and a type, never a name (ZA-EVT-001 §03 "Actor privacy
+    minimization"). The caller's, else the principal the session is authenticated as (EVT-REQ-011: never the client's
+    word). In a cell-wide platform job (security.system_scope) it is the service, not the person whose request started it:
+    their identity is not one organisation's business in another's events."""
+    if actor is None and db.info.get("system"):
+        actor = {"actor_id": "system", "actor_type": "SERVICE"}
+    if actor is None and db.info.get("actor_id"):
+        actor = {"actor_id": db.info["actor_id"], "actor_type": db.info.get("actor_type")}
+    return {"actor_id": actor.get("actor_id"), "actor_type": actor.get("actor_type")} if actor else None
+
+
+@contextmanager
+def caused_by(db: Session, event_id: str | None):
+    """Events recorded inside this block were caused by that event (ZA-EVT-001 §03 "causation is immediate parent")."""
+    before = db.info.get("event_cause")
+    db.info["event_cause"] = event_id
+    try:
+        yield
+    finally:
+        db.info["event_cause"] = before
 
 
 def audit(db: Session, *, action: str, object_type: str, object_id: str, actor=None,

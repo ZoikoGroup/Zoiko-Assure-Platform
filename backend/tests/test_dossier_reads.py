@@ -44,7 +44,8 @@ BASE = datetime(2025, 3, 1, tzinfo=timezone.utc)  # after the seeded DORA rule t
 NOW = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)  # the request instant (controls are resolved for the day before)
 # Statements per dossier request, header sign-in included: (current, as of a cutoff), whatever the number of episodes.
 # The current dossier reads its current assurance too (engines/current_assurance.py): one statement more.
-BUDGET = {"sqlite": (41, 45), "postgresql": (45, 49)}
+# One of them is the check of what a customer may read of the provisions shown (FR-REG-005, app/engines/source_rights.py).
+BUDGET = {"sqlite": (42, 46), "postgresql": (46, 50)}
 PROVISIONS = "FROM catalog_provision"  # the one duplicate left (a definition-derived trace and the provisions section)
 
 

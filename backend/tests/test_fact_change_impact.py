@@ -634,7 +634,9 @@ def test_assurance_snapshots_are_listed_only_once_recorded_by_the_watermark(clie
             if recorded:  # as asr.compute_snapshot records it: the event in the snapshot's own transaction
                 emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot",
                      aggregate_id=x.snapshot_id, tenant_id=TA, entity_id=x.entity_id, record_seq=next_record_seq(db),
-                     payload={"probe": name})
+                     payload={"obligation_lineage_id": x.obligation_lineage_id, "state": x.state,
+                              "period": [x.period_from, x.period_to], "record_cutoff_seq": cutoff,
+                              "dependency_digest": x.dependency_digest})
             db.commit()
             return x.snapshot_id
     before = snapshot("before", True)
@@ -1032,7 +1034,9 @@ def test_sql_prefilters_never_drop_what_the_exact_checks_accept(client, world):
             db.add(x)
             db.flush()
             emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot", aggregate_id=x.snapshot_id,
-                 tenant_id=TA, record_seq=next_record_seq(db), payload={})
+                 tenant_id=TA, record_seq=next_record_seq(db), payload={
+                     "obligation_lineage_id": x.obligation_lineage_id, "state": x.state, "period": [pf, pt],
+                     "record_cutoff_seq": 0, "dependency_digest": x.dependency_digest})
             snaps[name] = x.snapshot_id
         revs = {}
         for name, (rf, rt) in {"ends_at_start": (vf - timedelta(days=5), vf), "starts_at_end": (vt, None),

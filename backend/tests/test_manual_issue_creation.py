@@ -130,7 +130,8 @@ def _result(lineage, revision, state, start=SEP, end=OCT, tenant=TA, ent=ENT):
         db.flush()
         emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot",
              aggregate_id=snap.snapshot_id, tenant_id=tenant, entity_id=ent, record_seq=seq,
-             payload={"obligation_lineage_id": lineage, "state": state})
+             payload={"obligation_lineage_id": lineage, "state": state, "period": [start, end], "record_cutoff_seq": seq,
+                      "dependency_digest": snap.dependency_digest})
         db.commit()
         return snap.snapshot_id
 
@@ -224,7 +225,8 @@ def test_wf03_request_remediation_links_the_open_issue_or_raises_a_new_one(clien
     assert (link.actor_id, link.actor_type, link.new_state, link.tenant_id) == (OWNER, "HUMAN", "OPEN", TA)
     assert sid in link.reason and "Please remediate before the audit" in link.reason
     assert len(_rows(IssueEvent, issue_id=auto.issue_id)) == 1  # linking is not an issue event
-    assert _rows(OutboxEvent, event_type="issue.created", aggregate_id=auto.issue_id) == []
+    [raised] = _rows(OutboxEvent, event_type="issue.created", aggregate_id=auto.issue_id)  # by the snapshot, not the link
+    assert raised.data["assurance_snapshot_id"] == sid and raised.actor_ref["actor_id"] != OWNER
 
     # The open issue is cancelled; the condition persists, so a new request raises a new issue (never a reopening).
     r = client.post(f"/api/issues/{auto.issue_id}/transition", headers=H(OWNER),
@@ -253,7 +255,7 @@ def test_wf03_request_remediation_links_the_open_issue_or_raises_a_new_one(clien
         CCO, "HUMAN", "OPEN", ev.record_seq, TA)
     [out] = _rows(OutboxEvent, event_type="issue.created", aggregate_id=iid)
     assert (out.record_seq, out.tenant_id, out.entity_id, out.aggregate_type) == (ev.record_seq, TA, ENT, "Issue")
-    assert out.payload == {"issue_id": iid, "issue_type": "PROOF_GAP", "obligation_lineage_id": lineage,
+    assert out.data == {"issue_id": iid, "issue_type": "PROOF_GAP", "obligation_lineage_id": lineage,
                            "obligation_revision_id": revision, "assurance_snapshot_id": sid}
     assert out.actor_ref["actor_id"] == CCO and out.actor_ref["actor_type"] == "HUMAN"
     assert len(_rows(OutboxEvent, event_type="assurance.issue_created", aggregate_id=iid)) == 1

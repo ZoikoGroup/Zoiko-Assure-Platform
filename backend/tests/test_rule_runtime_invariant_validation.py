@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -296,12 +296,17 @@ STRUCTURES = {
 }
 
 
+# The API does not even save these (422): each states a value of the wrong JSON type, or metadata its node does not have.
+NOT_SAVED = {"single_match_on_all", "single_match_not_a_boolean", "node_id_not_a_string", "node_type_not_a_string",
+             "operator_not_a_string", "literal_type_not_a_string", "fact_not_a_string", "set_ref_not_a_string"}
+
+
 @pytest.mark.parametrize("case", list(STRUCTURES))
 def test_an_unsupported_structure_is_refused_at_static_validation_before_any_vector_runs(client, world, case):
     """RUL §11: validation is "a safety boundary": stages 1-6 refuse the draft with its §18 code, so it never enters
     review, never reaches golden execution (stage 9), and validation itself never fails with an exception."""
     build, code = STRUCTURES[case]
-    did = _draft(client, build())
+    did = store_refused_draft(client, build(), AUTHOR) if case in NOT_SAVED else _draft(client, build())
     r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
     assert r.status_code == 409, r.text
     issues = r.json()["detail"]["validation"]["issues"]

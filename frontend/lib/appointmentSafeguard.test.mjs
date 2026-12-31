@@ -153,7 +153,9 @@ test("removal: only a Super Admin removes an Organisation Admin or deactivates t
   const endSessions = PLATFORM.slice(PLATFORM.indexOf("def _end_organisation_sessions("), PLATFORM.indexOf("class ReviewIn("));
   assert.match(endSessions, /^    lock_record_seq\(db\)/m);
   assert.match(endSessions, /ids = \[a for \(a,\) in db\.execute\(select\(Actor\.actor_id\)\.where\(Actor\.tenant_id == tenant_id\)\)\]/);
-  assert.match(endSessions, /with capability\(db, "auth"\):[^\n]*\n\s+return db\.execute\(update\(AuthSession\)\.where\(AuthSession\.actor_id\.in_\(ids\), AuthSession\.revoked_at\.is_\(None\)\)\n\s+\.values\(revoked_at=datetime\.now\(timezone\.utc\)\)\n\s+\.execution_options\(synchronize_session=False\)\)\.rowcount/);
+  assert.match(endSessions, /with capability\(db, "auth"\):[^\n]*\n\s+ended = db\.execute\(update\(AuthSession\)\.where\(AuthSession\.actor_id\.in_\(ids\), AuthSession\.revoked_at\.is_\(None\)\)\n\s+\.values\(revoked_at=datetime\.now\(timezone\.utc\)\)\n\s+\.returning\(AuthSession\.session_id, AuthSession\.actor_id\)\n\s+\.execution_options\(synchronize_session=False\)\)\.all\(\)/);
+  // Each ended session is recorded as a session.revoked event, and their number is what the review and the audit show.
+  assert.match(endSessions, /record_sessions_revoked\(db, \[tuple\(s\) for s in ended\], tenant_id\)\n\s+return len\(ended\)/);
   assert.ok(endSessions.indexOf("lock_record_seq(db)") < endSessions.indexOf("update(AuthSession)"), "the sequence is locked before any session");
 });
 

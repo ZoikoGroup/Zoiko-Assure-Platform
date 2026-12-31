@@ -204,10 +204,11 @@ def _comparable(route, items):
 
 # ------------------------------------------------------------------------------------------------- default unchanged
 def _reference(route, tenant):
-    """The list as the route built it before T2-13, read independently of it."""
+    """The list as the route built it before T2-13, read independently of it. Since BR-38 an exception also says what its
+    recorded state amounts to now (ZA-GLS-001 §07 EXPIRED "Approved interval ended"; ZA-STA-001 WF-STA-04)."""
     from app.db import AdminSession
     from app.models import Compensation, ControlImplementation, ExceptionRecord, Issue, RiskAcceptance
-    from app.platform import to_dict
+    from app.platform import ensure_utc, to_dict
     from test_obligation_register_queries import _reference as register_reference
     plain = {"/api/exceptions": (ExceptionRecord, (ExceptionRecord.valid_from.desc(), ExceptionRecord.exception_id)),
              "/api/compensations": (Compensation, (Compensation.valid_from.desc(), Compensation.compensation_id)),
@@ -220,7 +221,13 @@ def _reference(route, tenant):
         if route == "/api/obligations":
             return json.loads(json.dumps(register_reference(db, tenant), default=str))
         model, order = plain[route]
-        return json.loads(json.dumps([to_dict(x) for x in db.execute(
+
+        def item(x) -> dict:
+            if model is not ExceptionRecord:
+                return to_dict(x)
+            ended = x.state == "APPROVED" and ensure_utc(x.valid_to) <= datetime.now(timezone.utc)
+            return {**to_dict(x), "effective_state": "EXPIRED" if ended else x.state}
+        return json.loads(json.dumps([item(x) for x in db.execute(
             select(model).where(model.tenant_id == tenant).order_by(*order)).scalars()], default=str))
 
 

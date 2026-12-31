@@ -97,7 +97,7 @@ function Exceptions() {
             <td className="td">{x.target_type === "OBLIGATION" ? <A href={`/obligations/${x.target_id}`}>obligation {x.target_id.slice(0, 8)}…</A> : <span className="mono text-xs">{x.target_type} {x.target_id.slice(0, 8)}</span>}</td>
             <td className="td text-sm">{x.reason}</td>
             <td className="td text-xs">{fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}</td>
-            <td className="td"><ExceptionBadge state={x.state} /></td>
+            <td className="td"><ExceptionBadge state={x.effective_state ?? x.state} /></td>
             <td className="td text-xs">{x.requested_by}</td><td className="td text-xs">{x.approved_by ?? "—"}</td>
             <td className="td whitespace-nowrap">
               <HistoryButton label={`History of exception ${x.exception_id.slice(0, 8)}`} onClick={() => setHistoryId(x.exception_id)} />{" "}
@@ -200,7 +200,7 @@ function ExceptionSummary({ x, id }: { x: any; id: string }) {
   return (
     <KV cols={2} items={[
       ["Target", x.target_type === "OBLIGATION" ? <A key="t" href={`/obligations/${x.target_id}`}>obligation {x.target_id.slice(0, 8)}…</A> : <span key="t" className="mono text-xs">{x.target_type} {x.target_id}</span>],
-      ["Current state", <ExceptionBadge key="s" state={x.state} />],
+      ["Current state", <ExceptionBadge key="s" state={x.effective_state ?? x.state} />],
       ["Validity", `${fmtDate(x.valid_from)} → ${fmtDate(x.valid_to)}`],
       ["Exception ID", <span key="i" className="mono text-xs">{id}</span>],
     ]} />

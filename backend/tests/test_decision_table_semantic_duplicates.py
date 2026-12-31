@@ -32,7 +32,7 @@ import secrets
 import pytest
 from sqlalchemy import func, select
 
-from conftest import H
+from conftest import H, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -217,7 +217,7 @@ def test_shadow_and_publication_refuse_a_draft_verified_before_the_check(client,
     r = client.post(f"/api/rules/drafts/{did}/shadow", headers=H(RELEASE))
     assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_DUPLICATE_ROW", r.text
     r = client.post(f"/api/rules/drafts/{did}/publish", headers=H(RELEASE), json={"label": f"dtd-{TAG}", "changelog": "x"})
-    assert r.status_code == 409 and r.json()["detail"] == "Validation failure blocks publication", r.text
+    assert r.status_code == 409 and r.json()["detail"]["message"] == "Validation failure blocks publication", r.text
     assert db_fingerprint() == before
 
 
@@ -398,9 +398,10 @@ def test_every_released_decision_table_still_compiles_to_its_released_ast(client
             assert rules.run_golden_vectors(ast, d.golden_vectors, fdefs, sets)["all_passed"]
 
 
-def _keyed_draft(client, turnover: dict | None = None) -> tuple[str, dict]:
+def _keyed_draft(client, turnover: dict | None = None, *, refused: bool = False) -> tuple[str, dict]:
     """A valid SINGLE_MATCH_VALIDATED draft over the world's facts (EU, turnover >= 50 000 000), every accepted key used;
-    `turnover` replaces the turnover column. Returns (draft_id, the table as submitted)."""
+    `turnover` replaces the turnover column. Returns (draft_id, the table as submitted). `refused`: the API refuses to
+    save it, so it is stored as one saved before that (store_refused_draft)."""
     t, p = secrets.token_hex(3), S["rv"]["provisions"][0]
     turnover = turnover or {"column_id": "c_t", "fact": TURN, "operator": "GTE", "value_type": "DECIMAL"}
     table = {"decision_table_id": f"dt_{t}", "table_mode": "SINGLE_MATCH_VALIDATED", "source_mappings": [f"sm_{t}_dt"],
@@ -416,11 +417,14 @@ def _keyed_draft(client, turnover: dict | None = None) -> tuple[str, dict]:
     vec = lambda vid, cls, eu, out: {"vector_id": vid, "vector_class": cls, "description": vid,  # noqa: E731
                                      "effective_at": "2026-07-01", "facts": {EU: eu, TURN: "60000000"},
                                      "expected_outcome": out}
-    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json={
+    body = {
         "obligation_definition_id": S["odef"], "authoring_mode": "DECISION_TABLE", "decision_table": table,
         "golden_vectors": [vec("P", "POSITIVE", True, "APPLIES"), vec("N", "NEGATIVE", False, "DOES_NOT_APPLY"),
                            vec("U", "UNKNOWN", {"unknown": "MISSING_REQUIRED_FACT"}, "UNCERTAIN")],
-        "valid_from": "2024-01-01", "change_class": "EXECUTABLE_OUTCOME", "source_mappings": maps})
+        "valid_from": "2024-01-01", "change_class": "EXECUTABLE_OUTCOME", "source_mappings": maps}
+    if refused:
+        return store_refused_draft(client, body, AUTHOR), table
+    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
     assert d.status_code == 200, d.text
     return d.json()["draft_id"], table
 
@@ -444,11 +448,12 @@ def test_a_stored_draft_saved_back_unchanged_stays_valid(client, world):
 
 
 def test_the_api_refuses_a_misspelled_operator_with_rul_schema_invalid(client, world):
-    """Through the drafts API: validation reports RUL_SCHEMA_INVALID naming the key (and no compiled AST), the vector run
+    """Through the drafts API: the draft is not saved (422); stored before that, validation reports RUL_SCHEMA_INVALID naming the key (and no compiled AST), the vector run
     is refused (422 RUL_SCHEMA_INVALID), and review is refused (409 RUL_SCHEMA_INVALID) before any vector runs."""
     from app.db import AdminSession
     from app.models import RuleDraft
-    did, _ = _keyed_draft(client, {"column_id": "c_t", "fact": TURN, "operater": "GTE", "value_type": "DECIMAL"})
+    did, _ = _keyed_draft(client, {"column_id": "c_t", "fact": TURN, "operater": "GTE", "value_type": "DECIMAL"},
+                          refused=True)
     rep = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR)).json()
     assert rep["ok"] is False and "compiled_ast" not in rep
     assert [i["code"] for i in rep["issues"]] == ["RUL_SCHEMA_INVALID"] * 2 and "'operater'" in rep["issues"][0]["message"]

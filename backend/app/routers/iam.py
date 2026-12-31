@@ -242,5 +242,6 @@ def revoke_session(session_id: str, body: SessionRevokeIn, ctx: Ctx = Depends(au
           reason=(f"Session of {owner.actor_id} revoked by {who}"
                   + (f"; authority {','.join(ctx.authority)}" if not own else "")
                   + (f"; {body.reason}" if body.reason else ""))[:2000])
+    iam.record_sessions_revoked(db, [(s.session_id, owner.actor_id)], owner.tenant_id)
     db.commit()
     return _session_view(s, None)

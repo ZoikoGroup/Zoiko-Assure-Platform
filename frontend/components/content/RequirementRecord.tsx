@@ -8,6 +8,7 @@ import {
   requirementHref, verifyBlockers, type ListContext, type ProvisionDraft,
 } from "@/lib/contentOps";
 import { fmtDate } from "@/lib/format";
+import { shownText } from "@/lib/sourceRights";
 import { useActorNames } from "@/lib/people";
 import { A, Badge, Card, CoverageBadge, Hash, KV, LoadingSkeleton, Modal, Notice, Table, useToast } from "@/components/ui";
 import { SectionRead } from "@/components/ControlRecords";
@@ -64,10 +65,10 @@ export function RequirementRecord({ id, ctx, compact = false, read: given }: { i
           {d.provisions.map((p: any) => (
             <tr key={p.provision_id}>
               <td className="td mono text-xs">{p.locator}</td>
-              <td className="td text-xs">{p.duty_bearer === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the duty bearer is not yet reviewed and encoded.`} /> : p.duty_bearer}</td>
+              <td className="td text-xs">{p.duty_bearer === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the duty bearer is not yet reviewed and encoded.`} /> : shownText(p.duty_bearer)}</td>
               <td className="td mono text-xs">{p.modality}</td>
-              <td className="td max-w-xs text-xs">{p.action}</td>
-              <td className="td text-xs">{p.regulated_object === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the regulated object is not yet reviewed and encoded.`} /> : p.regulated_object}</td>
+              <td className="td max-w-xs text-xs">{shownText(p.action)}</td>
+              <td className="td text-xs">{p.regulated_object === UNREVIEWED ? <Badge code={UNREVIEWED} tone="warn" label="TO REVIEW" explain={`Recorded as ${UNREVIEWED}: the regulated object is not yet reviewed and encoded.`} /> : shownText(p.regulated_object)}</td>
               <td className="td text-xs">{p.timing ?? "—"}</td>
               <td className="td"><Badge code={p.semantic_origin} /></td>
               <td className="td"><Badge code={p.lifecycle} /></td>

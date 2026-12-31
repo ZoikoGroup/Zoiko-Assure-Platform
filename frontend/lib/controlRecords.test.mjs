@@ -36,6 +36,36 @@ function block(src, marker) {
   while (i < lines.length && !/^\S/.test(lines[i])) i++;
   return lines.slice(0, i).join("\n");
 }
+/** The dict literal opening at `open`, as {key: value source}, whatever the order, line breaks or comments of its keys. */
+function dictAt(src, open) {
+  const out = {};
+  let depth = 0, part = "";
+  for (const [t] of src.slice(open).matchAll(/#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\s\S]/g)) {
+    if (t.startsWith("#")) continue;
+    if ("([{".includes(t) && depth++ === 0) continue;
+    if (")]}".includes(t)) depth--;
+    if (depth > 1 || (depth === 1 && t !== ",")) { part += t; continue; }
+    const m = part.match(/^\s*"(\w+)"\s*:\s*([\s\S]*?)\s*$/);
+    if (m) out[m[1]] = m[2].replace(/\s+/g, " ");
+    part = "";
+    if (depth === 0) break;
+  }
+  return out;
+}
+/** The one dict literal in `src` that has all these keys: found by what it holds, not by where it stands. */
+function recordWith(src, ...keys) {
+  const found = [...src.matchAll(/\{/g)].map((m) => dictAt(src, m.index)).filter((d) => keys.every((k) => k in d));
+  assert.equal(found.length, 1, `one record with ${keys.join(", ")} in the backend source`);
+  return found[0];
+}
+/** The top-level functions of `src` that `name` runs, itself included, each as its source. */
+function calledFrom(src, name, seen = new Map()) {
+  seen.set(name, block(src, `def ${name}(`));
+  for (const [, f] of src.matchAll(/^def (\w+)\(/gm)) if (!seen.has(f) && new RegExp(`\\b${f}\\(`).test(seen.get(name))) calledFrom(src, f, seen);
+  return [...seen.values()].join("\n");
+}
+/** A record with exactly the keys the engine writes; a key's value is its own name unless `values` gives another. */
+const recordOf = (keys, values = {}) => Object.fromEntries(keys.map((k) => [k, values[k] ?? k]));
 const columns = (model) => [...model.matchAll(/^ {4}(\w+)\s*:\s*Mapped\[/gm)].map((m) => m[1]);
 /** The keys of the dict a route returns: `return {"a": …, "b": …}`. */
 const returnKeys = (route) => [...route.slice(route.lastIndexOf("return {")).matchAll(/"(\w+)":/g)].map((m) => m[1]);
@@ -75,13 +105,31 @@ test("the answers carry the parts the pages read, and a missing related record i
 test("the inputs mapped are the ones the engine stores", () => {
   assert.match(EVALUATE, /inputs=_jsonable\(\{"tests": test_rows, "deps": deps\}\)/);
   assert.match(EVALUATE, /deps = \{"control_implementation": [^}]*"runs": \[\], "evidence": \[\]\}/);
+  const testKeys = Object.keys(recordWith(EVALUATE, "test_definition_id", "runs", "evidence"));
   for (const k of ["test_definition_id", "name", "required", "primary", "ipe_required", "status", "reason_codes", "runs", "evidence", "degrades_on_fail"]) {
-    assert.match(EVALUATE, new RegExp(`"${k}":`), k);
+    assert.ok(testKeys.includes(k), k);
   }
-  for (const k of ["test_run_id", "result", "source_system", "external_status", "window"]) assert.match(EVALUATE, new RegExp(`\\{"${k}"|"${k}":`), k);
-  const admissible = block(ENGINE, "def _evidence_admissible(");
-  for (const k of ["evidence_id", "condition", "origin_class", "provenance_class", "ipe_result", "valid_until"]) assert.match(admissible, new RegExp(`"${k}":`), k);
-  assert.match(admissible, /row\["history_problem"\] = problem/);
+  const runKeys = Object.keys(recordWith(EVALUATE, "test_run_id", "result"));
+  for (const k of ["test_run_id", "result", "source_system", "external_status", "window"]) assert.ok(runKeys.includes(k), k);
+  // An evidence row is started by one function and completed by others: every key any of them gives it.
+  const engine = calledFrom(ENGINE, "evaluate_control");
+  const evidenceKeys = [...Object.keys(recordWith(engine, "evidence_id", "condition")), ...[...engine.matchAll(/\brow\["(\w+)"\]\s*=(?!=)/g)].map((m) => m[1])];
+  for (const k of ["evidence_id", "condition", "origin_class", "provenance_class", "ipe_result", "valid_until", "history_problem"]) assert.ok(evidenceKeys.includes(k), k);
+
+  // The record those keys make, read by the page's own mapping: a key either side renames comes out null.
+  const window = ["2026-11-01T00:00:00Z", "2026-11-30T00:00:00Z"];
+  const inputs = {
+    tests: [recordOf(testKeys, { required: true, primary: false, ipe_required: true, degrades_on_fail: false, reason_codes: ["COVERAGE_GAP"],
+      runs: [recordOf(runKeys, { window })], evidence: [recordOf(evidenceKeys)] })],
+    deps: { runs: ["run-1"], evidence: ["ev-1"] },
+  };
+  assert.deepEqual(evaluatedTests(inputs), { recorded: true, tests: [{
+    testDefinitionId: "test_definition_id", name: "name", required: true, primary: false, ipeRequired: true, degradesOnFail: false,
+    status: "status", reasonCodes: ["COVERAGE_GAP"], definition: null,
+    runs: [{ testRunId: "test_run_id", result: "result", sourceSystem: "source_system", externalStatus: "external_status", window }],
+    evidence: [{ evidenceId: "evidence_id", condition: "condition", originClass: "origin_class", ipeResult: "ipe_result", validUntil: "valid_until", historyProblem: "history_problem" }],
+  }] });
+  assert.deepEqual(dependedRuns(inputs), ["run-1"]);
 });
 
 test("the control lists its 20 most recent evaluations newest first; its window choice is accepted; /state needs a window", () => {

@@ -19,6 +19,7 @@ from ..models import (AIAssetVersion, ApplicabilityEvaluation, AuthorityGrant, L
                       ObligationInstance, PolicyDecisionReceipt, Subject)
 from ..platform import audit, canonical_json, digest, emit, ensure_utc, to_dict
 from ..security import READ, Ctx, authorize, entity_of
+from .core import NoNul
 
 router = APIRouter(prefix="/ai")
 AGENT_SUBJECT = entity_of(Subject, "agent_subject_id", "agent")  # Stage 4: the agent subject's legal entity
@@ -69,7 +70,7 @@ def assets(ctx: Ctx = Depends(authorize(*READ))):
 
 class AssetIn(BaseModel):
     model_config = ConfigDict(extra="forbid")  # API-REQ-014: unknown fields are refused
-    entity_id: str = Field(max_length=36)
+    entity_id: NoNul = Field(max_length=36)
     display_name: _text(200)
     asset_kind: AssetKind
     version_label: _text(48)
@@ -93,8 +94,9 @@ def register(body: AssetIn, ctx: Ctx = Depends(authorize("manage_ai"))):
     audit(ctx.db, action="ai_asset.register", object_type="AIAsset", object_id=s.subject_id, actor=ctx.actor,
           tenant_id=ctx.tenant, new=body.version_label,
           reason=f"{body.asset_kind} registered for entity {body.entity_id}: model {body.model}, {body.environment}")
+    ctx.db.flush()  # assigns the version's ID
     emit(ctx.db, event_type="ai_asset.registered", aggregate_type="AIAsset", aggregate_id=s.subject_id, tenant_id=ctx.tenant,
-         actor=ctx.actor_ref(), payload={"kind": body.asset_kind, "version": body.version_label})
+         entity_id=body.entity_id, actor=ctx.actor_ref(), payload={"kind": body.asset_kind, "version_id": v.version_id})
     ctx.db.commit()
     return to_dict(s)
 
@@ -112,7 +114,7 @@ class VersionIn(BaseModel):
 @router.post("/assets/{subject_id}/versions")
 def new_version(subject_id: str, body: VersionIn, ctx: Ctx = Depends(authorize("manage_ai"))):
     """AgBOM change may trigger reclassification -> emits re-evaluation signal."""
-    _ai_asset(ctx, subject_id, "asset")
+    s = _ai_asset(ctx, subject_id, "asset")
     prev = ctx.db.execute(select(AIAssetVersion).where(AIAssetVersion.asset_subject_id == subject_id)
                           .order_by(AIAssetVersion.created_at.desc())).scalars().first()
     v = AIAssetVersion(tenant_id=ctx.tenant, asset_subject_id=subject_id, asset_kind=prev.asset_kind if prev else "AGENT",
@@ -126,8 +128,9 @@ def new_version(subject_id: str, body: VersionIn, ctx: Ctx = Depends(authorize("
           tenant_id=ctx.tenant, prior=prev.version_label if prev else None, new=body.version_label,
           reason=f"Changed: {', '.join(differs) or 'nothing'}; reclassification {'required' if changed else 'not required'}")
     if changed:
+        ctx.db.flush()  # assigns the version's ID
         emit(ctx.db, event_type="ai_asset.reclassification_required", aggregate_type="AIAsset", aggregate_id=subject_id,
-             tenant_id=ctx.tenant, actor=ctx.actor_ref(), payload={"reason": "AgBOM/model change"})
+             tenant_id=ctx.tenant, entity_id=s.entity_id, actor=ctx.actor_ref(), payload={"version_id": v.version_id})
     ctx.db.commit()
     return {"version": to_dict(v), "reclassification_required": changed}
 

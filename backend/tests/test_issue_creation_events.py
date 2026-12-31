@@ -164,7 +164,7 @@ def _assert_created_once(issue, reason: str, *, after_seq: int | None = None):
     assert (audit.tenant_id, audit.record_seq, audit.new_state, audit.reason) == (issue.tenant_id, ev.record_seq, "OPEN",
                                                                                   reason)
     [out] = rec["outbox"]
-    assert out.tenant_id == issue.tenant_id and out.payload == {"title": issue.title, "severity": issue.severity}
+    assert out.tenant_id == issue.tenant_id and out.data == {"issue_type": issue.issue_type, "severity": issue.severity}
     return ev
 
 
@@ -424,7 +424,9 @@ def test_every_snapshot_issue_rule_names_its_own_reason(client, world, state):
     from app.engines import assurance
     from app.models import new_id
     title, itype, _sev, _pri = assurance.OBLIGATION_ISSUE_RULES[state]
-    snap = SimpleNamespace(state=state, obligation_lineage_id=new_id(), snapshot_id=new_id(), reason_codes=["PROBE"])
+    snap = SimpleNamespace(state=state, obligation_lineage_id=new_id(), obligation_revision_id=new_id(), snapshot_id=new_id(),
+                           entity_id=ENT, period_from=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                           period_to=datetime(2026, 11, 1, tzinfo=timezone.utc), reason_codes=["PROBE"])
     odef = SimpleNamespace(title="Probe obligation")
     for _ in range(2):
         with AdminSession() as db:

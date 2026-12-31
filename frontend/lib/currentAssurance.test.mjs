@@ -15,7 +15,7 @@ registerHooks({
     return nextResolve(specifier.startsWith("@/") ? new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href : specifier, context);
   },
 });
-const { NOT_ASSESSED, NOT_ASSESSED_MEANING, NOT_CURRENT, NO_SNAPSHOT, OUT_OF_DATE, PERIOD_AMBIGUOUS, PERIOD_UNCLEAR, assuranceStatus, isLookBack,
+const { NOT_ASSESSED, NOT_ASSESSED_MEANING, NOT_CURRENT, NO_SNAPSHOT, OUT_OF_DATE, PERIOD_AMBIGUOUS, PERIOD_UNCLEAR, assuranceStatus, exceptionInForce, isLookBack,
   notCurrentReason, outOfDateMeaning, periodUnclearMeaning, snapshotStanding } = await import("./currentAssurance.ts");
 const { partitionVerification } = await import("./issues.ts");
 const register = await import("../app/obligations/_register/model.ts");
@@ -182,6 +182,33 @@ test("dossier: the overview and the first snapshot shown come from the current a
   assert.match(src, /const standing = snap\.data && !preview \? snapshotStanding\(snap\.data, d\.current_assurance\) : null;/);
   assert.match(src, /standing\.kind !== "current" && <Notice/);
   assert.match(src, /isLookBack\(x\.perspective\) && " · look-back"/);
+});
+
+test("an exception applies only inside its approved interval, by the server's date and not this computer's", () => {
+  const x = { state: "APPROVED", valid_from: "2026-10-01T00:00:00Z", valid_to: "2026-10-16T00:00:00Z" };
+  const at = (valid_at) => exceptionInForce(x, { valid_at });
+  assert.deepEqual(["2026-09-30T23:59:59.999Z", "2026-10-01T00:00:00Z", "2026-10-15T23:59:59.999Z"].map(at), [false, true, true]);
+  // It has ended at the very instant valid_to, however that instant is written.
+  assert.deepEqual(["2026-10-16T00:00:00Z", "2026-10-16T02:00:00+02:00", "2026-12-30T00:00:00Z"].map(at), [false, false, false]);
+  for (const state of ["PENDING_APPROVAL", "REJECTED", "REVOKED", "SUPERSEDED", "EXPIRED", null]) {
+    assert.equal(exceptionInForce({ ...x, state }, { valid_at: "2026-10-10T00:00:00Z" }), false, String(state));
+  }
+  for (const missing of [null, undefined]) assert.equal(exceptionInForce(x, missing), false);
+});
+
+test("the dossier and the exception list show an exception as it stands now, not as it was once decided", () => {
+  const dossier = read("app/obligations/[lineage]/page.tsx");
+  assert.ok(dossier.includes("d.exceptions.filter((x: any) => exceptionInForce(x, d.current_assurance))"));
+  for (const page of [dossier, read("app/governance/page.tsx")]) {
+    // Every badge of a listed exception takes the server's effective state: EXPIRED once the interval has ended. (The
+    // badges of a snapshot's treatments, `t`, show what was frozen with it.)
+    assert.deepEqual([...page.matchAll(/<ExceptionBadge [^/]*state=\{x\.[^/]*\/>/g)].map((m) => m[0].replace(' key="s"', "")),
+      Array(2).fill("<ExceptionBadge state={x.effective_state ?? x.state} />"));
+  }
+  const governance = read("../backend/app/engines/governance.py");
+  assert.match(governance, /return ExceptionRecord\.state == "APPROVED", in_force\(ExceptionRecord, at\)/);
+  assert.match(governance, /return and_\(model\.valid_from <= at, or_\(model\.valid_to\.is_\(None\), model\.valid_to > at\)\)/);
+  assert.match(read("../backend/app/routers/assurance.py"), /"effective_state": governance\.effective_exception_state\(/);
 });
 
 test("dashboard: overtaken snapshots have a count of their own, beside the states", () => {

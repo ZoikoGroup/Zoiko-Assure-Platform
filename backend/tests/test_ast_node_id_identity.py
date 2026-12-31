@@ -27,7 +27,7 @@ import secrets
 import pytest
 from sqlalchemy import select
 
-from conftest import H
+from conftest import H, store_refused_draft
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"NID-{TAG}-REG"
@@ -100,7 +100,7 @@ def test_a_non_string_node_id_is_reported_never_raised(value):
     ast["children"][0]["node_id"] = value
     rep = _validate(ast)  # never raises, even for an unhashable value
     assert _identity(rep) == [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "node_id": None,
-                               "message": f"node_id must be a string, not {value!r}."}]
+                               "field": "node_id", "message": f"node_id must be a string, not {value!r}."}]
     assert rep["ok"] is False
 
 
@@ -263,9 +263,10 @@ def test_validate_reports_the_identity_finding_and_marks_the_draft_failed(client
         expected = [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "node_id": None, "message": MISSING}]
     else:
         ast["children"][0]["args"][0]["node_id"] = 7
-        expected = [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "node_id": None,
+        expected = [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "node_id": None, "field": "node_id",
                      "message": "node_id must be a string, not 7."}]
-    did = _draft(client, body)
+    did = store_refused_draft(client, {k: v for k, v in body.items() if k != "_t"}, AUTHOR) \
+        if defect == "not a string" else _draft(client, body)
     r = _validate_api(client, did)
     assert r.status_code == 200, r.text  # a report, never a refusal or a server error
     rep = r.json()

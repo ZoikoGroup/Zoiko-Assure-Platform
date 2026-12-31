@@ -62,9 +62,9 @@ from .auth import (INTERACTIVE_TYPES, MAX_FAILURES, LOCK_MINUTES, MIN_PASSWORD, 
                    tenant_status)
 from .db import capability, get_db, set_tenant_scope
 from .engines.locks import xact_lock
-from .iam import provision_roles
+from .iam import end_sessions, provision_roles
 from .models import (ACCOUNT_ACTIVE, ORG_PENDING_REVIEW, Actor, AuthCredential, AuthIdentity, AuthRegistration,
-                     AuthSession, AuthToken, Tenant)
+                     AuthToken, Tenant)
 from .platform import audit, ensure_utc, sha256_hex
 
 log = logging.getLogger(__name__)
@@ -770,8 +770,11 @@ def complete_registration(db: Session, reg: AuthRegistration, details: Organisat
     if reg.password_hash:
         db.add(AuthCredential(actor_id=actor.actor_id, password_hash=reg.password_hash, must_change=False))
     if reg.identity_subject:
-        db.add(AuthIdentity(actor_id=actor.actor_id, provider=reg.provider or "oidc", issuer=reg.identity_issuer,
-                            subject=reg.identity_subject, email_at_link=reg.email, created_at=now))
+        identity = AuthIdentity(actor_id=actor.actor_id, provider=reg.provider or "oidc", issuer=reg.identity_issuer,
+                                subject=reg.identity_subject, email_at_link=reg.email, created_at=now)
+        db.add(identity)
+        from .federation import record_identity_linked
+        record_identity_linked(db, identity, actor)
     reg.completed_at, reg.actor_id, reg.updated_at = now, actor.actor_id, now
     reg.job_title, reg.company_name, reg.organisation = actor.job_title, details.name, details.model_dump()
     audit(db, action="account.self_registered", object_type="Actor", object_id=actor.actor_id, actor=actor,
@@ -905,10 +908,7 @@ def confirm_password_reset(body: ResetIn, request: Request, tasks: BackgroundTas
             cred.failed_attempts, cred.locked_until = 0, None
         tok.used_at = now
         _retire_tokens(db, "ADMIN_ENROLMENT", actor_id=actor.actor_id)  # the password is set: no enrolment link remains
-        revoked = 0
-        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,
-                                                      AuthSession.revoked_at.is_(None))).scalars():
-            s.revoked_at, revoked = now, revoked + 1
+        revoked = end_sessions(db, actor)
         audit(db, action="auth.password_reset", object_type="Actor", object_id=actor.actor_id, actor=actor,
               tenant_id=actor.tenant_id, reason=f"{revoked} session(s) revoked")
         db.commit()
@@ -955,10 +955,7 @@ def confirm_admin_enrolment(body: ResetIn, request: Request, db: Session = Depen
         db.add(AuthCredential(actor_id=actor.actor_id, password_hash=hash_password(body.new_password),
                               must_change=False, failed_attempts=0, updated_at=now))
         tok.used_at = now
-        revoked = 0
-        for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,
-                                                      AuthSession.revoked_at.is_(None))).scalars():
-            s.revoked_at, revoked = now, revoked + 1
+        revoked = end_sessions(db, actor)
         audit(db, action="auth.admin_enrolment_completed", object_type="Actor", object_id=actor.actor_id, actor=actor,
               tenant_id=actor.tenant_id, new="PASSWORD_SET", reason=f"enrolment link used; {revoked} session(s) revoked")
         db.commit()

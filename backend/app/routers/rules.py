@@ -14,9 +14,9 @@ from .. import codes
 from ..engines import applicability as appl
 from ..engines import catalog, custody, keys, rules, selection
 from ..engines.corrections import shadow_summary_for as _shadow_for
-from ..models import (ApplicabilityEvaluation, ContentRelease, ObligationDefinition, RuleDraft, RuleVersion, Subject,
-                      new_id, utcnow)
-from ..platform import audit, canonical_json, emit, next_record_seq, sha256_hex, to_dict
+from ..models import (ApplicabilityEvaluation, AuditEvent, ContentRelease, ObligationDefinition, RuleDraft, RuleVersion,
+                      Subject, new_id, utcnow)
+from ..platform import audit, canonical_json, caused_by, digest, emit, next_record_seq, sha256_hex, to_dict
 from ..security import CONTENT_READERS, DOSSIER_READ, READ, Ctx, authorize, system_scope
 
 router = APIRouter(prefix="/rules")
@@ -25,8 +25,9 @@ CONTENT_STAFF = ("content_author", "content_peer_review", "content_legal_review"
 
 # ZA-RUL-001 §14 change classes (the only values a draft may carry; RUL §15 legal approval "approves interpretation and
 # change classification"). The three below may be released without a shadow impact, but only while the executable is
-# the one of the version they supersede (publish): the class is the author's own statement and proves nothing. Every
-# other value, including a stored value that is not a §14 class, always needs one (fail closed, RUL-REQ-020).
+# the one of the version they supersede, in force at the same times (publish): the class is the author's own statement and
+# proves nothing. Every other value, including a stored value that is not a §14 class, always needs one (fail closed,
+# RUL-REQ-020).
 CHANGE_CLASSES = ("EDITORIAL_METADATA", "SOURCE_MAPPING", "EXECUTABLE_NON_OUTCOME", "EXECUTABLE_OUTCOME", "TEMPORAL",
                   "DEPENDENCY", "CORRECTION")
 SHADOW_OPTIONAL_CHANGE_CLASSES = ("EDITORIAL_METADATA", "SOURCE_MAPPING", "EXECUTABLE_NON_OUTCOME")
@@ -61,6 +62,8 @@ def _compiled(d: RuleDraft) -> tuple[dict | None, list]:
         if not d.decision_table:
             return None, [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "message": "decision_table missing"}]
         return rules.compile_decision_table(d.decision_table)
+    if d.ast is None:
+        return None, [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "message": "ast missing"}]
     return d.ast, []
 
 
@@ -170,11 +173,20 @@ def get_draft(draft_id: str, ctx: Ctx = Depends(authorize(*READ, *CONTENT_READER
 def _refuse_draft_content(ctx: Ctx, body: DraftIn) -> None:
     """The refusals every write of a draft's content makes, creation and edit alike, before anything is written: the
     obligation definition must exist (404, never a database integrity error surfacing as a 500), and FIRST_MATCH table
-    semantics are prohibited (RUL-REQ-012; the compiler refuses them too, RUL_PROHIBITED_CONSTRUCT)."""
-    if not ctx.db.get(ObligationDefinition, body.obligation_definition_id):
+    semantics are prohibited (RUL-REQ-012; the compiler refuses them too, RUL_PROHIBITED_CONSTRUCT). A draft may not
+    repeat protected wording of the sources it rests on: organisations can read drafts (FR-REG-005, RUL §08). Nor may it
+    state anything the rule language does not have (422 with the validation issues; rules.draft_schema_problems)."""
+    odef = ctx.db.get(ObligationDefinition, body.obligation_definition_id)
+    if not odef:
         raise HTTPException(404, "obligation definition")
     if body.decision_table and body.decision_table.get("table_mode") == "FIRST_MATCH":
         raise HTTPException(422, "FIRST_MATCH is prohibited (RUL-REQ-012)")
+    catalog.refuse_reproduction_in_rule(ctx.db, odef, body.source_mappings, {
+        "ast": body.ast, "decision_table": body.decision_table, "golden_vectors": body.golden_vectors})
+    problems = rules.draft_schema_problems(body.ast, body.decision_table, body.golden_vectors)
+    if problems:
+        raise _validation_refusal({"ok": False, "issues": problems, "error_count": len(problems)},
+                                  "The rule does not conform to the rule schema", 422)
 
 
 def _supersedes_for(ctx: Ctx, odef_id: str) -> str | None:
@@ -220,6 +232,9 @@ def update_draft(draft_id: str, body: DraftIn, ctx: Ctx = Depends(authorize("con
     if retargeted:  # derived as creation derives it; an edit within the same definition keeps the recorded version
         d.supersedes_rule_version_id = _supersedes_for(ctx, d.obligation_definition_id)
     d.revision += 1
+    # RUL §17 "Each save creates auditable draft revision": who wrote it, which the approvals and the release ask (_writers).
+    audit(ctx.db, action=DRAFT_EDIT, object_type="RuleDraft", object_id=draft_id, actor=ctx.actor, prior=d.status,
+          new="DRAFT", reason=f"revision {d.revision}")
     d.status = "DRAFT"  # any edit invalidates prior review/test approvals
     d.peer_reviewer_id = d.legal_reviewer_id = None
     d.validation_report = d.vector_report = d.shadow_report = None
@@ -259,7 +274,7 @@ def test_vectors(draft_id: str, ctx: Ctx = Depends(authorize("content_author", p
     d = _locked_draft(ctx, draft_id)
     rep = _validate(ctx, d, mappings=False)
     if not rep["ok"]:
-        raise HTTPException(422, {"error": "RUL_SCHEMA_INVALID", "validation": rep})
+        raise _validation_refusal(rep, "Validation errors block the vector run", 422)
     vr = rules.run_golden_vectors(rep["compiled_ast"], d.golden_vectors, appl.load_fact_defs(ctx.db), appl.load_sets(ctx.db))
     # RUL §17 /test: "Results linked to draft revision/evaluator build". The report names its evaluator_build; it also
     # names the revision it ran on, under the name the sandbox uses (draft_revision), whether stored or only returned.
@@ -289,7 +304,7 @@ def sandbox(draft_id: str, body: SandboxIn, ctx: Ctx = Depends(authorize(*CONTEN
         raise HTTPException(404, "rule draft not found")
     rep = _validate(ctx, d, mappings=False)
     if not rep["ok"]:
-        raise HTTPException(422, {"validation": rep})
+        raise _validation_refusal(rep, "Validation errors block the sandbox run", 422)
     over = rules.resource_limit_violations(rep["compiled_ast"])
     if over:  # before any vector or fixture is evaluated
         raise appl.draft_resource_limit_refusal(d.draft_id, d.revision, over)
@@ -334,7 +349,7 @@ def submit_review(draft_id: str, ctx: Ctx = Depends(authorize("content_author", 
     if not rep["ok"]:
         d.status = "VALIDATION_FAILED"  # §10: "Static/type/lint error; cannot advance"
         ctx.db.commit()
-        raise _validation_refusal(rep, "review")
+        raise _validation_refusal(rep, "Validation errors block review")
     vr = rules.run_golden_vectors(rep["compiled_ast"], d.golden_vectors, appl.load_fact_defs(ctx.db), appl.load_sets(ctx.db))
     # The stored report names the revision it ran on, as /test's does (draft_revision): the draft row is locked and re-read
     # above, so this is the revision of exactly the content just evaluated. The refusal below returns the same report.
@@ -360,6 +375,24 @@ def _locked_draft(ctx: Ctx, draft_id: str) -> RuleDraft:
     return d
 
 
+DRAFT_EDIT = "rule.draft_edit"
+
+
+def _writers(ctx: Ctx, d: RuleDraft) -> list[str]:
+    """Everybody who wrote the draft, its creator first, then its editors in the order of their first edit: none of them
+    may approve or release it (RUL §16 "distinct author/reviewer/release authorities"), also where a later edit replaced
+    what they wrote. Read from the audit log, which nobody can alter. A draft with an edit that was not recorded (made
+    before edits were) is refused: nobody can be shown to be independent of it (RUL-REQ-020 fail closed)."""
+    editors = ctx.db.execute(select(AuditEvent.actor_id).where(
+        AuditEvent.tenant_id.is_(None), AuditEvent.object_type == "RuleDraft", AuditEvent.object_id == d.draft_id,
+        AuditEvent.action == DRAFT_EDIT).order_by(AuditEvent.record_seq)).scalars().all()
+    if len(editors) != d.revision - 1:
+        raise HTTPException(409, {"error": "DRAFT_AUTHORSHIP_UNKNOWN",
+                                  "message": "Not every edit of this draft is on record, so its reviewers cannot be shown "
+                                             "to be independent of its authors (ZA-RUL-001 §16). Create a new draft."})
+    return list(dict.fromkeys([d.author_id, *editors]))
+
+
 def _require_valid_for_approval(ctx: Ctx, d: RuleDraft, stage: str) -> None:
     """Revalidate the draft's current content before an approval (ZA-RUL-001 §10: VALIDATION_FAILED "cannot advance";
     the Qualified Legal Reviewer may not "Bypass technical validation"). The draft's status, stored validation report
@@ -370,14 +403,15 @@ def _require_valid_for_approval(ctx: Ctx, d: RuleDraft, stage: str) -> None:
     mapping, the source_mapping_id it concerns."""
     rep = _validate(ctx, d)
     if not rep["ok"]:
-        raise _validation_refusal(rep, stage)
+        raise _validation_refusal(rep, f"Validation errors block {stage}")
 
 
-def _validation_refusal(rep: dict, stage: str) -> HTTPException:
-    """409 {"error": the first ERROR's code (ZA-RUL-001 §18 RUL_* or a RULE_SOURCE_MAPPING_* code), "message",
-    "validation": the full report, each issue with its node_id / source_mapping_id}."""
+def _validation_refusal(rep: dict, message: str, status: int = 409) -> HTTPException:
+    """The one answer to a rule that does not validate, whatever the request: {"error": the first ERROR's code (ZA-RUL-001
+    §18 RUL_* or a RULE_SOURCE_MAPPING_* code), "message", "validation": the full report, each issue
+    with its node_id / source_mapping_id}."""
     errors = [i for i in rep["issues"] if i["severity"] == "ERROR"]
-    return HTTPException(409, {"error": errors[0]["code"], "message": f"Validation errors block {stage}", "validation": rep})
+    return HTTPException(status, {"error": errors[0]["code"], "message": message, "validation": rep})
 
 
 @router.post("/drafts/{draft_id}/peer-approve")
@@ -388,7 +422,7 @@ def peer_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_peer_revie
     d = _locked_draft(ctx, draft_id)
     if d.status != "IN_REVIEW":
         raise HTTPException(409, "Draft not in review")
-    if ctx.actor.actor_id == d.author_id:
+    if ctx.actor.actor_id in _writers(ctx, d):
         raise HTTPException(403, "Separation of duties: author cannot peer-approve")
     _require_valid_for_approval(ctx, d, "peer approval")
     d.peer_reviewer_id = ctx.actor.actor_id
@@ -401,7 +435,7 @@ def legal_approve(draft_id: str, ctx: Ctx = Depends(authorize("content_legal_rev
     d = _locked_draft(ctx, draft_id)
     if d.status != "IN_REVIEW" or not d.peer_reviewer_id:
         raise HTTPException(409, "Requires IN_REVIEW with peer approval")
-    if ctx.actor.actor_id in (d.author_id, d.peer_reviewer_id):
+    if ctx.actor.actor_id in (*_writers(ctx, d), d.peer_reviewer_id):
         raise HTTPException(403, "Separation of duties")
     _require_valid_for_approval(ctx, d, "legal approval")
     d.legal_reviewer_id = ctx.actor.actor_id
@@ -439,7 +473,7 @@ def shadow(draft_id: str, ctx: Ctx = Depends(authorize("content_author", "conten
         raise HTTPException(409, "Shadow requires a reviewed candidate")
     rep = _validate(ctx, d)
     if not rep["ok"]:  # §15: only a candidate that passes static validation (incl. source completeness) is shadowed
-        raise _validation_refusal(rep, "shadow impact")
+        raise _validation_refusal(rep, "Validation errors block shadow impact")
     odef = ctx.db.get(ObligationDefinition, d.obligation_definition_id)
     try:
         with system_scope(ctx.db, "shadow impact — aggregate buckets only"):
@@ -454,7 +488,9 @@ def shadow(draft_id: str, ctx: Ctx = Depends(authorize("content_author", "conten
     d.shadow_report = {**d.shadow_report, "basis": {
         "executable_ast_hash": _executable_hash(rep, appl.load_sets(ctx.db)),
         "superseded_rule_version_id": prev.rule_version_id if prev else None}}
-    emit(ctx.db, event_type="rule.shadow_completed", aggregate_type="RuleDraft", aggregate_id=draft_id, payload=d.shadow_report)
+    # A reference to the report, never the report: it is content-staff only (ZA-EVT-001 §15 "aggregate result ref").
+    emit(ctx.db, event_type="rule.shadow_completed", aggregate_type="RuleDraft", aggregate_id=draft_id,
+         payload={"revision": d.revision, "report_hash": digest(d.shadow_report)})
     ctx.db.commit()
     return d.shadow_report
 
@@ -493,7 +529,8 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     if not is_correction and body.correction_reason is not None:
         raise HTTPException(422, {"error": "CORRECTION_REASON_NOT_APPLICABLE",
                                   "message": f"correction_reason applies only to CORRECTION releases, not {d.change_class}."})
-    if ctx.actor.actor_id in (d.author_id, d.peer_reviewer_id, d.legal_reviewer_id):
+    author, *editors = _writers(ctx, d)
+    if ctx.actor.actor_id in (author, *editors, d.peer_reviewer_id, d.legal_reviewer_id):
         raise HTTPException(403, "Separation of duties: release manager must be distinct")
     rep = _validate(ctx, d, mappings=False)  # the mappings are checked below, as the RELEASE_CONTENT_NOT_VERIFIED gate
     if not rep["ok"]:
@@ -504,7 +541,7 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
         if lossy:  # owner decision: DECIMAL precision-loss guard (its own code, as SET_VERSION_MISSING above)
             raise HTTPException(409, {"error": "RUL_DECIMAL_CANONICALIZATION_LOSS", "node_id": lossy["node_id"],
                                       "message": lossy["message"]})
-        raise HTTPException(409, "Validation failure blocks publication")
+        raise _validation_refusal(rep, "Validation failure blocks publication")
     # Owner decision "canonicalized-AST golden-vector verification": the mandatory vectors run on the canonical AST that
     # is stored, hashed and signed below (this one object, never re-derived), so the release is the artifact that passed.
     canon = rules.canonicalize(rep["compiled_ast"])
@@ -552,6 +589,11 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     binding = catalog.release_binding(ctx.db, odef_locked)
     set_hashes = {s: sets[s]["hash"] for s in rep["set_refs"]}
     catalog.validate_draft_source_mappings(ctx.db, d, canon)
+    # ZA-RUL-001 §15 "Any content rights flag ... blocks or constrains release until resolved": the text this release
+    # shows customers (rule, mappings, vectors, label, changelog, correction statement) repeats no protected wording.
+    catalog.refuse_reproduction_in_rule(ctx.db, odef_locked, d.source_mappings, {
+        "ast": canon, "decision_table": d.decision_table, "golden_vectors": d.golden_vectors, "label": body.label,
+        "changelog": body.changelog, "correction_reason": correction_reason})
     h = _executable_hash(rep, sets)  # rules.ast_hash(canon, set_hashes): the hash stored and signed below
     # The version this release supersedes (manifest "supersedes"/"rollback_parent") and numbers after (read under the
     # definition lock taken above).
@@ -567,6 +609,8 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     # is that evidence. A release that changes the executable, or that supersedes nothing, is a rule change whatever its
     # declared class (APP-REQ-013 "Rule changes MUST be shadow-evaluated before publication"; RUL-REQ-019, -020 fail
     # closed). Nothing is written yet.
+    # The hash does not cover when the rule is in force, and that is no editorial matter either: §14 TEMPORAL
+    # "Valid-from/transition/expiry rule change ... impact analysis mandatory".
     # ZA-APP-001 §10: a shadow impact compares "current released outcome vs candidate outcome", and the "signed content
     # release records shadow summary" (step 7). A recorded report is therefore accepted only for the executable it
     # evaluated (h) against the version this release supersedes: after another release of this definition, or for any
@@ -578,10 +622,11 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
         raise HTTPException(409, "Shadow impact required before publication: the recorded shadow impact is not for "
                                  "this executable against the version this release supersedes (ZA-APP-001 §10); run "
                                  "it again.")
-    if not d.shadow_report and (prev is None or prev.ast_hash != h):
+    if not d.shadow_report and (prev is None or prev.ast_hash != h
+                                or (prev.valid_from, prev.valid_to) != (d.valid_from, d.valid_to)):
         raise HTTPException(409, f"Shadow impact required before publication: a release declared {d.change_class} is "
-                                 "exempt only while it leaves the executable artifact of the version it supersedes "
-                                 "unchanged (ZA-RUL-001 §14), and this one does not.")
+                                 "exempt only while it leaves the executable artifact of the version it supersedes and "
+                                 "its valid period unchanged (ZA-RUL-001 §14), and this one does not.")
     # Impact targets, read and locked BEFORE the record sequence is taken (lock order: engines/applicability.
     # lock_decisions). The rule scope is held exclusively first, so an evaluation of this definition in progress
     # commits before the targets are read (and is re-evaluated), and none can start until this release commits.
@@ -621,7 +666,8 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
                 # RUL-REQ-017 / §23 G1 "target evaluator build recorded": the build the vectors passed on at release
                 "set_refs": rv.set_refs, "golden_vector_result": {"total": vr["total"], "passed": vr["passed"],
                                                                   "evaluator_build": vr["evaluator_build"]},
-                "reviewers": {"author": d.author_id, "peer": d.peer_reviewer_id, "legal": d.legal_reviewer_id},
+                "reviewers": {"author": author, "editors": editors, "peer": d.peer_reviewer_id,
+                              "legal": d.legal_reviewer_id},
                 "change_class": d.change_class, "supersedes": prev.rule_version_id if prev else None,
                 "rollback_parent": prev.content_release_id if prev else None,
                 # ZA-RUL-001 §02: the release is the signed package of the RequirementVersion(s) it rests on, each with
@@ -640,20 +686,22 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
                         correction_of_release_id=prev.content_release_id if (prev and d.change_class == "CORRECTION") else None)
     ctx.db.add(cr)
     ctx.db.flush()
-    requirements = catalog.publish_bound(ctx, binding, content_release_id=cr_id, record_seq=seq)
+    # ZA-EVT-001 CONTENT_RELEASE payload profile: release ID, signed manifest hash, rule/requirement IDs, legal valid
+    # range, correction/supersession refs. Everything this publication changes was caused by it.
+    release_of = {"content_release_id": cr.content_release_id, "manifest_hash": cr.manifest_hash,
+                  "requirement_version_ids": [b["requirement_version_id"] for b in binding],
+                  "valid_from": d.valid_from.isoformat(), "valid_to": d.valid_to.isoformat() if d.valid_to else None,
+                  "supersedes": prev.rule_version_id if prev else None}
+    published = emit(ctx.db, event_type="content_release.published", aggregate_type="ContentRelease",
+                     aggregate_id=cr.content_release_id, record_seq=seq,
+                     payload={**release_of, "rule_version_id": rv.rule_version_id})
+    with caused_by(ctx.db, published.event_id):
+        requirements = catalog.publish_bound(ctx, binding, content_release_id=cr_id, record_seq=seq)
+        if is_correction:
+            emit(ctx.db, event_type="content_release.corrected", aggregate_type="ContentRelease",
+                 aggregate_id=cr.content_release_id, record_seq=seq,
+                 payload={**release_of, "rule_version_ids": [rv.rule_version_id], "corrects": cr.correction_of_release_id})
     d.status = "PUBLISHED"
-    emit(ctx.db, event_type="content_release.published", aggregate_type="ContentRelease", aggregate_id=cr.content_release_id,
-         record_seq=seq, payload={"manifest_hash": cr.manifest_hash, "rule_version_id": rv.rule_version_id, "label": body.label})
-    if is_correction:
-        # ZA-EVT-001 CONTENT_RELEASE payload profile: release ID, signed manifest hash, rule/requirement IDs, legal valid
-        # range, correction/supersession refs.
-        emit(ctx.db, event_type="content_release.corrected", aggregate_type="ContentRelease",
-             aggregate_id=cr.content_release_id, record_seq=seq,
-             payload={"content_release_id": cr.content_release_id, "manifest_hash": cr.manifest_hash,
-                      "rule_version_ids": [rv.rule_version_id],
-                      "requirement_version_ids": [b["requirement_version_id"] for b in binding],
-                      "valid_from": d.valid_from.isoformat(), "valid_to": d.valid_to.isoformat() if d.valid_to else None,
-                      "corrects": cr.correction_of_release_id, "supersedes": prev.rule_version_id})
     audit(ctx.db, action="content.publish", object_type="ContentRelease", object_id=cr.content_release_id, actor=ctx.actor,
           new="PUBLISHED", record_seq=seq,
           reason=(f"correction of release {cr.correction_of_release_id} (rule version {prev.rule_version_id}): "
@@ -666,16 +714,20 @@ def publish(draft_id: str, body: PublishIn, ctx: Ctx = Depends(authorize("conten
     in_force_now = catalog.effective_rule_version(ctx.db, d.obligation_definition_id, today)
     if (in_force_before is not None and in_force_now is not None
             and in_force_now.rule_version_id == rv.rule_version_id != in_force_before.rule_version_id):
-        emit(ctx.db, event_type="rule.superseded", aggregate_type="RuleVersion", aggregate_id=in_force_before.rule_version_id,
-             record_seq=seq, payload={"rule_version_id": in_force_before.rule_version_id,
-                                      "superseded_by_rule_version_id": rv.rule_version_id,
-                                      "content_release_id": cr.content_release_id, "obligation_definition_id": odef.obligation_definition_id,
-                                      "effective_from": d.valid_from.isoformat()})
+        with caused_by(ctx.db, published.event_id):
+            emit(ctx.db, event_type="rule.superseded", aggregate_type="RuleVersion",
+                 aggregate_id=in_force_before.rule_version_id, record_seq=seq,
+                 payload={"rule_version_id": in_force_before.rule_version_id,
+                          "superseded_by_rule_version_id": rv.rule_version_id,
+                          "content_release_id": cr.content_release_id,
+                          "obligation_definition_id": odef.obligation_definition_id,
+                          "effective_from": d.valid_from.isoformat()})
     ctx.db.flush()
     # Impact: re-evaluate the targeted subjects in their home cells (system service actor). Tampered content met here
     # fails the whole publication closed (SEC-REQ-048); it is not skipped like other errors.
     with appl.integrity_fail_closed(ctx.db, actor=ctx.actor, tenant_id=None), \
-            system_scope(ctx.db, "rule-release impact re-evaluation in subjects' home cells"):
+            system_scope(ctx.db, "rule-release impact re-evaluation in subjects' home cells"), \
+            caused_by(ctx.db, published.event_id):
         appl.verify_rule_integrity(ctx.db, rv)
         impact = _reevaluate_targets(ctx.db, odef, rv, targets, candidates, now)
     # The impact outcome is part of the release record: an incomplete impact is never left as "no impact" (ZA-RUL-001 §15).

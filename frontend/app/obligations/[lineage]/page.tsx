@@ -9,6 +9,7 @@ import { ApiError, api, isAccessDenied, isNotFound, useApi } from "@/lib/api";
 import { AccessDenied } from "@/components/AccessDenied";
 import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
+import { shownText } from "@/lib/sourceRights";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
 import { singleFlight, type Issue } from "@/lib/issues";
@@ -23,7 +24,7 @@ import { RaiseObligationIssueDialog, type RaiseIssueResult } from "@/components/
 import { GovernanceHistoryDrawer, HistoryButton } from "@/components/GovernanceHistory";
 import { codeLabel, countOf } from "@/lib/codes";
 import { AssuranceStatus } from "@/components/obligations/AssuranceStatus";
-import { isLookBack, snapshotStanding } from "@/lib/currentAssurance";
+import { exceptionInForce, isLookBack, snapshotStanding } from "@/lib/currentAssurance";
 import { dossierTabCounts } from "@/lib/tabCounts";
 
 export default function Dossier() {
@@ -81,8 +82,8 @@ export default function Dossier() {
             <Card title="Provisions">
               <Table head={["Locator", "Duty bearer", "Modality", "Action", "Evidence expectation"]}>
                 {d.provisions.map((p: any) => (
-                  <tr key={p.provision_id}><td className="td mono text-xs">{p.locator}</td><td className="td text-sm">{p.duty_bearer}</td><td className="td mono text-xs">{p.modality}</td>
-                    <td className="td text-sm">{p.action}</td><td className="td text-xs">{p.evidence_expectation ?? "—"}</td></tr>
+                  <tr key={p.provision_id}><td className="td mono text-xs">{p.locator}</td><td className="td text-sm">{shownText(p.duty_bearer)}</td><td className="td mono text-xs">{p.modality}</td>
+                    <td className="td text-sm">{shownText(p.action)}</td><td className="td text-xs">{p.evidence_expectation ?? "—"}</td></tr>
                 ))}
               </Table>
             </Card>
@@ -164,7 +165,7 @@ function Overview({ d, name, go, freshIssueId }: { d: any; name: (id?: string | 
   const implemented = d.controls.filter((c: any) => c.implementation).length;
   const missing = d.controls.length - implemented;
   const fulfilled = d.occurrences.filter((o: any) => o.fulfilled_at).length;
-  const approved = d.exceptions.filter((x: any) => x.state === "APPROVED").length;
+  const approved = d.exceptions.filter((x: any) => exceptionInForce(x, d.current_assurance)).length;  // in force now
   const openIssues = d.issues.filter((i: any) => !["CLOSED", "CANCELLED"].includes(i.state)).length;
   const tab = (t: string) => <button type="button" className="text-xs text-navy-700 hover:underline" onClick={() => go(t)}>{t} →</button>;
   const steps = [
@@ -542,7 +543,7 @@ function ExcComp({ d, lineage, reload, name }: { d: any; lineage: string; reload
         <Table head={["Reason", "Validity", "State", "Requested / approved", ""]} empty={!d.exceptions.length}>
           {d.exceptions.map((x: any) => (
             <tr key={x.exception_id}><td className="td text-sm">{x.reason}</td><td className="td text-xs">{fmtDate(x.valid_from)} → {fmtDate(x.valid_to)}</td>
-              <td className="td"><ExceptionBadge state={x.state} /></td><td className="td text-xs">{name(x.requested_by)} / {x.approved_by ? name(x.approved_by) : "—"}</td>
+              <td className="td"><ExceptionBadge state={x.effective_state ?? x.state} /></td><td className="td text-xs">{name(x.requested_by)} / {x.approved_by ? name(x.approved_by) : "—"}</td>
               <td className="td"><HistoryButton label={`History of exception ${x.exception_id.slice(0, 8)}`} onClick={() => setHistoryOf({ kind: "exception", id: x.exception_id })} /></td></tr>
           ))}
         </Table>
@@ -601,7 +602,7 @@ function DossierRecordSummary({ d, of }: { d: any; of: { kind: "exception" | "co
   return of.kind === "exception" ? (
     <KV cols={2} items={[
       ["Reason", x.reason],
-      ["Current state", <ExceptionBadge key="s" state={x.state} />],
+      ["Current state", <ExceptionBadge key="s" state={x.effective_state ?? x.state} />],
       ["Validity", `${fmtDate(x.valid_from)} → ${fmtDate(x.valid_to)}`],
       ["Exception ID", <span key="i" className="mono text-xs">{of.id}</span>],
     ]} />

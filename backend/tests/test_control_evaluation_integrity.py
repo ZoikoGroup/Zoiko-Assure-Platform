@@ -404,7 +404,7 @@ def test_control_evaluated_names_the_stored_evaluation_with_its_minimum_payload(
     ce, ev = evals[0], events[0]
     assert ev.aggregate_type == "ControlEvaluation" and ev.aggregate_id == ce.evaluation_id == r.json()["evaluation_id"]
     assert ev.tenant_id == TA and ev.entity_id == ENT
-    assert ev.payload == {
+    assert ev.data == {
         "evaluation_id": ce.evaluation_id, "control_implementation_id": ci, "subject_id": subject,
         "policy_version_id": ce.policy_version_id, "window": [OCT.isoformat().replace("+00:00", "Z"),
                                                               NOV.isoformat().replace("+00:00", "Z")],

@@ -31,7 +31,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from conftest import H
+from conftest import H, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -410,7 +410,9 @@ def test_a_draft_validation_would_refuse_is_still_diffed_never_a_server_error(cl
     raised a server error; each is refused by validation, so no release holds one."""
     ast, added, removed, facts_added, facts_removed = _UNVALIDATED[shape]
     body = {**_body_from(S["v1"]), "ast": ast}
-    plain, odd = _draft(client, {**body, "ast": _PLAIN}), _draft(client, body)
+    plain = _draft(client, {**body, "ast": _PLAIN})
+    # Only a shape that lacks something is still saved; one of the wrong type may be stored from before it was refused.
+    odd = _draft(client, body) if shape.startswith("fact-ref-") else store_refused_draft(client, body, AUTHOR)
     out = _diff(client, plain, odd)
     assert ([n["node_id"] for n in out["added"]], [n["node_id"] for n in out["removed"]], out["changed"]) == (
         added, removed, [])

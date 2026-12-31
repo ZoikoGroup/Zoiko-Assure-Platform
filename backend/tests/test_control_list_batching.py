@@ -172,6 +172,21 @@ def _broken_control(client, o: Org) -> str:
     return ci
 
 
+def _check(client, o: Org, evidence_id: str, *, damaged: bool) -> None:
+    """The integrity check of an item whose stored object is altered, or as it was captured."""
+    from app.db import AdminSession
+    from app.engines.evidence import OBJECT_DIR
+    from app.models import EvidenceArtifact
+    with AdminSession() as db:
+        path = OBJECT_DIR / f"{db.get(EvidenceArtifact, evidence_id).object_key}.bin"
+    stored = path.read_bytes()
+    if damaged:
+        path.write_bytes(b"altered")
+    r = client.post(f"/api/evidence/{evidence_id}/verify", headers=H(o.owner))
+    path.write_bytes(stored)
+    assert r.status_code == 200 and r.json()["result"] == ("FAILED" if damaged else "VERIFIED"), r.text
+
+
 def _mix(client, o: Org, other: Org) -> dict[str, str]:
     """One control of every kind the list derives, for ``o`` (``other``: another organisation whose evidence one run
     cites). Name -> control implementation ID, in creation (list) order."""
@@ -197,6 +212,14 @@ def _mix(client, o: Org, other: Org) -> dict[str, str]:
     r = client.post(f"/api/evidence/{e}/invalidate", headers=H(o.owner), json={"reason": "Wrong population"})
     assert r.status_code == 200, r.text
     made["invalidated"] = ci
+    # Integrity checks (EVD-REQ-032): the latest one decides, so an item restored after a failed check counts again.
+    for name, checks in (("damaged", (False, True)), ("restored", (True, False))):
+        ci, (t1,) = _control(client, o, [_t("only")])
+        e = _evidence(client, o)
+        _run(client, o, t1, "PASS", [e])
+        for damaged in checks:
+            _check(client, o, e, damaged=damaged)
+        made[name] = ci
     ci, (t1,) = _control(client, o, [_t("only")])
     e, e2 = _evidence(client, o), _evidence(client, o)
     _run(client, o, t1, "PASS", [e])
@@ -472,6 +495,10 @@ def test_the_derivation_covers_every_kind_of_control(client, built):
     assert reasons["failing"][0] == "FAILING"
     assert "TEST_ERROR" in reasons["error"][1] and "TEST_NOT_RUN" in reasons["not_run"][1]
     assert "STALE_EVIDENCE" in reasons["stale"][1] and "INVALID_EVIDENCE" in reasons["invalidated"][1]
+    assert "INVALID_EVIDENCE" in reasons["damaged"][1] and reasons["restored"] == ("OPERATING", [])
+    # The same at a historical cutoff, where the checks are placed in record time.
+    then = _batched([first["damaged"], first["restored"]], cut["middle"])
+    assert "INVALID_EVIDENCE" in then[0]["reason_codes"] and then[1]["state"] == "OPERATING", then
     assert reasons["ipe_verified"] == ("OPERATING", [])
     assert "IPE_FAILED" in reasons["ipe_failed"][1]
     assert "IPE_INCONCLUSIVE" in reasons["ipe_other_entity"][1] and "IPE_INCONCLUSIVE" in reasons["ipe_other_org"][1]

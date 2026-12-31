@@ -36,7 +36,7 @@ from ..models import (
     ObligationOccurrenceEvent,
     SatisfactionExpressionVersion,
 )
-from ..platform import audit, digest, emit, ensure_utc, lock_record_seq, next_record_seq
+from ..platform import audit, caused_by, current_watermark, digest, emit, ensure_utc, lock_record_seq, next_record_seq
 
 
 def in_force(model, at: datetime):
@@ -50,6 +50,23 @@ def in_force(model, at: datetime):
 # ==============================================================================
 # 1. Exceptions (assurance_exception_event)
 # ==============================================================================
+
+def exception_in_force(at: datetime) -> tuple:
+    """The conditions under which an exception has effect at ``at``: approved, and inside its approved interval, half-open
+    in UTC (ZA-GLS-001 §07 APPROVED "active for its exact scope and time interval"; ZA-TIM-001 §02 [start, end)). It has
+    ended at the very instant valid_to."""
+    return ExceptionRecord.state == "APPROVED", in_force(ExceptionRecord, at)
+
+
+def effective_exception_state(state: str | None, valid_to: datetime, at: datetime) -> str | None:
+    """What a recorded exception state amounts to at ``at``: an approved exception whose interval has ended is EXPIRED
+    (ZA-GLS-001 §07 "Approved interval ended; exception no longer has prospective effect"; ZA-STA-001 §10). Every other
+    state is as recorded, None (its history does not prove one) included.
+
+    Derived whenever it is read and never stored: nothing is recorded when an interval ends, and no job has to run for the
+    exception to stop having effect. It never touches the recorded state, a frozen snapshot or an assurance state."""
+    return "EXPIRED" if state == "APPROVED" and ensure_utc(valid_to) <= ensure_utc(at) else state
+
 
 def request_exception(
     db: Session,
@@ -94,8 +111,13 @@ def request_exception(
     audit(db, action="exception.request", object_type="Exception", object_id=x.exception_id,
           actor=actor_id, tenant_id=tenant_id, new="PENDING_APPROVAL", reason=reason, record_seq=seq)
     emit(db, event_type="exception.requested", aggregate_type="Exception", aggregate_id=x.exception_id,
-         tenant_id=tenant_id, payload={"target_type": target_type, "target_id": target_id})
+         tenant_id=tenant_id, record_seq=seq, payload=_exception_scope(x))
     return x, ev
+
+
+def _exception_scope(x: ExceptionRecord) -> dict:
+    """The payload of every exception.* event: ZA-STA-001 §18 "Exception ID, target, valid interval"."""
+    return {"target_type": x.target_type, "target": x.target_id, "valid_from": x.valid_from, "valid_to": x.valid_to}
 
 
 def decide_exception(
@@ -146,7 +168,7 @@ def decide_exception(
     audit(db, action="exception.decide", object_type="Exception", object_id=exception_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new=nxt, reason=reason, record_seq=seq)
     emit(db, event_type=f"exception.{nxt.lower()}", aggregate_type="Exception", aggregate_id=exception_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"target": x.target_id, "note": "no assurance-state mutation"})
+         tenant_id=tenant_id, record_seq=seq, payload=_exception_scope(x))
     return x, ev
 
 
@@ -203,8 +225,14 @@ def propose_compensation(
     audit(db, action="compensation.propose", object_type="Compensation", object_id=c.compensation_id,
           actor=actor_id, tenant_id=tenant_id, new="PENDING_APPROVAL", reason=equivalence_rationale, record_seq=seq)
     emit(db, event_type="compensation.submitted", aggregate_type="Compensation", aggregate_id=c.compensation_id,
-         tenant_id=tenant_id, payload={"primary_control_key": primary_control_key})
+         tenant_id=tenant_id, record_seq=seq, payload=_compensation_scope(c))
     return c, ev
+
+
+def _compensation_scope(c: Compensation) -> dict:
+    """The payload of every compensation.* event: ZA-STA-001 §18 "Compensation ID, scope, valid interval"."""
+    return {"scope": c.primary_control_key, "obligation_lineage_id": c.obligation_lineage_id,
+            "valid_from": c.valid_from, "valid_to": c.valid_to}
 
 
 def _compensation_base(db: Session, tenant_id: str, lineage_id: str, valid_from: datetime, valid_to: datetime | None
@@ -540,7 +568,7 @@ def decide_compensation(
     audit(db, action="compensation.decide", object_type="Compensation", object_id=comp_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new=nxt, reason=reason, record_seq=seq)
     emit(db, event_type=f"compensation.{nxt.lower()}", aggregate_type="Compensation", aggregate_id=comp_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"scope": c.primary_control_key})
+         tenant_id=tenant_id, record_seq=seq, payload=_compensation_scope(c))
     return c, ev
 
 
@@ -580,7 +608,7 @@ def record_issue_created(
           actor=actor if actor is not None else actor_id, tenant_id=issue.tenant_id, new=issue.state,
           reason=reason or issue.title, record_seq=seq)
     emit(db, event_type="assurance.issue_created", aggregate_type="Issue", aggregate_id=issue.issue_id,
-         tenant_id=issue.tenant_id, payload={"title": issue.title, "severity": issue.severity})
+         tenant_id=issue.tenant_id, record_seq=seq, payload={"issue_type": issue.issue_type, "severity": issue.severity})
     return ev
 
 
@@ -1342,8 +1370,13 @@ def place_legal_hold(
     # evidence.hold_placed; IAM §21 / SEC-REQ-031: attributable, reasoned record of a legal-hold decision).
     audit(db, action="legal_hold.placed", object_type="LegalHold", object_id=h.hold_id, actor=actor_id,
           tenant_id=tenant_id, new="ACTIVE", reason=f"{authority}: {reason}", record_seq=seq)
-    emit(db, event_type="evidence.hold_placed", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"hold_id": h.hold_id, "authority": authority})
+    placed = emit(db, event_type="evidence.hold_placed", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
+                  tenant_id=tenant_id, record_seq=seq, payload={"hold_id": h.hold_id, "authority": authority})
+    # ZA-EVT-001 §19 privacy.legal_hold_placed: the same decision as an event of the hold itself, as its release has.
+    with caused_by(db, placed.event_id):
+        emit(db, event_type="privacy.legal_hold_placed", aggregate_type="LegalHold", aggregate_id=h.hold_id,
+             tenant_id=tenant_id, record_seq=seq,
+             payload={"hold_id": h.hold_id, "evidence_id": evidence_id, "authority": authority})
     return h, ev
 
 
@@ -1452,7 +1485,7 @@ def open_evidence_conflict(
           actor=actor if actor is not None else actor_id, tenant_id=tenant_id, new="OPEN", reason=description,
           record_seq=seq)
     emit(db, event_type="evidence.conflict_opened", aggregate_type="EvidenceConflict", aggregate_id=c.conflict_id,
-         tenant_id=tenant_id, payload={"member_evidence_ids": member_evidence_ids})
+         tenant_id=tenant_id, record_seq=seq, payload={"member_evidence_ids": member_evidence_ids})
     return c, ev
 
 
@@ -1491,7 +1524,7 @@ def resolve_evidence_conflict(
     audit(db, action="evidence_conflict.resolved", object_type="EvidenceConflict", object_id=conflict_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new="RESOLVED", reason=reason, record_seq=seq)
     emit(db, event_type="evidence.conflict_resolved", aggregate_type="EvidenceConflict", aggregate_id=conflict_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"disposition": reason})
+         tenant_id=tenant_id, record_seq=seq, payload={"member_evidence_ids": c.member_evidence_ids})
     return c, ev
 
 
@@ -1577,7 +1610,8 @@ def schedule_occurrence(
     audit(db, action="occurrence.schedule", object_type="ObligationOccurrence", object_id=o.occurrence_id,
           actor=actor_id, tenant_id=tenant_id, new="SCHEDULED", record_seq=seq)
     emit(db, event_type="obligation.occurrence_scheduled", aggregate_type="ObligationOccurrence", aggregate_id=o.occurrence_id,
-         tenant_id=tenant_id, payload={"obligation_lineage_id": obligation_lineage_id})
+         tenant_id=tenant_id, record_seq=seq,
+         payload={"obligation_lineage_id": obligation_lineage_id, "due_at": o.due_at})
     return o, ev
 
 
@@ -1619,8 +1653,31 @@ def fulfil_occurrence(
                                       "message": "Evidence of another legal entity cannot fulfil this obligation: "
                                                  "cross-entity proof needs a governed shared-evidence reference "
                                                  "(ZA-TEN-001 §14)."})
-    seq = next_record_seq(db)
     fulfilled_at = ensure_utc(fulfilled_at)  # TIM §02: stored as a UTC instant
+    # An act is recorded once it was done, and with evidence that proves it (STA §13 "with required evidence", STA-REQ-006):
+    # a fulfilment is final, so one that proves nothing could never be put right. Whether the evidence does is asked under
+    # the record sequence, which withdrawing, erasing and checking evidence take too: what is found here stands when this
+    # is written. Disputed evidence is accepted: the act may well have been done, and it stays REQUIRES_REVIEW until the
+    # dispute is settled. It is judged without its dispute: whatever settles that, evidence that was withdrawn, erased,
+    # damaged or no longer valid proves nothing.
+    from .assurance import _EvidenceKnowledge, evidence_standing
+    from .test_results import CLOCK_SKEW
+    if fulfilled_at > datetime.now(timezone.utc) + CLOCK_SKEW:
+        raise HTTPException(422, {"error": "FULFILMENT_IN_FUTURE",
+                                  "message": "fulfilled_at is in the future: a fulfilment is recorded once it has happened."})
+    lock_record_seq(db)
+    cutoff = current_watermark(db)["record_seq"]
+    known, refused = _EvidenceKnowledge(db, tenant_id, cutoff), []
+    for e in evidence_ids:
+        status, reasons, _, _ = evidence_standing(db, [e], tenant_id=tenant_id, entity_id=entity_id, at=fulfilled_at,
+                                                  cutoff_seq=cutoff, known=known, by_conflict=False)
+        if status == "UNKNOWN":
+            refused.append({"evidence_id": e, "reason_codes": reasons})
+    if refused:
+        raise HTTPException(422, {"error": "EVIDENCE_NOT_ADMISSIBLE", "evidence": refused,
+                                  "message": "This evidence proves nothing for the time of the fulfilment: it was withdrawn "
+                                             "or erased, failed its integrity check, or was no longer valid (ZA-STA-001 §13)."})
+    seq = next_record_seq(db)
     is_late = ensure_utc(fulfilled_at) > ensure_utc(o.due_at)
     o.fulfilled_at = fulfilled_at
     o.evidence_ids = evidence_ids
@@ -1641,7 +1698,9 @@ def fulfil_occurrence(
     audit(db, action="occurrence.fulfil", object_type="ObligationOccurrence", object_id=occurrence_id,
           actor=actor, tenant_id=tenant_id, prior="UNFULFILLED", new="FULFILLED", reason="Fulfilled with evidence", record_seq=seq)
     emit(db, event_type="obligation.occurrence_fulfilled", aggregate_type="ObligationOccurrence",
-         aggregate_id=occurrence_id, tenant_id=tenant_id, record_seq=seq, payload={"late": is_late})
+         aggregate_id=occurrence_id, tenant_id=tenant_id, record_seq=seq,
+         payload={"obligation_lineage_id": o.obligation_lineage_id, "fulfilled_at": fulfilled_at,
+                  "evidence_ids": evidence_ids, "late": is_late})
     return o, ev
 
 

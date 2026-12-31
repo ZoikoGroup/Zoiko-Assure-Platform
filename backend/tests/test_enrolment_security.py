@@ -358,6 +358,37 @@ def test_s8_a_key_is_revoked_only_with_another_and_never_the_last(client):
     assert (r.status_code, _error(r)) == (404, "KEY_NOT_FOUND")  # someone else's key
 
 
+@pytest.mark.parametrize("change", ["revoke", "recover"])
+def test_every_session_a_key_change_ends_is_announced(client, change):
+    """ZA-EVT-001 §18 session.revoked, one for each other session of the caller, and none for the one that acted or for a
+    refused request. They were ended without an event (31 December 2026)."""
+    from app.db import AdminSession
+    from app.models import OutboxEvent
+
+    def announced() -> list:
+        with AdminSession() as db:
+            return [e for e in db.execute(select(OutboxEvent).where(OutboxEvent.event_type == "session.revoked")
+                                          .order_by(OutboxEvent.record_seq)).scalars() if e.data["principal_id"] == who["id"]]
+    who, first, second = _two_keys(client)
+    others = {_session_of(_second_session(client, who)["headers"]).session_id for _ in range(2)}
+    before = {e.event_id for e in announced()}  # its step-up replaced a session
+    if change == "revoke":
+        lost = _keys(who["id"])[0].id
+        for signer, status in ((first, 400), (second, 200)):  # not with the key being revoked
+            assert {e.event_id for e in announced()} == before
+            ro = client.post(f"/api/auth/webauthn/credentials/{lost}/revocation/options", headers=who["headers"]).json()
+            r = client.post(f"/api/auth/webauthn/credentials/{lost}/revoke", headers=who["headers"], json={
+                "challenge_id": ro["challenge_id"], "credential": signer.get(ro), "reason": "Lost"})
+            assert r.status_code == status, r.text
+        assert r.json()["sessions_ended"] == 2
+    else:
+        _enrol_with(client, who, _code(who, "RECOVERY"))
+    new = [e for e in announced() if e.event_id not in before]
+    assert {e.aggregate_id for e in new} == others and len(new) == 2
+    assert all((e.tenant_id, e.aggregate_type) == (None, "Session") for e in new)
+    assert _session_of(who["headers"]).revoked_at is None  # the one that acted stays
+
+
 @pytest.mark.parametrize("reason", ["", "  ", "ab", "x" * 501])
 def test_s8_a_key_revocation_needs_a_reason(client, reason):
     who, first, second = _two_keys(client)

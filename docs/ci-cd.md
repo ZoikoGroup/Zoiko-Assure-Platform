@@ -374,6 +374,8 @@ Three operator commands change an installation that is there already: the two ke
 
 **What they cannot tell:** if both URLs lead to a restored copy and the context key is the original's, nothing distinguishes the two. Whether each database must have its environment on record, and where, is not decided. A database without a record is therefore not refused for that.
 
+`python -m app.event_delivery status` and `release` refuse in the same cases. `status` changes nothing and ends with exit code 3 when an event is held. `release` puts one held event back in the queue and records who did it and why.
+
 ### Evidox commands
 
 The operator commands of the public assistant (`python -m app.evidox.editorial_cli`, `outbox_cli` and `ops_cli metrics`) work on Evidox's own database, never on the platform's. They read `EVIDOX_DATABASE_URL`, `EVIDOX_MODE` and `ZA_ENVIRONMENT` from the environment of the process, not from `backend/.env`. The check is in `backend/app/evidox/installation.py`.

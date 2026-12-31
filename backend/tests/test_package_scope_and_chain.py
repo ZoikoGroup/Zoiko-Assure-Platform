@@ -185,8 +185,7 @@ def test_a_snapshot_that_newer_records_have_overtaken_is_refused(client, org, ca
             db.get(ObligationInstance, case.revision).record_to_seq = next_record_seq(db)
             db.commit()
     else:
-        [earlier] = codes.EARLIER_ROLLUP_ENGINES
-        _copy_of(s["snapshot_id"], rollup_engine_version=earlier, record_cutoff_seq=s["record_cutoff_seq"] + 1,
+        _copy_of(s["snapshot_id"], rollup_engine_version=codes.ROLLUP_1_0, record_cutoff_seq=s["record_cutoff_seq"] + 1,
                  snapshot_hash=_hash_at(s["snapshot_id"], s["record_cutoff_seq"] + 1))
     assert "is no longer the current assurance" in case.build(409)["detail"]
 

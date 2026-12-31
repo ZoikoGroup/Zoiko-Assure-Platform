@@ -286,15 +286,17 @@ def test_one_write_is_one_record_seq_one_batch_and_its_events(client, world):
     assert closed["rev"] == first["rev"] and closed["rt"] == k
     assert {r["lineage"] for r in _revisions(sid, current_only=False)} == {first["lineage"]}
     evs = _events(first["lineage"])
-    assert [(e["type"], e["seq"]) for e in evs] == [("fact.changed", first["rf"]), ("fact.changed", k),
-                                                    ("temporal.retroactive_change_detected", k)]
-    created, changed = evs[0]["payload"], evs[1]["payload"]
+    assert sorted((e["seq"], e["type"]) for e in evs) == [
+        (first["rf"], "fact.changed"), (k, "fact.changed"), (k, "temporal.correction_recorded"),
+        (k, "temporal.retroactive_change_detected")]
+    created, changed = (next(e["payload"] for e in evs if (e["type"], e["seq"]) == ("fact.changed", seq)) for seq in (first["rf"], k))
+    late = next(e["payload"] for e in evs if e["type"] == "temporal.retroactive_change_detected")
     assert (created["new_revisions"], created["closed_revisions"]) == ([first["rev"]], [])
     assert sorted(changed["new_revisions"]) == sorted(r["rev"] for r in new)
     assert changed["closed_revisions"] == [first["rev"]] and changed["change_kind"] == "RETROACTIVE_CORRECTION"
     assert changed["subject_id"] == sid and changed["fact_definition"] == FACT
     assert [_instant(v) for v in changed["valid_range"]] == [T1, T2]
-    assert [_instant(v) for v in evs[2]["payload"]["affected_valid_period"]] == [T1, T2]
+    assert [_instant(v) for v in late["affected_valid_period"]] == [T1, T2]
 
 
 @pytest.mark.parametrize("where", ["after_the_outbox_insert", "instead_of_the_outbox_insert"])
@@ -322,13 +324,13 @@ def test_a_failure_at_the_outbox_leaves_no_revision_event_or_record_sequence(cli
 
 
 def test_a_database_refusal_of_the_event_row_rolls_back_the_revisions(client, world, pg, monkeypatch):
-    """The same on the database side: PostgreSQL refuses the outbox row (event_type longer than its column) at flush,
+    """The same on the database side: PostgreSQL refuses the outbox row (an entity ID longer than its column) at flush,
     and the revisions written before it in the transaction are rolled back with it."""
     import app.engines.facts as facts
     sid = _entity("atomic-db")
     _ok(_fact(client, sid, True, T0, T3))
     real = facts.emit
-    monkeypatch.setattr(facts, "emit", lambda db, **kw: real(db, **{**kw, "event_type": "x" * 200}))
+    monkeypatch.setattr(facts, "emit", lambda db, **kw: real(db, **{**kw, "entity_id": "x" * 200}))
     before, k = db_fingerprint(), _seq()
     try:
         status = _fact(client, sid, False, T1, T2, kind="CORRECTION", reason="regression").status_code

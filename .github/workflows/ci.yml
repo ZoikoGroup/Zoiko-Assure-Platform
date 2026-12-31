@@ -567,6 +567,12 @@ jobs:
           --require test_subject_applicability_history=16
           --require test_fact_request_resolution_view=17
           --require test_source_snapshot_diff=9
+          --require test_source_rights=42
+          --require test_event_contract=36
+          --require test_event_delivery=35
+          --require test_exception_expiry=48
+          --require test_unit_entity_placement=54
+          --require test_rule_schema_strict=101
           --require test_test_run_view=9
           --require test_historical_comparison_api=16
           --require test_golden_vector_effective_time=18

@@ -1,0 +1,876 @@
+# Architecture decisions of the applicability and assurance engines, machine-readable (ZA-ADR-001 §26, ADR-REQ-024).
+#
+# WHAT THIS IS NOT: an approval. ZA-ADR-001 v1.0 is "Proposed for architecture-governance lock" and no approval of it is
+# on record, so the decisions it calls ACCEPTED* are PROPOSED here (ADR-REQ-039) and `source.approval` is null. The
+# decisions this repository added (engine 1.1, engine 1.2, ...) are DRAFT: nobody has decided them.
+#
+# Scope: the 27 decisions of the applicability, rule, time and assurance engines out of the 127 in ZA-ADR-001. A decision
+# of another series is not missing, only not migrated yet.
+#
+# Rules, checked by .github/scripts/adr_register.py (`check`; `release` lists what blocks a production release):
+#   * `history` is append-only. A status changes by a new event at its end, never by editing one.
+#   * An accepted decision is never edited: a successor names it in `supersedes`.
+#   * Only a person decides. AI and services may add a DRAFT or a PROPOSED entry, nothing else (ADR-REQ-006).
+#   * A T0 decision needs every owner's approval, one of them not its author's (ADR-REQ-005).
+#   * Never fill in an approver, date or reason that is not on record (ADR-REQ-038).
+
+schema_version: 1
+
+source:
+  document: ZA-ADR-001 Architecture Decision Record Register
+  version: "1.0"
+  document_status: Proposed for architecture-governance lock
+  sha256: 89c9aa8bc41ef64aa7fb0a27179eb5b5319cd5f1ecb968a0c8ded380d82a39e4
+  # How many decisions of each series the document holds: 127. A new decision takes the next number after them.
+  decisions: {ARCH: 11, TEN: 8, APP: 6, RUL: 6, TIM: 6, STA: 6, EVD: 8, IPE: 6, SEC: 9, PRI: 9, IAM: 9, DAT: 8, API: 9,
+              EVT: 9, WRK: 9, QA: 8}
+  approval: null
+
+# ZA-ADR-001 §05, shortened: one interpretation where several documents decide the same thing.
+consolidations:
+  - id: C-01
+    topic: Runtime languages
+    decision: Go is the authoritative Phase-1 control-plane/evaluator/compiler runtime unless a successor ADR approves
+      another memory-safe component. Python remains non-authoritative AI/content worker only.
+  - id: C-02
+    topic: Canonical serialization
+    decision: Canonical JSON v1 with published conformance vectors is the Phase-1 authority for signed/hashed rule, ledger
+      and snapshot artifacts.
+  - id: C-03
+    topic: Record watermark
+    decision: Cell-local (recorded_at, record_seq) watermark; record_from_seq/record_to_seq for deterministic knowledge
+      predicates; opaque signed token externally.
+  - id: C-05
+    topic: Applicability vs IAM policy languages
+    decision: Legal applicability uses Zoiko typed AST/decision tables only. IAM uses a Cedar-class local technical policy
+      evaluator. These policy domains remain separate.
+  - id: C-06
+    topic: Assurance state semantics
+    decision: Expression-based period assurance; internal SATISFIED/UNSATISFIED/UNKNOWN/REVIEW; period precedence
+      FAILING > REQUIRES_REVIEW > NOT_PROVEN > PROVEN.
+  - id: C-07
+    topic: Evidence/content signing
+    decision: "Purpose-separated keys: evidence ledger/checkpoint, content release and package signing are distinct."
+
+# The one event every migrated decision starts with. It records the migration, not a decision.
+migration: &migrated
+  at: 2026-12-30
+  actor: Claude Code (AI assistant), task BR-12
+  actor_type: AI
+  authority: none
+  reason: Migrated from ZA-ADR-001 v1.0, whose own status is Proposed. No approval is on record.
+  prior: null
+  new: PROPOSED
+
+adrs:
+  # ---------------------------------------------------------------- architecture
+  - adr_id: ARCH-ADR-002
+    source_alias: ADR-002
+    source: ZA-ARCH-001
+    source_status: ACCEPTED*
+    title: Applicability authoring
+    decision: Purpose-built typed AST + decision-table UI; no arbitrary scripts. Rego/Cedar reserved for technical policy
+      where useful.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    consolidation: C-05
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/rules.py#validate
+        - repo://backend/app/engines/rules.py#compile_decision_table
+        - repo://backend/app/engines/rules.py#PROHIBITED_KEYS
+      verification:
+        - repo://backend/tests/test_rule_schema_strict.py#test_every_node_type_is_closed_and_the_message_names_its_fields
+        - repo://backend/tests/test_rule_engine_regression_coverage.py#test_rul004_every_valid_typed_input_yields_exactly_one_of_the_three_outcomes
+      gaps: []
+
+  - adr_id: ARCH-ADR-003
+    source_alias: ADR-003
+    source: ZA-ARCH-001
+    source_status: ACCEPTED*
+    title: Control-plane implementation
+    decision: Go; Python restricted to non-authoritative AI/content workers.
+    risk_class: T0
+    owners: [CTO]
+    consolidation: C-01
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence: [repo://backend/app/main.py]
+      verification: []
+      gaps: [The whole authoritative backend is Python.]
+
+  - adr_id: ARCH-ADR-008
+    source_alias: ADR-008
+    source: ZA-ARCH-001
+    source_status: ACCEPTED*
+    title: Status semantics
+    decision: Expression-based period assurance defined in §8; evaluator is versioned and centrally implemented.
+    risk_class: T0
+    owners: [CPO, Assurance]
+    consolidation: C-06
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/assurance.py#compute_snapshot
+        - repo://backend/app/engines/assurance.py#eval_expression
+        - repo://backend/app/codes.py#ROLLUP_ENGINE_VERSION
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_sta017_any_failing_segment_makes_the_period_failing
+        - repo://backend/tests/test_snapshot_engine_version.py#test_another_engine_version_is_reported_and_never_claimed_as_a_reproduction
+      gaps: []
+
+  # ---------------------------------------------------------------- applicability engine
+  - adr_id: APP-ADR-01
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Evaluator implementation language/runtime
+    decision: Memory-safe compiled runtime with reproducible builds; Go or Rust preferred. Keep rule authoring/compiler
+      separable.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    consolidation: C-01
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence:
+        - repo://backend/app/engines/rules.py#evaluate
+        - repo://backend/app/codes.py#EVALUATOR_BUILD
+      verification:
+        - repo://backend/tests/test_applicability_evaluator_purity.py#test_the_evaluator_runs_with_all_io_refused_and_leaves_its_inputs_unchanged
+      gaps:
+        - The evaluator is interpreted Python. It is pure and does no I/O.
+        - The build has a fixed label, not a reproducible build identity (APP-ADR-07).
+
+  - adr_id: APP-ADR-02
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Canonical AST serialization/hashing
+    decision: Deterministic canonical JSON/CBOR profile with field-order normalization and versioned schema.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    consolidation: C-02
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence:
+        - repo://backend/app/engines/rules.py#canonicalize
+        - repo://backend/app/engines/rules.py#ast_hash
+      verification:
+        - repo://backend/tests/test_decimal_canonicalization_guard.py#test_the_canonicalizer_and_its_hashes_are_unchanged
+      gaps: [The profile is described only in a code comment. No conformance vectors are published (C-02).]
+
+  - adr_id: APP-ADR-03
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Evaluation trace storage shape
+    decision: Normalized trace rows for query/audit plus canonical serialized trace hash; avoid only-one-large-JSON blob as
+      authority.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence: [repo://backend/app/models.py#ApplicabilityEvaluation.trace]
+      verification: []
+      gaps: [The trace is one JSON column. There are no trace rows and no trace hash.]
+
+  - adr_id: APP-ADR-04
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Evaluation dedupe policy
+    decision: Persist one evaluation per unique evaluation_key and allow multiple request references; new trigger may
+      explicitly force a new audit-run record without changing result authority.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/applicability.py#evaluation_key
+        - repo://backend/app/models.py#ApplicabilityEvaluation.evaluation_key
+      verification:
+        - repo://backend/tests/test_evaluation_key_compliance.py#test_an_identical_complete_key_reuses_one_evaluation
+        - repo://backend/tests/test_evaluation_key_compliance.py#test_concurrent_identical_keys_commit_one_evaluation
+      gaps: []
+
+  - adr_id: APP-ADR-05
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Fact precedence defaults
+    decision: Conflict → UNKNOWN by default; any deterministic precedence must be declared in each FactDefinition and
+      legally/content reviewed.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence: [repo://backend/app/engines/facts.py#resolve_fact]
+      verification:
+        - repo://backend/tests/test_fact_source_conflicts.py#test_sources_that_disagree_are_a_conflict_whichever_was_recorded_last
+        - repo://backend/tests/test_fact_source_conflicts.py#test_no_conflict_policy_picks_a_value
+      gaps: []
+
+  - adr_id: APP-ADR-06
+    source: ZA-APP-001
+    source_status: ACCEPTED*
+    title: Shadow-impact release thresholds
+    decision: Defined by content governance per regime/materiality; engine supplies metrics, not legal approval policy.
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/engines/applicability.py#shadow_impact]
+      verification:
+        - repo://backend/tests/test_rule_runtime_shadow_coverage.py#test_shadow_execution_errors_are_counted_reconciled_and_block_publication
+      gaps: [The engine supplies the metrics. Content governance has defined no threshold and none is applied.]
+
+  # ---------------------------------------------------------------- rule language
+  - adr_id: RUL-ADR-01
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: Canonical serialization profile
+    decision: Versioned canonical JSON profile with published test vectors; do not depend on ordinary serializer output.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    consolidation: C-02
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence: [repo://backend/app/engines/rules.py#canonical_bytes]
+      verification: []
+      gaps: ["The hashed bytes are the output of Python's json.dumps, and no test vectors are published."]
+
+  - adr_id: RUL-ADR-02
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: Compiler implementation language
+    decision: Same memory-safe runtime family as evaluator where practical; shared semantic library or generated conformance
+      corpus to prevent drift.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    consolidation: C-01
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/engines/rules.py#compile_decision_table]
+      verification:
+        - repo://backend/tests/test_raw_ast_decision_table_duplicates.py#test_the_ast_proof_is_the_compilers_and_a_compiled_table_is_not_reported_twice
+      gaps: [Compiler and evaluator share one module. That module is Python and C-01 names Go.]
+
+  - adr_id: RUL-ADR-03
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: Rule authoring storage
+    decision: Editable relational/JSON draft representation is acceptable; only canonical RuleVersion artifact is binding
+      authority.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/models.py#RuleDraft
+        - repo://backend/app/models.py#RuleVersion
+        - repo://backend/app/engines/applicability.py#verify_rule_integrity
+      verification:
+        - repo://backend/tests/test_decimal_canonicalization_guard.py#test_an_edit_cannot_replace_the_tested_ast_before_release
+        - repo://backend/tests/test_release_signature_verification.py#test_substituted_release_content_is_detected
+      gaps: []
+
+  - adr_id: RUL-ADR-04
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: Semantic equivalence optimization
+    decision: Disable aggressive optimizer in v1. Normalize only representation-safe constructs; preserve trace origin.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/rules.py#canonicalize
+        - repo://backend/app/engines/rules.py#decimal_canonicalization_loss
+      verification:
+        - repo://backend/tests/test_decimal_canonicalization_guard.py#test_a_literal_canonicalization_would_change_is_refused
+        - repo://backend/tests/test_applicability_evaluator_purity.py#test_every_node_of_a_single_match_table_trace_derives_from_its_rows
+      gaps: []
+
+  - adr_id: RUL-ADR-05
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: SINGLE_MATCH exclusivity proof
+    decision: Static overlap analysis + mandatory overlap vectors; reject tables not safely provable/testable.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/engines/rules.py#_single_match_issues]
+      verification:
+        - repo://backend/tests/test_raw_ast_decision_table_duplicates.py#test_a_single_match_ast_without_an_exclusivity_proof_is_refused
+        - repo://backend/tests/test_rule_runtime_invariant_validation.py#test_single_match_exclusivity_is_proved_on_values_not_cell_text
+      gaps:
+        - Overlap vectors are not mandatory. Publication requires the classes POSITIVE, NEGATIVE and UNKNOWN only; ZA-RUL-001
+          §13 also lists Conflict, Boundary, Temporal, Overlap and Regression.
+
+  - adr_id: RUL-ADR-06
+    source: ZA-RUL-001
+    source_status: ACCEPTED*
+    title: Content-signing key profile
+    decision: Managed signing key under regional security architecture; release service only, no analyst-held private keys.
+    risk_class: T0
+    owners: [CTO, Head of Assurance, GC]
+    consolidation: C-07
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence: [repo://backend/app/engines/keys.py#signing_key]
+      verification:
+        - repo://backend/tests/test_signing_key_integrity.py#test_only_provisioning_creates_a_signing_key
+      gaps:
+        - One key in a local file signs content releases, ledger checkpoints and evidence packages.
+        - No managed key provider exists. Staging and production refuse a key file, so they cannot start until one is chosen (OPEN-01).
+
+  # ---------------------------------------------------------------- time
+  - adr_id: TIM-ADR-01
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Record watermark representation
+    decision: Cell-local `(recorded_at, record_seq)` token; APIs primarily exchange opaque signed watermark token with expert
+      decoded view.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    consolidation: C-03
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/platform.py#current_watermark]
+      verification:
+        - repo://backend/tests/test_snapshot_determinism.py#test_snapshot_pins_its_record_cutoff_dependencies_and_tenant
+      gaps: [The APIs exchange the plain sequence number. There is no signed watermark token.]
+
+  - adr_id: TIM-ADR-02
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Record range physical representation
+    decision: Use seq-based `record_from_seq/record_to_seq` for deterministic predicate plus recorded_at metadata; exact
+      index design in ZA-DAT-001.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    consolidation: C-03
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/facts.py#visible_at
+        - repo://backend/app/models.py#FactAssertion.record_from_seq
+      verification:
+        - repo://backend/tests/test_api.py#test_bitemporal_correction_preserves_as_known_then
+        - repo://backend/tests/test_snapshot_determinism.py#test_repeated_snapshot_requests_reproduce_exactly
+      gaps: []
+
+  - adr_id: TIM-ADR-03
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Legal date handling
+    decision: Native `daterange`; no UTC-midnight coercion.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: CONTRADICTED
+      evidence:
+        - repo://backend/app/models.py#RuleVersion.valid_from
+        - repo://backend/app/models.py#ObligationInstance.valid_from
+      verification:
+        - repo://backend/tests/test_legal_date_input_compatibility.py#test_legal_date_fields_read_these_spellings_as_their_written_date
+      gaps:
+        - Catalogue content keeps legal dates as dates, in two columns rather than a daterange.
+        - Obligations, controls and facts keep their valid time as instants, so a legal date there is a UTC midnight. The
+          assurance answer says so in `legal_date_policy`.
+
+  - adr_id: TIM-ADR-04
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Snapshot canonical manifest format
+    decision: Canonical JSON manifest with exact revision IDs/hashes and roll-up/evaluator versions; signature under
+      audit/evidence architecture.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    consolidation: C-02
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence:
+        - repo://backend/app/models.py#AssuranceSnapshot.dependency_manifest
+        - repo://backend/app/engines/assurance.py#_snapshot_hash
+      verification:
+        - repo://backend/tests/test_snapshot_determinism.py#test_snapshot_pins_its_record_cutoff_dependencies_and_tenant
+      gaps:
+        - The manifest names revision IDs, not their hashes. The roll-up version is a column outside the manifest, and
+          neither it nor the perspective is covered by the snapshot hash.
+
+  - adr_id: TIM-ADR-05
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Temporal segmentation implementation
+    decision: Boundary sweep over sorted unique dependency boundaries; no daily/hourly sampling.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence: [repo://backend/app/engines/assurance.py#compute_snapshot]
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_sta017_a_one_second_failure_at_the_end_of_the_period_makes_it_failing
+        - repo://backend/tests/test_evidence_period_coverage.py#test_the_period_is_proven_only_where_it_is_covered
+      gaps: []
+
+  - adr_id: TIM-ADR-06
+    source: ZA-TIM-001
+    source_status: ACCEPTED*
+    title: Imported source knowledge timestamps
+    decision: Preserve as provenance only; do not merge with Assure record axis.
+    risk_class: T0
+    owners: [Data Architect, CTO]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence:
+        - repo://backend/app/models.py#EvidenceArtifact.source_observed_at
+        - repo://backend/app/models.py#EvidenceArtifact.recorded_at
+      verification: []
+      gaps: [The two times are stored apart. No test proves that an imported time never stands in for record time.]
+
+  # ---------------------------------------------------------------- assurance roll-up
+  - adr_id: STA-ADR-01
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: Control-test policy expression format
+    decision: Typed constrained AST aligned with rule-engine design principles; no arbitrary scripts.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence:
+        - repo://backend/app/engines/assurance.py#policy_problems
+        - repo://backend/app/engines/assurance.py#AGGREGATION_MODES
+      verification:
+        - repo://backend/tests/test_backend_remediation.py#test_invalid_control_policies_are_refused_at_the_api
+      gaps:
+        - A policy is one of three fixed modes, not an AST. CUSTOM_VERSIONED_POLICY is refused, so no script can run.
+
+  - adr_id: STA-ADR-02
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: Internal four-value implementation
+    decision: Dedicated enum SATISFIED/UNSATISFIED/UNKNOWN/REVIEW; never reuse UI/business status enums internally.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    consolidation: C-06
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/assurance.py#LEAF_MAP
+        - repo://backend/app/engines/assurance.py#SEGMENT_STATE
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_degraded_never_independently_satisfies_a_required_leaf
+      gaps: []
+
+  - adr_id: STA-ADR-03
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: DEGRADED treatment
+    decision: Maps to UNKNOWN for required leaf in v1; use explicit compensation for valid alternatives.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    consolidation: C-06
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence: [repo://backend/app/engines/assurance.py#LEAF_MAP]
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_degraded_never_independently_satisfies_a_required_leaf
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_degraded_is_satisfied_only_through_an_explicit_valid_compensation
+      gaps: []
+
+  - adr_id: STA-ADR-04
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: Conflict precedence
+    decision: Decisive proven failure → FAILING; otherwise material authoritative conflict → REQUIRES_REVIEW.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    consolidation: C-06
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/assurance.py#_aggregate
+        - repo://backend/app/engines/assurance.py#combine_all
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_sta018_without_a_failure_review_outranks_missing_proof
+      gaps: []
+
+  - adr_id: STA-ADR-05
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: Period precedence
+    decision: FAILING > REQUIRES_REVIEW > NOT_PROVEN > PROVEN, after segment expression evaluation.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    consolidation: C-06
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: IMPLEMENTED
+      evidence: [repo://backend/app/engines/assurance.py#PERIOD_ORDER]
+      verification:
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_sta017_any_failing_segment_makes_the_period_failing
+        - repo://backend/tests/test_assurance_rollup_regression_coverage.py#test_sta018_a_one_second_review_segment_outranks_a_month_of_missing_proof
+      gaps: []
+
+  - adr_id: STA-ADR-06
+    source: ZA-STA-001
+    source_status: ACCEPTED*
+    title: Snapshot signing
+    decision: Dependency digest in Assure DB; signed bundle through evidence/audit-package architecture for external
+      verification.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    status: PROPOSED
+    history: [*migrated]
+    implementation:
+      state: PARTIAL
+      evidence:
+        - repo://backend/app/models.py#AssuranceSnapshot.dependency_digest
+        - repo://backend/app/engines/evidence.py#build_package
+      verification:
+        - repo://backend/tests/test_package_scope_and_chain.py#test_the_package_holds_every_record_its_result_rests_on
+        - repo://backend/tests/test_package_scope_and_chain.py#test_the_verifier_refuses_a_manifest_that_says_something_else_of_its_snapshot
+      gaps: [The package is signed with the same key as content releases (C-07).]
+
+  # ---------------------------------------------------------------- decisions the code already took (DRAFT, not approved)
+  # Owners are the roles ZA-ADR-001 gives the same series. No person or date of approval is on record for any of them.
+  - adr_id: APP-ADR-07
+    title: Identity of the applicability evaluator build
+    decision: "Not decided. The code uses the fixed label za-applicability-evaluator:1.0.0; options are in the record."
+    risk_class: T0
+    owners: [CTO, Head of Assurance]
+    reviewers: [QA Lead]
+    author: {name: "Claude Code (AI assistant), task BR-12", type: AI}
+    record: APP-ADR-07.md
+    requirements: [APP-REQ-003, RUL-REQ-010, STA-REQ-032]
+    scope: Every new applicability evaluation, golden-vector run and replay, in every environment.
+    revisit_triggers:
+      - A change alters the answer or trace of any case in the evaluator conformance corpus.
+      - The evaluator moves to another runtime (ARCH-ADR-003).
+    supersedes: []
+    status: DRAFT
+    history:
+      - {at: 2026-12-30, actor: "Claude Code (AI assistant), task BR-12", actor_type: AI, authority: none, prior: null,
+         new: DRAFT, reason: The label did not change on 14 November 2026 when answers did.}
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/codes.py#EVALUATOR_BUILD]
+      verification:
+        - repo://backend/tests/test_evaluator_build_conformance.py#test_one_build_gives_one_answer
+      gaps: [The label is set by hand and is not derived from the build.]
+
+  - adr_id: TIM-ADR-07
+    title: Legal date of an instant
+    decision: An instant with an offset denotes its UTC calendar date wherever a rule or a release is selected or compared by
+      date. A date is itself.
+    risk_class: T0
+    owners: [Data Architect, CTO, Head of Assurance]
+    reviewers: [GC]
+    author: {name: "Claude Code (AI assistant), task BR-12", type: AI}
+    record: TIM-ADR-07.md
+    requirements: [TIM-REQ-003, RUL-REQ-006, APP-REQ-003]
+    scope: Rule selection, rule evaluation, golden vectors, shadow and publication impact, catalogue selection.
+    revisit_triggers:
+      - An encoded obligation defines its effective date in a named local time zone.
+      - TIM-ADR-03 is superseded or its daterange columns are introduced.
+    supersedes: []
+    status: DRAFT
+    history:
+      - {at: 2026-12-30, actor: "Claude Code (AI assistant), task BR-12", actor_type: AI, authority: none, prior: null,
+         new: DRAFT, reason: In the code since 14 November 2026 and recorded only in a comment.}
+    implementation:
+      state: IMPLEMENTED
+      evidence: [repo://backend/app/engines/rules.py#legal_date]
+      verification:
+        - repo://backend/tests/test_effective_date_utc.py#test_one_instant_written_six_ways_is_one_legal_date
+        - repo://backend/tests/test_effective_date_utc.py#test_sandbox_and_live_evaluation_agree_on_the_same_instant
+      gaps: []
+
+  - adr_id: STA-ADR-07
+    title: "Roll-up engine 1.1: closed obligations and evidence coverage"
+    decision: A closed obligation stays in the assurance of the periods in which it applied. A passed test proves only the
+      time its evidence covers. Snapshots of engine 1.0 are reproduced by the rules of 1.0.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    reviewers: [CTO, GC, Evidence Lead, Data Architect]
+    author: {name: "Claude Code (AI assistant), task BR-12", type: AI}
+    record: STA-ADR-07.md
+    requirements: [STA-REQ-006, STA-REQ-015, STA-REQ-032, TIM-REQ-015]
+    scope: Every assurance result computed by roll-up 1.1 or later, in every environment.
+    revisit_triggers:
+      - The owners of open decision DEC-24 answer it differently.
+      - The reviewed golden set of ZA-QA-001 gives another result for one of its vectors.
+    supersedes: []
+    status: DRAFT
+    history:
+      - {at: 2026-12-30, actor: "Claude Code (AI assistant), task BR-12", actor_type: AI, authority: none, prior: null,
+         new: DRAFT, reason: STA-REQ-032 requires an ADR for an engine change and none was written for 1.1.}
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/assurance.py#applicable_ranges
+        - repo://backend/app/engines/assurance.py#_uncovered
+        - repo://backend/app/codes.py#EARLIER_ROLLUP_ENGINES
+      verification:
+        - repo://backend/tests/test_closed_period_assurance_gap.py#test_after_a_closure_a_past_period_in_which_the_obligation_applied_is_still_assessed
+        - repo://backend/tests/test_closed_period_assurance_gap.py#test_a_snapshot_of_the_earlier_engine_is_reproduced_by_its_own_rules
+        - repo://backend/tests/test_evidence_period_coverage.py#test_a_passing_run_proves_what_its_evidence_covers
+      gaps: []
+
+  - adr_id: STA-ADR-08
+    title: "Roll-up engine 1.2: only admissible proof counts"
+    decision: Evidence whose latest integrity check failed proves nothing. A deadline is met only by evidence a test could
+      use. Where automation is required, manual evidence covers no part of the period.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    reviewers: [CTO, GC, Evidence Lead]
+    author: {name: "Claude Code (AI assistant), task BR-12", type: AI}
+    record: STA-ADR-08.md
+    requirements: [STA-REQ-006, STA-REQ-025, STA-REQ-032, TIM-REQ-015]
+    scope: Every assurance result computed by roll-up 1.2 or later, in every environment.
+    revisit_triggers:
+      - The evidence review finds a kind of evidence that should count and does not, or the reverse.
+      - The reviewed golden set of ZA-QA-001 gives another result for one of its vectors.
+    supersedes: []
+    status: DRAFT
+    history:
+      - {at: 2026-12-30, actor: "Claude Code (AI assistant), task BR-12", actor_type: AI, authority: none, prior: null,
+         new: DRAFT, reason: STA-REQ-032 requires an ADR for an engine change and none was written for 1.2.}
+    implementation:
+      state: IMPLEMENTED
+      evidence:
+        - repo://backend/app/engines/assurance.py#evidence_standing
+        - repo://backend/app/engines/assurance.py#automated_rows
+      verification:
+        - repo://backend/tests/test_admissible_proof.py#test_evidence_that_failed_its_integrity_check_proves_nothing
+        - repo://backend/tests/test_admissible_proof.py#test_a_deadline_is_not_met_by_evidence_that_proves_nothing
+        - repo://backend/tests/test_admissible_proof.py#test_a_manual_upload_does_not_stand_in_for_the_days_a_system_did_not_report
+      gaps: []
+
+  - adr_id: STA-ADR-09
+    title: Which assurance result is the current one
+    decision: The newest frozen snapshot of the period that contains now, if no later record has overtaken it. Otherwise there
+      is no current status, and an older one is never shown instead.
+    risk_class: T0
+    owners: [Head of Assurance, CPO]
+    reviewers: [CTO, Data Architect]
+    author: {name: "Claude Code (AI assistant), task BR-12", type: AI}
+    record: STA-ADR-09.md
+    requirements: [STA-REQ-028, TIM-REQ-006, TIM-REQ-017]
+    scope: Every screen and answer that states a current assurance status, in every environment.
+    revisit_triggers:
+      - Two different periods of one obligation contain now, for example a quarter and its year.
+      - A customer's reporting day is set in a time zone other than UTC.
+    supersedes: []
+    status: DRAFT
+    history:
+      - {at: 2026-12-30, actor: "Claude Code (AI assistant), task BR-12", actor_type: AI, authority: none, prior: null,
+         new: DRAFT, reason: In the code since 29 December 2026 and recorded only in a comment.}
+    implementation:
+      state: PARTIAL
+      evidence: [repo://backend/app/engines/current_assurance.py#current_assurance]
+      verification:
+        - repo://backend/tests/test_current_period.py#test_a_look_back_is_history_and_still_answers_what_was_known
+        - repo://backend/tests/test_current_assurance.py#test_every_screen_states_what_a_package_would_be_built_from
+      gaps: [Overlapping periods have no rule. The answer is then "no current status" (PERIOD_AMBIGUOUS).]
+
+# Every engine version this repository has run, and the decision that governs it (STA-REQ-032). Tests refuse a version in
+# app/codes.py that is not listed. `conformance` is the digest of the evaluator's answers to the corpus in
+# backend/tests/test_evaluator_build_conformance.py.
+engine_versions:
+  - constant: ROLLUP_ENGINE_VERSION
+    versions:
+      - {value: "ZA-STA-001:rollup-1.0", governed_by: [ARCH-ADR-008, STA-ADR-02, STA-ADR-03, STA-ADR-04, STA-ADR-05]}
+      - {value: "ZA-STA-001:rollup-1.1", governed_by: [STA-ADR-07]}
+      - {value: "ZA-STA-001:rollup-1.2", governed_by: [STA-ADR-08]}
+  - constant: CONTROL_EVALUATOR_VERSION
+    versions:
+      - {value: "ZA-STA-001:control-eval-1.0", governed_by: [ARCH-ADR-008, STA-ADR-01]}
+      - {value: "ZA-STA-001:control-eval-1.1", governed_by: [STA-ADR-07]}
+      - {value: "ZA-STA-001:control-eval-1.2", governed_by: [STA-ADR-08]}
+  - constant: EVALUATOR_BUILD
+    versions:
+      - {value: "za-applicability-evaluator:1.0.0", governed_by: [APP-ADR-01, APP-ADR-07, TIM-ADR-07], 
+         conformance: 85ec0a195bfef3253acd8308cc5dae1973e77c3a46eb287952e6c14afce833ae}
+  - constant: RULE_SCHEMA_VERSION
+    versions:
+      - {value: "1.0", governed_by: [ARCH-ADR-002, RUL-ADR-01]}
+  - constant: OPERATOR_SET_VERSION
+    versions:
+      - {value: "1.0", governed_by: [ARCH-ADR-002]}
+
+# What the owners still have to settle. `disposition` stays null until one of them does; it then says who, when and how.
+# CONTRADICTION: the code does something else than a decision says. NO_ADR: the code took a decision that no ADR holds, and
+# its owners say whether it needs one (ADR-REQ-031: not every choice does).
+findings:
+  - id: runtime-language
+    kind: CONTRADICTION
+    adrs: [ARCH-ADR-003, APP-ADR-01, RUL-ADR-02]
+    statement: The decisions name Go for everything authoritative. The whole backend, with both engines, is Python.
+    question: Port to Go, or accept a successor ADR for Python?
+    owners: [CTO, Head of Assurance, GC]
+    evidence: [repo://docs/backend-architecture-audit.md, repo://backend/app/engines/rules.py#evaluate]
+    disposition: null
+  - id: canonical-json-profile
+    kind: CONTRADICTION
+    adrs: [RUL-ADR-01, APP-ADR-02, TIM-ADR-04]
+    statement: Rules, snapshots and ledger events are hashed over json.dumps output. No test vectors are published.
+    question: Which canonical JSON profile, and what happens to the hashes already stored?
+    owners: [CTO, Head of Assurance, GC, Data Architect]
+    evidence: [repo://backend/app/engines/rules.py#canonical_bytes, repo://backend/app/platform.py#canonical_json]
+    disposition: null
+  - id: trace-storage
+    kind: CONTRADICTION
+    adrs: [APP-ADR-03]
+    statement: The decision trace is one JSON column without a hash of its own, which is what the decision advises against.
+    question: Add trace rows and a trace hash (a migration), or accept the single document?
+    owners: [CTO, Head of Assurance]
+    evidence: [repo://backend/app/models.py#ApplicabilityEvaluation.trace]
+    disposition: null
+  - id: legal-dates-as-instants
+    kind: CONTRADICTION
+    adrs: [TIM-ADR-03]
+    statement: Obligation, control and fact valid times are instants, so a legal date there is a UTC midnight.
+    question: Approve the DOM 1.1 amendment and its schema change, or accept a successor ADR?
+    owners: [Data Architect, CTO]
+    evidence:
+      - repo://docs/governance/DOM-1.1-valid-time-amendment-draft.md
+      - repo://backend/app/engines/assurance.py#compute_snapshot
+    disposition: null
+  - id: signing-key-purposes
+    kind: CONTRADICTION
+    adrs: [RUL-ADR-06, STA-ADR-06]
+    statement: One local key signs content releases, ledger checkpoints and packages. The decision asks for managed keys, one
+      for each purpose.
+    question: Which managed provider and which key purposes (depends on OPEN-01)?
+    owners: [CTO, Head of Assurance, GC, Security accountable owner]
+    evidence: [repo://backend/app/engines/keys.py#signing_key, repo://docs/governance/ZA-KEY-001-draft.md]
+    disposition: null
+  - id: rollup-golden-set
+    kind: NO_ADR
+    adrs: [STA-ADR-07, STA-ADR-08]
+    statement: STA-REQ-032 also asks for golden-vector regression. The tests exist; no golden set has been reviewed.
+    question: Which vectors form the reviewed golden set, and who signs it off?
+    owners: [Head of Assurance, QA Lead]
+    evidence: [repo://backend/tests/test_assurance_rollup_regression_coverage.py, repo://docs/backend-decision-brief-snapshot-versioning.md]
+    disposition: null
+  - id: test-definition-order
+    kind: NO_ADR
+    adrs: [ARCH-ADR-008]
+    statement: A control's result digest follows the order in which its tests happen to be stored. A rewrite of the table could
+      change the digest without changing the result.
+    question: Keep the stored order, sort it, or store the author's order (decision brief, D1)?
+    owners: [Head of Assurance, CPO, Data Architect]
+    evidence: [repo://backend/app/engines/assurance.py#evaluate_control, repo://docs/backend-decision-brief-snapshot-versioning.md]
+    disposition: null
+  - id: compensation-composition
+    kind: NO_ADR
+    adrs: [STA-ADR-03]
+    statement: Compensations with overlapping times are combined only when their expressions form one chain. A code comment
+      gives the project owner's decision of 1 December 2026 as the basis.
+    question: Does this need an ADR of its own?
+    owners: [Head of Assurance, CPO]
+    evidence: [repo://backend/app/engines/governance.py#_compensation_chain_head]
+    disposition: null
+  - id: rule-publication-guards
+    kind: NO_ADR
+    adrs: [RUL-ADR-01, RUL-ADR-04]
+    statement: Two owner decisions exist only in code comments. A decimal that would lose precision is refused, and golden
+      vectors run on the canonical rule that is released.
+    question: Do these need ADRs, or are they part of RUL-ADR-01 and RUL-ADR-04?
+    owners: [CTO, Head of Assurance, GC]
+    evidence: [repo://backend/app/engines/rules.py#decimal_canonicalization_loss, repo://backend/app/routers/rules.py#publish]
+    disposition: null
+
+# ZA-ADR-001 §06: left open on purpose, each until its trigger occurs (ADR-REQ-037). None is decided here.
+open_decisions:
+  - id: OPEN-01
+    topic: Exact cloud provider and first physical cell region
+    trigger: Before provisioning the first production cell / signing design-partner DPA
+    owners: [CTO, Security, Privacy/GC]
+    decided_by: null
+  - id: OPEN-02
+    topic: Commercial regulatory-feed partner
+    trigger: Before integrating any commercial regulatory feed
+    owners: [CPO, GC, CTO]
+    decided_by: null
+  - id: OPEN-03
+    topic: Qualified/approved RFC 3161 TSA provider
+    trigger: Before external evidentiary packages rely on independent trusted timestamps
+    owners: [Security, GC, CTO]
+    decided_by: null
+  - id: OPEN-04
+    topic: Customer-data model provider(s) and regional endpoints
+    trigger: Before customer data is sent to any external model endpoint
+    owners: [CTO, Security, Privacy]
+    decided_by: null
+  - id: OPEN-05
+    topic: Exact managed queue/pub-sub service
+    trigger: After cloud/cell provider selection, before event integration
+    owners: [Platform Lead, CTO]
+    decided_by: null
+  - id: OPEN-06
+    topic: Exact managed Temporal deployment/service
+    trigger: After first cell/cloud choice, before production ZOL
+    owners: [Platform Lead, CTO, Security]
+    decided_by: null
+  - id: OPEN-07
+    topic: Production SIEM/security telemetry provider
+    trigger: Before production security operations gate
+    owners: [Security Lead, CTO]
+    decided_by: null
+  - id: OPEN-08
+    topic: Dedicated graph/search products
+    trigger: Only when measured Postgres/query/corpus triggers are missed
+    owners: [CTO, Data Architect]
+    decided_by: null

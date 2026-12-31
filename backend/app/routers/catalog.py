@@ -19,7 +19,7 @@ from .. import codes, pagination
 from ..cache import cached_catalog_read
 from ..db import CELL_ID
 from ..engines import catalog as cat
-from ..engines import corrections, release_verification
+from ..engines import corrections, release_verification, source_rights
 from ..models import (ApplicabilityEvaluation, AuditEvent, ContentRelease, ControlDefinition, FactDefinition,
                       FrameworkMapping, Instrument, ObligationDefinition, Provision, RegulatorySource,
                       RequirementVersion, SetVersion)
@@ -78,11 +78,13 @@ def instruments(ctx: Ctx = Depends(authorize(*CATALOG_READ))):
                                                                 RequirementVersion.record_seq,
                                                                 RequirementVersion.requirement_version_id)).scalars():
         reqs_by.setdefault(r.instrument_id, []).append(r)
+    req_records = {d["requirement_version_id"]: d for d in source_rights.requirement_records(
+        ctx.db, [r for rows in reqs_by.values() for r in rows])}
     out = []
     for i in ctx.db.execute(select(Instrument).order_by(Instrument.identifier, Instrument.instrument_id)).scalars():
         d = to_dict(i)
         d["obligation_definitions"] = [to_dict(o) for o in odefs_by.get(i.instrument_id, [])]
-        d["requirements"] = [to_dict(r) for r in reqs_by.get(i.instrument_id, [])]
+        d["requirements"] = [req_records[r.requirement_version_id] for r in reqs_by.get(i.instrument_id, [])]
         out.append(d)
     return out
 
@@ -93,14 +95,13 @@ def sources(ctx: Ctx = Depends(authorize(*CATALOG_READ))):
     # Newest first, as before; snapshots fetched at the same instant are ordered by record sequence, then ID.
     rows = ctx.db.execute(select(RegulatorySource).order_by(
         RegulatorySource.fetched_at.desc(), RegulatorySource.record_seq.desc(), RegulatorySource.source_id)).scalars().all()
-    out = []
-    for s in rows:
-        d = to_dict(s)
-        if s.rights_class == "REFERENCE_ONLY":  # source-rights metadata controls display (FR-REG-005)
-            d["raw_text"] = None
-            d["display_note"] = "Text withheld under rights record; locator and fingerprint retained."
-        out.append(d)
-    return out
+    # Source-rights metadata controls display (FR-REG-005).
+    return [source_rights.source_record(s, organisation=_organisation(ctx)) for s in rows]
+
+
+def _organisation(ctx: Ctx) -> bool:
+    """Whether the reader is a customer organisation's principal (customer display right), not Zoiko content staff."""
+    return ctx.actor.tenant_id is not None
 
 
 class SourceIn(BaseModel):
@@ -110,8 +111,14 @@ class SourceIn(BaseModel):
     source_type: str = Field(min_length=2, max_length=48)
     title: str = Field(min_length=2, max_length=300)
     locator: str = Field(min_length=1, max_length=500)  # the authoritative reference (DAT §05)
-    rights_class: str = Field(default="OFFICIAL_REUSE_PERMITTED", min_length=2, max_length=48)
-    raw_text: str = Field(min_length=1)  # the fingerprint is taken over it; an empty source proves nothing
+    # One of the known classes, exactly as written (source_rights.CLASSES). Left out, the default is still applied (making
+    # the field required would break the v1 contract, API-REQ-041), and the record says that nobody stated the class.
+    rights_class: source_rights.RightsClass = "OFFICIAL_REUSE_PERMITTED"
+    # Why this class applies: licence, contract or reuse notice (ZA-ARCH-001 §7 "Record the reuse/licence basis per
+    # source"). Needed when the same material was recorded with narrower rights before.
+    rights_basis: str | None = Field(default=None, min_length=3, max_length=500)
+    # The fingerprint is taken over it; an empty source proves nothing. Kept only if the rights class permits storage.
+    raw_text: str = Field(min_length=1)
     publication_date: date | None = None
     effective_date: date | None = None
     # Optional (blank = none): without it the source stays INGESTED until classified (POST /sources/{id}/classify).
@@ -137,13 +144,20 @@ def ingest_source(body: SourceIn, ctx: Ctx = Depends(authorize("content_author",
     if dup:
         raise HTTPException(409, {"error": "DUPLICATE_SOURCE_SNAPSHOT", "source_id": dup.source_id,
                                   "message": "This snapshot of this source is already registered."})
+    stated = "rights_class" in body.model_fields_set
+    widened = _widened_rights(db, body, fp)
+    if widened and not body.rights_basis:
+        raise HTTPException(409, {"error": "SOURCE_RIGHTS_BASIS_REQUIRED", **widened,
+                                  "message": "This material is already recorded with narrower rights. State the licence or "
+                                             "reuse basis for the wider class (rights_basis)."})
     seq = next_record_seq(db)
     s = RegulatorySource(authority=body.authority, jurisdiction=body.jurisdiction, source_type=body.source_type,
                          title=body.title, locator=body.locator, fingerprint=fp,
-                         rights_class=body.rights_class, rights_record={"class": body.rights_class,
-                                                                        "store": True, "display": body.rights_class != "REFERENCE_ONLY",
-                                                                        "derive": True, "model_use": body.rights_class == "OFFICIAL_REUSE_PERMITTED"},
-                         raw_text=body.raw_text, publication_date=body.publication_date,
+                         rights_class=body.rights_class,
+                         rights_record=source_rights.new_record(body.rights_class, stated=stated, basis=body.rights_basis,
+                                                                raw_text=body.raw_text),
+                         raw_text=body.raw_text if source_rights.CLASSES[body.rights_class]["store"] else None,
+                         publication_date=body.publication_date,
                          effective_date=body.effective_date, lifecycle="INGESTED", record_seq=seq)
     db.add(s)
     db.flush()
@@ -151,13 +165,33 @@ def ingest_source(body: SourceIn, ctx: Ctx = Depends(authorize("content_author",
     audit(db, action="source.ingest", object_type="RegulatorySource", object_id=s.source_id, actor=ctx.actor,
           new="INGESTED", record_seq=seq,
           reason=(f"Snapshot {len(prior) + 1} of {s.authority} {s.locator}; fingerprint {fp}"
-                  + (f"; previous snapshot {prior[-1].source_id}" if prior else ""))[:2000])
+                  + (f"; previous snapshot {prior[-1].source_id}" if prior else "")
+                  + f"; rights {body.rights_class}" + ("" if stated else " (default, not stated)")
+                  + ("" if s.raw_text is not None else ", text not stored")
+                  + (f"; wider than source {widened['source_id']} ({widened['recorded_class']})" if widened else "")
+                  + (f"; basis: {body.rights_basis}" if body.rights_basis else ""))[:2000])
     if inst:
         cat.classify(ctx, s, inst)
     emit(db, event_type="regulatory.source_ingested", aggregate_type="RegulatorySource", aggregate_id=s.source_id,
          record_seq=seq, payload={"fingerprint": s.fingerprint, "jurisdiction": s.jurisdiction, "lifecycle": s.lifecycle})
     db.commit()
-    return to_dict(s)
+    return source_rights.source_record(s, organisation=False)
+
+
+def _widened_rights(db, body: SourceIn, fingerprint: str) -> dict | None:
+    """The earlier registration whose rights this one would widen, or None: the latest snapshot of the same source, or any
+    registration of exactly the same text. A class is never widened silently (FR-REG-005, ZA-ARCH-001 §7)."""
+    same_source = (RegulatorySource.authority == body.authority, RegulatorySource.jurisdiction == body.jurisdiction,
+                   RegulatorySource.locator == body.locator)
+    newest = (RegulatorySource.record_seq.desc(), RegulatorySource.source_id)
+    latest = db.execute(select(RegulatorySource).where(*same_source).order_by(*newest).limit(1)).scalars().all()
+    same_text = db.execute(select(RegulatorySource).where(RegulatorySource.fingerprint == fingerprint)
+                           .order_by(*newest)).scalars().all()
+    for prior in (*latest, *same_text):
+        if gained := source_rights.widens(body.rights_class, prior):
+            return {"source_id": prior.source_id, "recorded_class": prior.rights_class,
+                    "requested_class": body.rights_class, "would_permit": gained}
+    return None
 
 
 @router.get("/sources/{source_id}")
@@ -165,7 +199,7 @@ def source(source_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
     s = ctx.db.get(RegulatorySource, source_id)
     if s is None:
         raise HTTPException(404, "source not found")
-    d = cat.source_view(s)
+    d = cat.source_view(s, organisation=_organisation(ctx))
     rvs = ctx.db.execute(select(RequirementVersion).where(RequirementVersion.source_id == source_id)
                          .order_by(RequirementVersion.requirement_key, RequirementVersion.record_seq,
                                    RequirementVersion.requirement_version_id)).scalars().all()
@@ -215,7 +249,7 @@ def source_diff(source_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
     s = db.get(RegulatorySource, source_id)
     if s is None:
         raise HTTPException(404, "source not found")
-    out = cat.snapshot_diff(db, s)
+    out = cat.snapshot_diff(db, s, organisation=_organisation(ctx))
     sides = {"current": source_id, **({"previous": out["previous"]["source_id"]} if out["previous"] else {})}
     rvs = db.execute(select(RequirementVersion).where(RequirementVersion.source_id.in_(list(sides.values())))
                      .order_by(RequirementVersion.requirement_key, RequirementVersion.record_seq,
@@ -259,7 +293,7 @@ def classify_source(source_id: str, body: ClassifyIn, ctx: Ctx = Depends(authori
         raise HTTPException(404, "source not found")
     cat.classify(ctx, s, cat.lock_instrument(ctx.db, body.instrument_identifier))
     ctx.db.commit()
-    return to_dict(s)
+    return source_rights.source_record(s, organisation=False)
 
 
 # ---------------------------------------------------------------- requirement versions
@@ -278,12 +312,14 @@ class ExtractIn(BaseModel):
 
 @router.post("/sources/{source_id}/extract")
 def extract(source_id: str, body: ExtractIn, ctx: Ctx = Depends(authorize("content_author", platform=True))):
-    """Governed extractor proposal (non-binding). Output is AI_EXTRACTED -> REVIEW_REQUIRED (INV-09)."""
+    """Governed extractor proposal (non-binding). Output is AI_EXTRACTED -> REVIEW_REQUIRED (INV-09). Refused (409) for a
+    source whose rights do not permit it: the proposals repeat the source's sentences (cat.require_extractable)."""
     db = ctx.db
     s = cat.lock_source(db, source_id)  # source, then instrument (cat.lock_source)
     if not s:
         raise HTTPException(404, "source not found")
     inst = cat.lock_instrument(db, body.instrument_identifier)
+    cat.require_extractable(s)
     proposals = []
     for i, sent in enumerate([x.strip() for x in re.split(r"(?<=[.;])\s+", s.raw_text or "") if MODAL.search(x)][:20], start=1):
         m = MODAL.search(sent)
@@ -510,7 +546,7 @@ class ProvisionEdit(BaseModel):
 def edit_provision(provision_id: str, body: ProvisionEdit, ctx: Ctx = Depends(authorize("content_author", platform=True))):
     p = cat.revise_provision(ctx, provision_id, body.model_dump(exclude={"reason"}), body.reason)
     ctx.db.commit()
-    return to_dict(p)
+    return source_rights.provision_records(ctx.db, [p])[0]
 
 
 @router.post("/requirements/{rv_id}/verify")
@@ -526,15 +562,14 @@ def requirement(rv_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))):
     rv = ctx.db.get(RequirementVersion, rv_id)
     if not rv:  # named like every other catalogue 404, so it is not mistaken for an unknown route
         raise HTTPException(404, "requirement version not found")
-    d = to_dict(rv)
+    d = source_rights.requirement_records(ctx.db, [rv])[0]
     # A stable order, as /history and verify use: without ORDER BY PostgreSQL returns rows in physical order, which any
     # UPDATE (a lifecycle move such as publication or supersession) can change, so an unchanged version would be listed
     # differently from one read to the next.
-    d["provisions"] = [to_dict(p) for p in ctx.db.execute(
+    d["provisions"] = source_rights.provision_records(ctx.db, ctx.db.execute(
         select(Provision).where(Provision.requirement_version_id == rv_id)
-        .order_by(Provision.locator, Provision.provision_id)).scalars()]
-    src = ctx.db.get(RegulatorySource, rv.source_id)
-    d["source"] = {k: v for k, v in to_dict(src).items() if k != "raw_text" or src.rights_class != "REFERENCE_ONLY"}
+        .order_by(Provision.locator, Provision.provision_id)).scalars())
+    d["source"] = source_rights.source_record(ctx.db.get(RegulatorySource, rv.source_id), organisation=_organisation(ctx))
     d["version_number"] = cat.version_number(ctx.db, rv)
     d["versions_total"] = len(cat.versions_of(ctx.db, rv.requirement_key))
     return d
@@ -563,18 +598,23 @@ def requirement_history(rv_id: str, ctx: Ctx = Depends(authorize(*CATALOG_READ))
     held = [*_instruments(db, versions), *db.execute(select(RegulatorySource).where(
         RegulatorySource.source_id.in_(sorted({v.source_id for v in versions})))).scalars()]
     out, object_ids = [], set()
+    withheld = source_rights.withheld_provision_fields(db, [p for provs in provs_by.values() for p in provs])
     for v in versions:
         provs = provs_by.get(v.requirement_version_id, [])
         object_ids |= {v.requirement_version_id, v.source_id, *(p.provision_id for p in provs)}
         out.append({**cat.requirement_ref(db, v, numbers=numbers),
                     "source": cat.source_ref(db.get(RegulatorySource, v.source_id)),
-                    "provisions": [cat.provision_ref(p) for p in provs]})
+                    "provisions": [cat.provision_ref(p, withheld) for p in provs]})
     del held
     events = None
     if ctx.actor.tenant_id is None:
+        # An edit recorded before protected wording was kept out of the trail names the prior text: the record itself is
+        # append-only, so the wording is withheld here.
+        phrases = frozenset().union(*source_rights.protected_by_source(db, [v.source_id for v in versions]).values())
         events = [{"record_seq": e.record_seq, "recorded_at": e.recorded_at, "action": e.action,
                    "object_type": e.object_type, "object_id": e.object_id, "actor_id": e.actor_id,
-                   "prior_state": e.prior_state, "new_state": e.new_state, "reason": e.reason}
+                   "prior_state": e.prior_state, "new_state": e.new_state,
+                   "reason": source_rights.WITHHELD if source_rights.reproduces(e.reason, phrases) else e.reason}
                   for e in db.execute(select(AuditEvent).where(
                       AuditEvent.tenant_id.is_(None), AuditEvent.object_type.in_(HISTORY_OBJECTS),
                       AuditEvent.object_id.in_(sorted(object_ids) or ["-"]))
@@ -617,6 +657,8 @@ def odefs(ctx: Ctx = Depends(authorize(*CATALOG_READ))):
             sorted({o.instrument_id for o in definitions}) or ["-"]))).scalars().all()
         published = cat.published_rule_versions(ctx.db, [o.obligation_definition_id for o in definitions])
         provisions = cat.definitions_provisions(ctx.db, definitions)
+        records = {d["provision_id"]: d for d in source_rights.provision_records(
+            ctx.db, {p.provision_id: p for ps in provisions.values() for p in ps}.values())}
         for o in definitions:
             d = to_dict(o)
             inst = ctx.db.get(Instrument, o.instrument_id)
@@ -627,7 +669,7 @@ def odefs(ctx: Ctx = Depends(authorize(*CATALOG_READ))):
             rv = cur["head"]
             d["current_rule_version"] = {**to_dict(rv), "effective_status": cur["head_status"]} if rv else None
             d["effective_rule_version"] = cat._rule_ref(cur["effective"], on)
-            d["provisions"] = [to_dict(p) for p in provisions[o.obligation_definition_id]]
+            d["provisions"] = [records[p.provision_id] for p in provisions[o.obligation_definition_id]]
             out.append(d)
         del held
         return out
