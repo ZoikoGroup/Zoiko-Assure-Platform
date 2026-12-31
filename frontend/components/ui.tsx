@@ -189,8 +189,11 @@ export function ReasonBadge({ reason, code = "WARN" }: { reason: string; code?: 
   return <StatusPill code={code} label={reasonLabel(reason)} explain={reasonTitle(reason)} />;
 }
 
+/** `state`: an exception's effective state (the backend's `effective_state`: EXPIRED once its approved interval has ended), or
+ *  the state a frozen snapshot recorded for it, with `until`, the end of that interval: "ended" once it has passed. */
 export function ExceptionBadge({ state, until }: { state: string; until?: string }) {
-  return <StatusPill tone="exception" title={`Exception ${state}`} label={`Exception ${codeLabel(state).toLowerCase()}${until ? " · until " + until.slice(0, 10) : ""}`} />;
+  const end = until && ` · ${new Date(until).getTime() <= Date.now() ? "ended" : "until"} ${until.slice(0, 10)}`;
+  return <StatusPill tone="exception" title={`Exception ${state}`} label={`Exception ${codeLabel(state).toLowerCase()}${end || ""}`} />;
 }
 
 /* Content coverage mode (ZA-GLS-001 coverage_mode; meanings from the backend dictionary). Binding applicability needs

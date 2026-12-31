@@ -63,7 +63,7 @@ from .auth import INTERACTIVE_TYPES, start_session, tenant_signin_allowed, tenan
 from .db import capability, get_db, set_tenant_scope
 from .engines.locks import xact_lock
 from .models import ACCOUNT_ACTIVE, Actor, AuthFederationFlow, AuthIdentity, AuthRegistration
-from .platform import audit, ensure_utc, sha256_hex
+from .platform import audit, emit, ensure_utc, sha256_hex
 from .registration import (_plain, _retire_tokens, app_url, links_safe, onboarding_handoff, self_registration_enabled,
                            token_hash)
 
@@ -397,12 +397,23 @@ def link_identity(db: Session, actor: Actor, ticket: str) -> None:
     if db.execute(select(AuthIdentity.identity_id).where(AuthIdentity.issuer == flow.identity_issuer,
                                                          AuthIdentity.subject == flow.identity_subject)).first():
         raise invalid
-    db.add(AuthIdentity(actor_id=actor.actor_id, provider=flow.provider, issuer=flow.identity_issuer,
-                        subject=flow.identity_subject, email_at_link=flow.identity_email, created_at=now,
-                        last_used_at=now))
+    identity = AuthIdentity(actor_id=actor.actor_id, provider=flow.provider, issuer=flow.identity_issuer,
+                            subject=flow.identity_subject, email_at_link=flow.identity_email, created_at=now,
+                            last_used_at=now)
+    db.add(identity)
     flow.linked_at = now
     audit(db, action="auth.identity_linked", object_type="Actor", object_id=actor.actor_id, actor=actor,
           tenant_id=actor.tenant_id, new=flow.provider, reason="Connected after the account's password was verified")
+    record_identity_linked(db, identity, actor)
+
+
+def record_identity_linked(db: Session, identity: AuthIdentity, actor: Actor) -> None:
+    """ZA-EVT-001 §18 ``identity.linked``: the account and our own reference to the identity. The provider's issuer and
+    subject, and the email it was linked under, stay in the identity row (ZA-EVT-001 §03 "Actor privacy minimization")."""
+    db.flush()
+    emit(db, event_type="identity.linked", aggregate_type="Principal", aggregate_id=actor.actor_id,
+         tenant_id=actor.tenant_id, actor={"actor_id": actor.actor_id, "actor_type": actor.actor_type},
+         payload={"identity_id": identity.identity_id, "provider": identity.provider})
 
 
 # ---------------------------------------------------------------- endpoints

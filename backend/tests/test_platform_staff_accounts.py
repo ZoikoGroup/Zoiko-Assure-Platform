@@ -309,12 +309,12 @@ def test_suspension_and_sign_in_serialise_on_the_organisation(client, root, monk
     held, release, state = threading.Event(), threading.Event(), {}
     real = auth.set_principal
 
-    def hold(db, tenant_id, actor_id, session_id=None):  # the sign-in holds the organisation row FOR SHARE by now
+    def hold(db, tenant_id, actor_id, session_id=None, actor_type=None):  # the sign-in holds the organisation row FOR SHARE by now
         if actor_id == b["id"] and not held.is_set():
             state["pid"] = db.execute(text("SELECT pg_backend_pid()")).scalar()
             held.set()
             assert release.wait(60)
-        return real(db, tenant_id, actor_id, session_id)
+        return real(db, tenant_id, actor_id, session_id, actor_type)
     monkeypatch.setattr(auth, "set_principal", hold)
     body = {"status": "SUSPENDED", "reason": "Contract paused"}
     confirmed = {**root["headers"], "X-Step-Up": proof(client, root, "organisation.status", org["tenant_id"], json=body)}
@@ -368,10 +368,10 @@ def test_a_step_up_and_a_deactivation_of_the_same_account_serialise(client, root
     if first == "step-up":  # held with its new session written, the old one revoked, neither committed
         real_set = step_up.set_principal
 
-        def held_step_up(db, tenant_id, actor_id, session_id=None):
+        def held_step_up(db, tenant_id, actor_id, session_id=None, actor_type=None):
             if actor_id == b["id"] and not held.is_set():
                 hold(db)
-            return real_set(db, tenant_id, actor_id, session_id)
+            return real_set(db, tenant_id, actor_id, session_id, actor_type)
         monkeypatch.setattr(step_up, "set_principal", held_step_up)
         first_t, second_t = t_step, t_deact
     else:  # held with the account deactivated and its sessions revoked, not committed

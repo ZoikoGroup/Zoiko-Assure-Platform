@@ -103,6 +103,22 @@ def _evidence(t: dict, valid_until: datetime, *events: str) -> str:
         return art.evidence_id
 
 
+def _checked(client, t: dict, evidence_id: str, *results: str) -> str:
+    """The item after integrity checks with these results in order: FAILED is found on an altered stored object."""
+    from app.db import AdminSession
+    from app.models import EvidenceArtifact
+    from app.engines.evidence import OBJECT_DIR
+    with AdminSession() as db:
+        path = OBJECT_DIR / f"{db.get(EvidenceArtifact, evidence_id).object_key}.bin"
+    stored = path.read_bytes()
+    for result in results:
+        path.write_bytes(b"altered" if result == "FAILED" else stored)
+        r = client.post(f"/api/evidence/{evidence_id}/verify", headers=H(t["cco"]))
+        assert r.status_code == 200 and r.json()["result"] == result, r.text
+    path.write_bytes(stored)
+    return evidence_id
+
+
 _variant = iter(range(10 ** 6))
 
 
@@ -345,6 +361,11 @@ def test_evidence_gaps_are_missing_stale_and_invalid_current_evidence_without_su
     reinvalidated = _evidence(t, past, "SUPERSEDED", "INVALIDATED")  # the recorded lifecycle is INVALIDATED
     # The strongest ending stands in either order (engines/evidence.py): superseding never lifts an invalidation.
     still_invalid = _evidence(t, past, "INVALIDATED", "SUPERSEDED")
+    # An item whose latest integrity check failed is INVALID too (STA §14), before STALE; one found intact since is not.
+    damaged = _checked(client, t, _evidence(t, later), "VERIFIED", "FAILED")
+    damaged_stale = _checked(client, t, _evidence(t, past), "FAILED")
+    _checked(client, t, _evidence(t, later), "FAILED", "VERIFIED")
+    _checked(client, t, _evidence(t, later, "SUPERSEDED"), "FAILED")  # superseded: excluded all the same
     missing = _control(t)                                  # latest valid evaluation records MISSING_EVIDENCE
     _evaluation(t, missing, _policy(t, missing), "NOT_EVALUATED", NOW - DAY, reasons=["MISSING_EVIDENCE", "TEST_NOT_RUN"])
     stale_only = _control(t)                               # needs action, but its evidence is not missing
@@ -352,13 +373,13 @@ def test_evidence_gaps_are_missing_stale_and_invalid_current_evidence_without_su
     retired = _control(t, valid_to=NOW - 5 * DAY)          # not in force: not counted
     _evaluation(t, retired, _policy(t, retired), "FAILING", NOW - 6 * DAY, reasons=["MISSING_EVIDENCE"])
     e = _summary(client, t["cco"])["evidence"]
-    assert (e["missing"], e["stale"], e["invalid"], e["superseded_excluded"]) == (1, 1, 4, 2)
-    assert e["gaps"] == 6 == e["missing"] + e["stale"] + e["invalid"]
+    assert (e["missing"], e["stale"], e["invalid"], e["superseded_excluded"]) == (1, 1, 6, 3)
+    assert e["gaps"] == 8 == e["missing"] + e["stale"] + e["invalid"]
     assert "superseded" in e["rule"].lower()
     # The stale and invalid figures are the Evidence screen's own rows: condition STALE or INVALID, not superseded.
     rows = client.get("/api/evidence", headers=H(t["cco"])).json()
     shown = {r["evidence_id"] for r in rows if r["condition"] in ("STALE", "INVALID") and r["lifecycle"] != "SUPERSEDED"}
-    assert shown == {stale, invalid, invalid_stale, reinvalidated, still_invalid}
+    assert shown == {stale, invalid, invalid_stale, reinvalidated, still_invalid, damaged, damaged_stale}
 
 
 # ------------------------------------------------------------------------------------------------ 2. obligations due

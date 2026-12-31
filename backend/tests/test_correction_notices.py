@@ -251,7 +251,7 @@ def test_a_correction_is_a_new_signed_release_and_the_corrected_release_is_untou
         [ev] = db.execute(select(OutboxEvent).where(OutboxEvent.event_type == "content_release.corrected",
                                                     OutboxEvent.aggregate_id == r2["content_release_id"])).scalars().all()
         assert ev.tenant_id is None and ev.record_seq == r2["cell_received_seq"]
-        assert ev.payload == {"content_release_id": r2["content_release_id"], "manifest_hash": r2["manifest_hash"],
+        assert ev.data == {"content_release_id": r2["content_release_id"], "manifest_hash": r2["manifest_hash"],
                               "rule_version_ids": [rv2["rule_version_id"]],
                               "requirement_version_ids": [S["rv"]["requirement_version_id"]],
                               "valid_from": "2025-01-01", "valid_to": None,

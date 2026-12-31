@@ -138,5 +138,5 @@ def record_test_run(db, *, tenant_id: str, actor, body: dict, idempotency_key: s
                   f"{run.source_system}; window [{run.window_from}, {run.window_to})"
                   + (f"; external status {run.external_status}" if run.external_status else "")))
     emit(db, event_type="test.run_recorded", aggregate_type="TestRun", aggregate_id=run.test_run_id, tenant_id=tenant_id,
-         record_seq=seq, payload={"result": run.result, "external_status": run.external_status, "test": td.name})
+         entity_id=ci.entity_id, record_seq=seq, payload={"result": run.result, "test_definition_id": td.test_definition_id})
     return run, False

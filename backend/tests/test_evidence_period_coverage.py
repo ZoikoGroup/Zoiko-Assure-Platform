@@ -107,7 +107,7 @@ def test_the_earlier_evaluator_still_answers_as_it_did(client, org):  # noqa: F8
     from app.engines import assurance as asr
     from app.models import ControlImplementation
     from app.platform import current_watermark
-    [old] = codes.EARLIER_ROLLUP_ENGINES.values()
+    old = codes.CONTROL_EVAL_1_0
     ci, (td,) = _control(client, _subject())
     _run(client, td, "PASS", evidence=[_covering(client, AUG, SEP)])
     with AdminSession() as db:

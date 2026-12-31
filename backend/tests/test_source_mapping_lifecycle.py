@@ -27,7 +27,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text, update
 
-from conftest import H
+from conftest import H, store_refused_draft
 from test_authorization import db_fingerprint
 from test_source_mapping_inheritance import VECTORS, pred, table
 
@@ -130,11 +130,13 @@ CATEGORIES = {
 }
 
 
-def _create(client, tag, *, ast_=None, records=None, decision_table=None) -> str:
+def _create(client, tag, *, ast_=None, records=None, decision_table=None, refused=False) -> str:
     body = {"obligation_definition_id": S["odef"], "golden_vectors": VECTORS, "valid_from": "2025-01-01",
             "change_class": "EXECUTABLE_OUTCOME", "source_mappings": records if records is not None else [rec(tag)]}
     body |= {"authoring_mode": "DECISION_TABLE", "decision_table": decision_table} if decision_table is not None else \
         {"authoring_mode": "AST", "ast": ast_ if ast_ is not None else ast(tag)}
+    if refused:  # not saved any more (a value of the wrong type); stored as before
+        return store_refused_draft(client, body, AUTHOR)
     r = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
     assert r.status_code == 200, r.text
     return r.json()["draft_id"]
@@ -191,7 +193,7 @@ def test_static_validation_resolves_mappings_at_validate_and_submit_review(clien
     structured 409 and writes only VALIDATION_FAILED and the report: no review, approval, audit, event or sequence."""
     make_ast, make_records, code, mapping = CATEGORIES[category]
     tag = f"v{next(_n)}"
-    did = _create(client, tag, ast_=make_ast(tag), records=make_records(tag))
+    did = _create(client, tag, ast_=make_ast(tag), records=make_records(tag), refused=category == "malformed_reference")
     before = _counts()
     rep = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR))
     assert rep.status_code == 200 and rep.json()["ok"] is False

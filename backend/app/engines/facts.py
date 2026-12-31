@@ -13,7 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..models import FactAssertion, FactConflict, FactDefinition, Subject, new_id
-from ..platform import emit, ensure_utc, next_record_seq, to_dict
+from ..platform import caused_by, digest, emit, ensure_utc, next_record_seq, to_dict
 from . import rules
 
 FAR_FUTURE = None  # open upper bound represented as NULL (no sentinel dates, TIM-REQ-002)
@@ -171,6 +171,25 @@ def assertion_value(a: FactAssertion):
     return a.value_text
 
 
+def frozen_values(db: Session, *, tenant_id: str, fact_inputs: list[dict], definition_ids: dict[str, str]) -> dict | None:
+    """The value of each fact revision a recorded evaluation used (its EvaluationInputBundle's fact_inputs), by fact key,
+    read by its exact ID and never resolved again. None unless every one is this organisation's, is of that fact, and
+    still holds the value and the provenance it was frozen with. For the evaluator only, never for a response."""
+    rows = {a.revision_id: a for a in db.execute(select(FactAssertion).where(
+        FactAssertion.tenant_id == tenant_id,
+        FactAssertion.revision_id.in_([i["fact_assertion_revision_id"] for i in fact_inputs]))).scalars()}
+    values = {}
+    for i in fact_inputs:
+        a = rows.get(i["fact_assertion_revision_id"])
+        if (a is None or a.fact_definition_id != definition_ids[i["fact_definition"]]
+                or a.provenance_class != i["provenance_class"]):
+            return None
+        values[i["fact_definition"]] = value = assertion_value(a)
+        if digest({"v": value}) != i["typed_value_hash"]:
+            return None
+    return values
+
+
 def overlapping_current_revisions(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefinition,
                                   valid_from: datetime, valid_to: datetime | None, known_seq: int) -> list[FactAssertion]:
     """The revisions of `fd` held by `subject` that were current knowledge at record sequence `known_seq` (visible_at:
@@ -213,8 +232,9 @@ def _replaces(cur: FactAssertion, provenance_class: str, source_ref: str | None,
 def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefinition, value,
                 valid_from: datetime, valid_to: datetime | None, provenance_class: str,
                 source_ref: str | None, actor_id: str, change_kind: str = "CREATE",
-                reason: str | None = None) -> list[FactAssertion]:
-    """Record a fact revision with deterministic interval carving (TIM-REQ-007/008)."""
+                reason: str | None = None, event_id: str | None = None) -> list[FactAssertion]:
+    """Record a fact revision with deterministic interval carving (TIM-REQ-007/008). ``event_id``: the ID its fact.changed
+    event gets, for a caller that records what the change leads to."""
     if change_kind not in {"CREATE", "PROSPECTIVE_CHANGE", "CORRECTION", "RETROACTIVE_CORRECTION",
                            "WITHDRAWAL", "LATE_ARRIVAL"}:
         raise HTTPException(422, "Invalid change_kind")
@@ -265,16 +285,46 @@ def assert_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefini
             if set(corrected_ids) & set(conflict.candidate_revision_ids or []):
                 conflict.status = "RESOLVED"
     db.flush()
-    emit(db, event_type="fact.changed", aggregate_type="FactAssertion", aggregate_id=lineage, tenant_id=tenant_id,
-         entity_id=subject.entity_id, record_seq=seq,
-         payload={"fact_definition": fd.key, "subject_id": subject.subject_id, "change_kind": change_kind,
-                  "closed_revisions": corrected_ids, "new_revisions": [c.revision_id for c in created],
-                  "valid_range": [valid_from, valid_to]})
-    if change_kind in ("RETROACTIVE_CORRECTION", "CORRECTION", "LATE_ARRIVAL"):
-        emit(db, event_type="temporal.retroactive_change_detected", aggregate_type="FactAssertion",
-             aggregate_id=lineage, tenant_id=tenant_id, record_seq=seq,
-             payload={"affected_valid_period": [valid_from, valid_to], "object_classes": ["ApplicabilityEvaluation"]})
+    changed = emit(db, event_type="fact.changed", aggregate_type="FactAssertion", aggregate_id=lineage,
+                   event_id=event_id, tenant_id=tenant_id, entity_id=subject.entity_id, record_seq=seq,
+                   payload={"fact_definition": fd.key, "subject_id": subject.subject_id, "change_kind": change_kind,
+                            "closed_revisions": corrected_ids, "new_revisions": [c.revision_id for c in created],
+                            "valid_range": [valid_from, valid_to]})
+    with caused_by(db, changed.event_id):
+        if corrected_ids and "CORRECTION" in change_kind:
+            # ZA-EVT-001 §19 "Governed correction recorded with affected valid interval"; ZA-TIM-001 §17 minimum payload:
+            # the corrected and the new revisions, the affected valid range and the correction class.
+            emit(db, event_type="temporal.correction_recorded", aggregate_type="FactAssertion", aggregate_id=lineage,
+                 tenant_id=tenant_id, entity_id=subject.entity_id, record_seq=seq,
+                 payload={"correction_class": change_kind, "corrected_revision_ids": corrected_ids,
+                          "new_revision_ids": [c.revision_id for c in created],
+                          "affected_valid_period": [valid_from, valid_to]})
+        if change_kind in ("RETROACTIVE_CORRECTION", "CORRECTION", "LATE_ARRIVAL"):
+            emit(db, event_type="temporal.retroactive_change_detected", aggregate_type="FactAssertion",
+                 aggregate_id=lineage, tenant_id=tenant_id, entity_id=subject.entity_id, record_seq=seq,
+                 payload={"affected_valid_period": [valid_from, valid_to], "object_classes": ["ApplicabilityEvaluation"]})
     return created
+
+
+_SLICE_OF = "Surviving slice of "
+
+
+def _asserted_at(db: Session, a: FactAssertion) -> datetime | None:
+    """When the value was recorded by whoever asserted it, from which it ages (FactDefinition.expiry_days). A slice that
+    survived a write about other days (SPLIT) repeats a value nobody asserted again: its own recorded_at is the time of
+    that write and is never backdated (ZA-TIM-001 §02), so the revisions it was cut from are followed back. None where
+    they are not on record."""
+    while a is not None and a.change_kind == "SPLIT":
+        cut_from = db.get(FactAssertion, (a.change_reason or "").removeprefix(_SLICE_OF))
+        a = cut_from if cut_from is not None and cut_from.tenant_id == a.tenant_id \
+            and cut_from.record_from_seq < a.record_from_seq else None
+    return ensure_utc(a.recorded_at) if a is not None else None
+
+
+def recorded_at_of_slice(db: Session, a: FactAssertion) -> datetime | None:
+    """The age rule evaluations were recorded under before _asserted_at: a surviving slice aged from the write that cut
+    it. Kept only to verify such a record against its own look-up (applicability.replay). Nothing new is resolved by it."""
+    return ensure_utc(a.recorded_at)
 
 
 def _clone(cur: FactAssertion, vf, vt, seq, batch, now, kind, actor_id) -> FactAssertion:
@@ -285,7 +335,7 @@ def _clone(cur: FactAssertion, vf, vt, seq, batch, now, kind, actor_id) -> FactA
         value_date=cur.value_date, value_set=cur.value_set, provenance_class=cur.provenance_class,
         source_ref=cur.source_ref, semantic_origin=cur.semantic_origin, valid_from=vf, valid_to=vt,
         recorded_at=now, record_from_seq=seq, record_batch_id=batch, change_kind=kind,
-        change_reason=f"Surviving slice of {cur.revision_id}", actor_id=actor_id)
+        change_reason=f"{_SLICE_OF}{cur.revision_id}", actor_id=actor_id)
 
 
 def visible_at(stmt, model, known_seq: int):
@@ -309,8 +359,9 @@ def fact_subject_for(db: Session, subject: Subject, fd: FactDefinition) -> Subje
 
 
 def resolve_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefinition,
-                 effective_at: datetime, known_seq: int, create_conflicts: bool = True) -> dict:
-    """Deterministic fact resolution algorithm (ZA-APP-001 §4, steps 1-7)."""
+                 effective_at: datetime, known_seq: int, create_conflicts: bool = True, ages_from=None) -> dict:
+    """Deterministic fact resolution algorithm (ZA-APP-001 §4, steps 1-7). ``ages_from``: the rule for when a value
+    starts to age, only for the verification of a recorded evaluation (applicability.replay); default _asserted_at."""
     effective_at = ensure_utc(effective_at)
     holder = fact_subject_for(db, subject, fd)
     if holder is None:
@@ -330,9 +381,11 @@ def resolve_fact(db: Session, *, tenant_id: str, subject: Subject, fd: FactDefin
         if c.provenance_class == "P5_INFERRED_AI" or c.provenance_class not in allowed:
             rejected.append({"revision_id": c.revision_id, "reason": "LOW_PROVENANCE", "provenance": c.provenance_class})
             continue
-        if fd.expiry_days and ensure_utc(c.recorded_at) + timedelta(days=fd.expiry_days) < effective_at:
-            rejected.append({"revision_id": c.revision_id, "reason": "FACT_EXPIRED"})
-            continue
+        if fd.expiry_days:
+            asserted_at = (ages_from or _asserted_at)(db, c)
+            if asserted_at is None or asserted_at + timedelta(days=fd.expiry_days) < effective_at:
+                rejected.append({"revision_id": c.revision_id, "reason": "FACT_EXPIRED"})
+                continue
         admissible.append(c)
     if not admissible:
         reason = rejected[0]["reason"] if rejected else "MISSING_REQUIRED_FACT"

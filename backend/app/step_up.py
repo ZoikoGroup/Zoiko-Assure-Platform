@@ -79,6 +79,7 @@ from .auth import issue_token
 from .db import capability, set_principal
 from .engines.locks import xact_lock
 from .enrolment import RECOVERY, RECOVERY_REQUEST_HOURS, EnrolmentError, display, issue_code, take_code
+from .iam import record_sessions_revoked
 from .models import (Actor, AuthCredential, AuthEnrolmentCode, AuthRecoveryRequest, AuthSession, AuthWebauthnChallenge,
                      AuthWebauthnCredential)
 from .platform import audit, ensure_utc, lock_record_seq, utc_instants
@@ -249,16 +250,19 @@ def _authorisation(ctx: Ctx, sid: str, purpose: str, keys: list[AuthWebauthnCred
 
 
 def _end_other_sessions(ctx: Ctx, sid: str, now: datetime) -> int:
-    """End the caller's sessions other than `sid`; returns how many. The caller has locked its challenge, code and keys.
-    The record sequence comes before any session (app/platform.py lock_record_seq): a write in flight on one of those
-    sessions may hold it and need its session to commit."""
+    """End the caller's sessions other than `sid`, each announced as session.revoked in this transaction; returns how
+    many. The caller has locked its challenge, code and keys. The record sequence comes before any session
+    (app/platform.py lock_record_seq): a write in flight on one of those sessions may hold it and need its session to
+    commit."""
     lock_record_seq(ctx.db)
-    n = 0
+    ended = []
     for s in ctx.db.execute(select(AuthSession).where(AuthSession.actor_id == ctx.actor.actor_id,
                                                       AuthSession.revoked_at.is_(None),
                                                       AuthSession.session_id != sid)).scalars():
-        s.revoked_at, n = now, n + 1
-    return n
+        s.revoked_at = now
+        ended.append((s.session_id, s.actor_id))
+    record_sessions_revoked(ctx.db, ended, None)
+    return len(ended)
 
 
 def _status(ctx: Ctx) -> dict:
@@ -464,9 +468,10 @@ def step_up(body: AssertionIn, request: Request, response: Response, ctx: Ctx = 
         db.add(new)
         old.revoked_at = now
         db.flush()
-        set_principal(db, None, ctx.actor.actor_id, new.session_id)  # commit-time revalidation checks the new session
+        set_principal(db, None, ctx.actor.actor_id, new.session_id, ctx.actor.actor_type)  # checked again at commit
         audit(db, action="auth.step_up", object_type="Actor", object_id=ctx.actor.actor_id, actor=ctx.actor,
               tenant_id=None, new="WEBAUTHN", reason=f"credential {key.id}; session {sid} replaced by {new.session_id}")
+        record_sessions_revoked(db, [(sid, ctx.actor.actor_id)], None)
         db.commit()
     response.headers["Cache-Control"] = "no-store"
     return utc_instants({"token": token, "expires_at": new.expires_at, "step_up_at": now,

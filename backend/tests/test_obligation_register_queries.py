@@ -160,9 +160,12 @@ class _World:
         return next_record_seq(self.db)
 
     def tenant(self):
-        from app.models import Tenant
+        from app.db import CELL_ID
+        from app.models import LegalEntity, Tenant
         t = self._id("t")
         self.db.add(Tenant(tenant_id=t, legal_name=f"{t} Group", contracting_region="EU"))
+        self.db.flush()
+        self.db.add(LegalEntity(entity_id=f"{t}-e", tenant_id=t, legal_name=f"{t} Ltd", country="DE", home_cell_id=CELL_ID))
         self.db.flush()
         return t
 

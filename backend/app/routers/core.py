@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, text, tuple_
 
-from .. import codes, pagination
+from .. import codes, events, pagination
 from ..db import CELL_ID
 from ..models import (ACCOUNT_ACTIVE, Actor, AuditEvent, Cell, LegalEntity, OutboxEvent, RoleAssignment, Subject, Tenant)
 from ..pagination import IncludeTotal, PageCursor, PageLimit
@@ -162,7 +162,10 @@ def outbox(limit: int = Query(100, ge=1, le=AUDIT_PAGE_MAX),
     exact filter."""
     # The caller's organisation only. Cell-wide platform events (tenant_id NULL), including SECURITY_CRITICAL ones such
     # as security.content_signature_failed, are not customer-visible (ZA-EVT-001 §19); RLS enforces the same (0005).
-    q = select(OutboxEvent).where(OutboxEvent.tenant_id == ctx.tenant)
+    # Nor are the organisation's own SECURITY_RESTRICTED and SECURITY_CRITICAL events (§04 visibility): every
+    # role reads this list, and "only specifically approved event types are exposed to customer administrators" (§23).
+    q = select(OutboxEvent).where(OutboxEvent.tenant_id == ctx.tenant,
+                                  OutboxEvent.event_type.not_in(sorted(events.security_types())))
     if event_type:
         q = q.where(OutboxEvent.event_type == event_type)
     out = pagination.newest_first(ctx.db, q, OutboxEvent.record_seq, OutboxEvent.event_id, limit=limit, cursor=cursor,
@@ -260,13 +263,22 @@ def subjects(subject_type: str | None = None, limit: PageLimit = None, cursor: P
                      total=pg.count(base) if include_total else None)
 
 
+def _no_nul(value: str) -> str:
+    if "\x00" in value:  # PostgreSQL cannot hold or look up one: without this, a database error (500)
+        raise ValueError("must not contain a NUL character")
+    return value
+
+
+NoNul = Annotated[str, AfterValidator(_no_nul)]
+
+
 class SubjectIn(BaseModel):
     # API-REQ-014: unknown fields are refused. API-REQ-033: field lengths are the column sizes.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    entity_id: str = Field(min_length=1, max_length=36)
+    entity_id: NoNul = Field(min_length=1, max_length=36)
     subject_type: str = Field(min_length=1, max_length=40)
-    display_name: str = Field(min_length=2, max_length=200)
-    parent_subject_id: str | None = Field(default=None, max_length=36)
+    display_name: NoNul = Field(min_length=2, max_length=200)
+    parent_subject_id: NoNul | None = Field(default=None, max_length=36)
 
 
 SUBJECT_TYPES = {"BUSINESS_UNIT", "REGULATED_ACTIVITY", "PRODUCT_SERVICE", "ENVIRONMENT", "AI_ASSET", "CONTRACT_THIRD_PARTY"}
@@ -277,7 +289,9 @@ def create_subject(body: SubjectIn, ctx: Ctx = Depends(authorize("manage_facts")
     if body.subject_type not in SUBJECT_TYPES:
         raise HTTPException(422, f"subject_type must be one of {sorted(SUBJECT_TYPES)}")
     ent = ctx.scoped(ctx.db.get(LegalEntity, body.entity_id), "entity")
-    if body.parent_subject_id:  # a client-supplied parent must be one of this organisation's subjects
+    # A client-supplied parent must be one of this organisation's subjects, and of the unit's own legal entity: the model
+    # refuses any other placement when it is written (models.UnitPlacementError, 422).
+    if body.parent_subject_id:
         ctx.scoped(ctx.db.get(Subject, body.parent_subject_id), "parent subject")
     s = Subject(tenant_id=ctx.tenant, entity_id=ent.entity_id, subject_type=body.subject_type,
                 display_name=body.display_name, parent_subject_id=body.parent_subject_id or ent.subject_id)

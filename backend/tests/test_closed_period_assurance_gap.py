@@ -7,7 +7,7 @@ which the duty applied) and a re-adoption brought back only the second interval.
 the fix ("Preserve historical assurance results when obligations close. Ensure closed obligations do not hide previous
 assurance evidence"), as the CTO's recommendation D8 did ("PRESERVE PRIOR APPLICABLE SEGMENTS"). DEC-24's owners
 (Applicability owner, Data Architect) have not confirmed it; STA-REQ-032 asks for an ADR for the engine change
-(codes.ROLLUP_ENGINE_VERSION rollup-1.1).
+(codes.ROLLUP_1_1).
 
 What holds now (engines/assurance.applicable_ranges):
   * a closure ends the duty at the closing date; the interval before it is assessed as before;
@@ -417,7 +417,7 @@ def test_a_snapshot_of_the_earlier_engine_is_reproduced_by_its_own_rules(world):
     from app.db import AdminSession
     from app.engines import assurance as asr
     from app.models import AssuranceSnapshot
-    [old] = codes.EARLIER_ROLLUP_ENGINES
+    old = codes.ROLLUP_1_0
     x = _adopted()
     frm, to = x["start"] + timedelta(days=1), NOW() + timedelta(days=1)
     _close(x)

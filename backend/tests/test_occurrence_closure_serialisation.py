@@ -405,17 +405,17 @@ def test_a_closure_that_arrives_during_scheduling_waits_and_then_closes_after_it
     assert (r["schedule"].status_code, r["close"].status_code) == (200, 200), (r["schedule"].text, r["close"].text)
     after, since = r["after"], r["since"]
     occ_seq = r["schedule"].json()["record_seq"]
-    # Exactly the result of scheduling, then closing: the occurrence and its records first (the outbox event takes the
-    # next sequence, as it always has), then the closure at the following one. Ending occurrences scheduled before a
-    # closure is an open decision (DOM §6.3); the closure here does what it does after any committed occurrence.
+    # Exactly the result of scheduling, then closing: the occurrence with its records and its event first, under one
+    # record sequence (ZA-EVT-001 §02 recordseq), then the closure at the following one. Ending occurrences scheduled
+    # before a closure is an open decision (DOM §6.3); the closure here does what it does after any committed occurrence.
     assert occ_seq == since + 1
     assert after["occurrences"] == [(r["closing_at"] + timedelta(days=30), occ_seq)]
     assert after["occurrence_events"] == [("SCHEDULED", occ_seq)]
     [(adopted, _, _, closed_at), (closed, valid_to, close_seq, current)] = after["revisions"]
     assert (adopted, closed, closed_at, current, valid_to) == ("ADOPTED", "CLOSED", close_seq, None, r["closing_at"])
-    assert close_seq == occ_seq + 2 == after["record_seq"]
+    assert close_seq == occ_seq + 1 == after["record_seq"]
     assert after["audit"] == [("occurrence.schedule", occ_seq), ("determination.attest", close_seq)]
-    assert ("obligation.occurrence_scheduled", occ_seq + 1) in after["outbox"]
+    assert ("obligation.occurrence_scheduled", occ_seq) in after["outbox"]
     assert {s for e, s in after["outbox"] if e != "obligation.occurrence_scheduled"} == {close_seq}
 
 
@@ -516,10 +516,10 @@ def test_scheduling_on_an_open_obligation_is_recorded_as_before(client, world):
         x["lineage"], TA, due, None)
     after = _records(x, since)
     seq = o["record_seq"]
-    assert seq == since + 1 and after["record_seq"] == since + 2  # the occurrence, then its outbox event
+    assert seq == since + 1 == after["record_seq"]  # one transition, one record sequence (ZA-EVT-001 §02 recordseq)
     assert after["occurrences"] == [(due, seq)] and after["occurrence_events"] == [("SCHEDULED", seq)]
     assert after["audit"] == [("occurrence.schedule", seq)]
-    assert after["outbox"] == [("obligation.occurrence_scheduled", seq + 1)]
+    assert after["outbox"] == [("obligation.occurrence_scheduled", seq)]
     assert [rev[0] for rev in after["revisions"]] == ["ADOPTED"]
 
 

@@ -291,6 +291,27 @@ class _Change:
         self.post(f"/evidence/{self.x.item.id}/supersede", {"reason": "probe", "successor_evidence_id": new.id})
         return False  # superseded evidence still proves what it proved (engines/assurance.py _evidence_admissible)
 
+    def evidence_checked(self):
+        assert self.post(f"/evidence/{self.x.item.id}/verify", {})["result"] == "VERIFIED"
+        return False
+
+    def evidence_found_damaged(self):
+        self.x.item.path.write_bytes(b"altered")
+        assert self.post(f"/evidence/{self.x.item.id}/verify", {})["result"] == "FAILED"
+        return True
+
+    def evidence_damaged_and_restored(self):
+        intact = self.x.item.path.read_bytes()
+        self.evidence_found_damaged()
+        self.x.item.path.write_bytes(intact)
+        return self.evidence_checked()
+
+    def other_evidence_found_damaged(self):
+        other = captured(self.client, self.o)
+        other.path.write_bytes(b"altered")
+        assert self.post(f"/evidence/{other.id}/verify", {})["result"] == "FAILED"
+        return False
+
     def evidence_disputed(self):
         self.post("/evidence-conflicts", {"member_evidence_ids": [self.x.item.id], "description": "probe"})
         return True
@@ -507,8 +528,11 @@ def test_state_changed_compares_results_of_one_period_that_state_current_knowled
     with AdminSession() as db:
         events = db.execute(select(OutboxEvent).where(OutboxEvent.tenant_id == o.tenant,
                                                       OutboxEvent.event_type == "assurance.state_changed")).scalars().all()
-        assert [(e.aggregate_id, e.payload) for e in events] == [
-            (failing["snapshot_id"], {"prior_snapshot": proven["snapshot_id"], "old": "PROVEN", "new": "FAILING"})]
-        created = db.execute(select(OutboxEvent.aggregate_id).where(
-            OutboxEvent.tenant_id == o.tenant, OutboxEvent.event_type == "assurance.snapshot_created")).scalars().all()
+        created = {e.aggregate_id: e.data["period"] for e in db.execute(select(OutboxEvent).where(
+            OutboxEvent.tenant_id == o.tenant, OutboxEvent.event_type == "assurance.snapshot_created")).scalars()}
+        assert [(e.aggregate_id, e.data) for e in events] == [(failing["snapshot_id"], {  # ZA-EVT-001 §30
+            "obligation_lineage_id": failing["obligation_lineage_id"], "period": created[failing["snapshot_id"]],
+            "prior_snapshot_id": proven["snapshot_id"], "new_snapshot_id": failing["snapshot_id"], "prior_state": "PROVEN",
+            "new_state": "FAILING", "rollup_engine_version": failing["rollup_engine_version"],
+            "reason_codes": failing["reason_codes"], "dependency_digest": failing["dependency_digest"]})]
         assert len(created) == 5  # every snapshot is still announced, look-backs included

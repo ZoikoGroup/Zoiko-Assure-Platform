@@ -71,6 +71,18 @@ SIGNATURES = {
     "DATE_ON_OR_AFTER": 2, "DATE_BEFORE": 2, "SET_SIZE_GTE": 2,
 }
 PROHIBITED_KEYS = {"script", "code", "regex", "http", "sql", "function", "lambda", "now", "model", "prompt"}
+# The fields each node type of RuleSchemaVersion 1.0 has, besides its node_id, node_type and source_mappings (ZA-RUL-001
+# §04; §11 stage 1 "unknown node/operator/field rejected"; §16 "closed schema"): those the validator and the evaluator
+# read. Any other field was stored, hashed and signed but executed nothing, so a misspelled one, or a §04 name this
+# version does not implement ("left", "right", "expected_type"), changed the rule without an error.
+NODE_COMMON_FIELDS = frozenset({"node_id", "node_type", "source_mappings"})
+NODE_FIELDS = {
+    "ALL": frozenset({"children", "row_id"}), "ANY": frozenset({"children", "single_match", "decision_table"}),
+    "NOT": frozenset({"child"}),
+    "PREDICATE": frozenset({"operator", "args", "inherits_mapping", "compiler_generated"}),
+    "FACT_REF": frozenset({"fact"}), "CONST": frozenset({"type", "value"}), "SET_REF": frozenset({"set_version_id"}),
+    "CONTEXT_REF": frozenset({"key"}),
+}
 
 
 class RuleError(Exception):
@@ -189,6 +201,48 @@ def _issue(code, msg, node_id=None, severity="ERROR"):
     return {"code": code, "severity": severity, "node_id": node_id, "message": msg}
 
 
+def _field_issue(field: str, msg: str, node_id=None, code: str = "RUL_SCHEMA_INVALID") -> dict:
+    """An error in what the rule states, naming the field: one its node type does not have, or a value of the wrong JSON
+    type. A field that is absent is no such error (_issue): a draft may be incomplete (draft_schema_problems)."""
+    return {**_issue(code, msg, node_id), "field": field}
+
+
+def _value_issue(field: str, value: Any, msg: str, node_id, code: str = "RUL_SCHEMA_INVALID") -> dict:
+    """The error of a field's value: incomplete when the field is absent (or null), else an error in what it states."""
+    return _issue(code, msg, node_id) if value is None else _field_issue(field, msg, node_id, code)
+
+
+def _unknown_field_issues(n: dict, nid, nt: str) -> list[dict]:
+    """One RUL_SCHEMA_INVALID per field the node type does not have (NODE_FIELDS), sorted by name. A prohibited field and
+    table metadata on another node type have their own error (validate, _ast_table_issues), which says why."""
+    allowed = NODE_COMMON_FIELDS | NODE_FIELDS[nt]
+    reported = {k for k in ("single_match", "decision_table") if n.get(k) not in (None, False)}
+    return [_field_issue(str(k), f"{nt} node has unknown field {k!r}; {'an' if nt[0] == 'A' else 'a'} {nt} node has only "
+                                 f"{', '.join(sorted(allowed))}.", nid)
+            for k in sorted((k for k in n if k not in allowed), key=str)
+            if str(k).lower() not in PROHIBITED_KEYS and k not in reported]
+
+
+def unknown_field_problems(ast: Any) -> list[dict]:
+    """The unknown and prohibited fields of every node of a stored rule, in walk order: what a RuleVersion released before
+    these were refused may still carry (applicability.require_rule_schema)."""
+    out, stack = [], [ast]
+    while stack:
+        n = stack.pop()
+        if not isinstance(n, dict):
+            continue
+        nid, nt = n.get("node_id"), n.get("node_type")
+        out += [_prohibited_issue(k, nid) for k in n if str(k).lower() in PROHIBITED_KEYS]
+        if isinstance(nt, str) and nt in NODE_FIELDS:
+            out += _unknown_field_issues(n, nid, nt)
+        stack.extend(reversed(_executed_children(n)))
+    return out
+
+
+def _prohibited_issue(k, nid) -> dict:
+    return _field_issue(str(k), f"Prohibited construct '{k}'.", nid, "RUL_PROHIBITED_CONSTRUCT")
+
+
 def _limit_issue(limit: str, msg: str, node_id=None) -> dict:
     """A RUL_RESOURCE_LIMIT validation error naming the ZA-RUL-001 §11 limit it enforces (LIMITS key)."""
     return {**_issue("RUL_RESOURCE_LIMIT", msg, node_id), "limit": limit}
@@ -278,18 +332,28 @@ def decision_table_shape_problems(table: Any) -> list[dict]:
     (_unknown_key_problems), and every column states its operator and expected type (_implicit_column_problems).
     Reported as RUL_SCHEMA_INVALID, never raised."""
     if not isinstance(table, dict):
-        return [_issue("RUL_SCHEMA_INVALID", "decision_table must be an object.")]
+        return [_field_issue("decision_table", "decision_table must be an object.")]
     issues = []
     cols, rows = table.get("columns", []), table.get("rows", [])
     if not isinstance(cols, list) or not all(
             isinstance(c, dict) and isinstance(c.get("column_id"), str) and isinstance(c.get("fact"), str) for c in cols):
-        issues.append(_issue("RUL_SCHEMA_INVALID", "columns must be a list of objects with string column_id and fact."))
+        issues.append(_table_part_issue("columns", cols, ("column_id", "fact"),
+                                        "columns must be a list of objects with string column_id and fact."))
     if not isinstance(rows, list) or not all(
             isinstance(r, dict) and isinstance(r.get("row_id"), str) and isinstance(r.get("cells", {}), dict)
             for r in rows):
-        issues.append(_issue("RUL_SCHEMA_INVALID", "rows must be a list of objects with a string row_id and an object "
-                                                   "of cells."))
+        issues.append(_table_part_issue("rows", rows, ("row_id",), "rows must be a list of objects with a string row_id "
+                                                                   "and an object of cells."))
     return issues + _unknown_key_problems(table) + _implicit_column_problems(table)
+
+
+def _table_part_issue(field: str, part: Any, names: tuple, msg: str) -> dict:
+    """The error of a malformed ``columns`` / ``rows``: it names the field when a value has the wrong JSON type, and not
+    when an entry only lacks a name (or the row its cells) an author has yet to write."""
+    if isinstance(part, list) and all(isinstance(x, dict) and all(isinstance(x.get(k), (str, type(None))) for k in names)
+                                      and isinstance(x.get("cells"), (dict, type(None))) for x in part):
+        return _issue("RUL_SCHEMA_INVALID", msg)
+    return _field_issue(field, msg)
 
 
 def _implicit_column_problems(table: dict) -> list[dict]:
@@ -320,31 +384,31 @@ def _unknown_key_problems(table: dict) -> list[dict]:
     def only(allowed: frozenset) -> str:
         return ", ".join(sorted(allowed))
 
-    issues = [_issue("RUL_SCHEMA_INVALID", f"Decision table has unknown key {k!r}; a decision table has only "
-                                           f"{only(DECISION_TABLE_KEYS)}.") for k in unknown(table, DECISION_TABLE_KEYS)]
+    issues = [_field_issue(str(k), f"Decision table has unknown key {k!r}; a decision table has only "
+                                   f"{only(DECISION_TABLE_KEYS)}.") for k in unknown(table, DECISION_TABLE_KEYS)]
     cols, rows = table.get("columns"), table.get("rows")
     for col in cols if isinstance(cols, list) else ():
         if isinstance(col, dict):
-            issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table column {col.get('column_id')} has unknown key {k!r}; "
-                                                    f"a column has only {only(DECISION_TABLE_COLUMN_KEYS)}.")
+            issues += [_field_issue(str(k), f"Decision-table column {col.get('column_id')} has unknown key {k!r}; "
+                                            f"a column has only {only(DECISION_TABLE_COLUMN_KEYS)}.")
                        for k in unknown(col, DECISION_TABLE_COLUMN_KEYS)]
     for row in rows if isinstance(rows, list) else ():
         if not isinstance(row, dict):
             continue
         rid = row.get("row_id")
         node = f"row_{rid}"
-        issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} has unknown key {k!r}; a row has only "
-                                                f"{only(DECISION_TABLE_ROW_KEYS)}.", node)
+        issues += [_field_issue(str(k), f"Decision-table row {rid} has unknown key {k!r}; a row has only "
+                                        f"{only(DECISION_TABLE_ROW_KEYS)}.", node)
                    for k in unknown(row, DECISION_TABLE_ROW_KEYS)]
         if "row_result" in row and row["row_result"] != "MATCH":
-            issues.append(_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} has row_result {row['row_result']!r}; "
-                                                       "an applicability table defines MATCH only (ZA-RUL-001 §07).", node))
+            issues.append(_field_issue("row_result", f"Decision-table row {rid} has row_result {row['row_result']!r}; "
+                                                     "an applicability table defines MATCH only (ZA-RUL-001 §07).", node))
         cells = row.get("cells")
         for cid in sorted(cells, key=str) if isinstance(cells, dict) else ():
             v = cells[cid]
             if isinstance(v, dict) and "set_version_id" in v:  # compiled as a SET_REF; any other key was dropped
-                issues += [_issue("RUL_SCHEMA_INVALID", f"Decision-table row {rid} cell {cid} has unknown key {k!r}; a "
-                                                        "set-reference cell is {\"set_version_id\": ...} only.", node)
+                issues += [_field_issue(str(k), f"Decision-table row {rid} cell {cid} has unknown key {k!r}; a "
+                                                "set-reference cell is {\"set_version_id\": ...} only.", node)
                            for k in unknown(v, DECISION_TABLE_SET_REF_KEYS)]
     return issues
 
@@ -504,12 +568,12 @@ def _ast_table_issues(n: dict, nid, nt: str, table_rows: set) -> list[dict]:
     out = []
     flag = n.get("decision_table")
     if flag not in (None, False) and (flag is not True or nt != "ANY"):
-        out.append(_issue("RUL_SCHEMA_INVALID", f"decision_table must be a boolean and marks only an ANY node (the table "
-                                                f"root); found {flag!r} on {nt}.", nid))
+        out.append(_field_issue("decision_table", f"decision_table must be a boolean and marks only an ANY node (the "
+                                                  f"table root); found {flag!r} on {nt}.", nid))
     if "row_id" in n:
         rid = n["row_id"]
         if not (isinstance(rid, str) and rid.strip()):
-            out.append(_issue("RUL_SCHEMA_INVALID", f"row_id must be a non-empty string, not {rid!r}.", nid))
+            out.append(_field_issue("row_id", f"row_id must be a non-empty string, not {rid!r}.", nid))
         elif id(n) not in table_rows:
             out.append(_issue("RUL_SCHEMA_INVALID", f"Row {rid} is not a row of a decision table: a row_id marks an ALL "
                                                     "child of an ANY node with decision_table true.", nid))
@@ -610,7 +674,7 @@ def _mapping_refs(n: dict, nid, issues: list) -> list:
     if sm is None or sm == []:
         return []
     if not isinstance(sm, list) or not all(isinstance(r, str) and r.strip() for r in sm):
-        issues.append(_issue("RUL_SCHEMA_INVALID", "source_mappings must be a list of source mapping IDs.", nid))
+        issues.append(_field_issue("source_mappings", "source_mappings must be a list of source mapping IDs.", nid))
         return []
     return sm
 
@@ -624,36 +688,35 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
     set_refs: set[str] = set()
     table_rows: set[int] = set()  # row nodes of decision tables already visited (_ast_table_issues)
 
-    def walk(n: Any, depth: int, mapped: bool) -> str | None:
+    def walk(n: Any, depth: int, mapped: bool, field: str = "ast") -> str | None:
         if not isinstance(n, dict):
-            issues.append(_issue("RUL_SCHEMA_INVALID", "Node must be an object."))
+            issues.append(_value_issue(field, n, "Node must be an object.", None))
             return None
         counter["nodes"] += 1
         nid = n.get("node_id")
         if not nid:
             issues.append(_issue("RUL_SCHEMA_INVALID", "Every node requires node_id."))
         elif not isinstance(nid, str):  # §11 stage 1: a schema error, reported, never raised (it is not hashable)
-            issues.append(_issue("RUL_SCHEMA_INVALID", f"node_id must be a string, not {nid!r}."))
+            issues.append(_field_issue("node_id", f"node_id must be a string, not {nid!r}."))
             nid = None
         elif nid in ids:
             issues.append(_issue("RUL_SCHEMA_INVALID", f"Duplicate node_id {nid}.", nid))
         else:
             ids.add(nid)
-        for k in n:
-            if k.lower() in PROHIBITED_KEYS:
-                issues.append(_issue("RUL_PROHIBITED_CONSTRUCT", f"Prohibited construct '{k}'.", nid))
+        issues.extend(_prohibited_issue(k, nid) for k in n if str(k).lower() in PROHIBITED_KEYS)
         if depth > LIMITS["max_depth"]:
             issues.append(_limit_issue("max_depth", "AST depth limit exceeded.", nid))
             return None
         nt = n.get("node_type")
         if not isinstance(nt, str) or nt not in NODE_TYPES:
-            issues.append(_issue("RUL_UNKNOWN_NODE", f"Unknown node_type {nt!r}.", nid))
+            issues.append(_value_issue("node_type", nt, f"Unknown node_type {nt!r}.", nid, "RUL_UNKNOWN_NODE"))
             return None
+        issues.extend(_unknown_field_issues(n, nid, nt))
         # single_match is the compiled form of a SINGLE_MATCH_VALIDATED table (RUL §07): a boolean on the ANY node over
         # the rows. No other node has single-match semantics; on ALL the evaluator applied them anyway and contradicted
         # the §06 ALL truth table (ALL(TRUE, FALSE) evaluated TRUE), and a non-boolean value ("false") read as true.
         if n.get("single_match") not in (None, False) and (n["single_match"] is not True or nt != "ANY"):
-            issues.append(_issue("RUL_SCHEMA_INVALID", f"single_match must be a boolean and is defined only on an ANY "
+            issues.append(_field_issue("single_match", f"single_match must be a boolean and is defined only on an ANY "
                                                        f"node (SINGLE_MATCH_VALIDATED rows); found {n['single_match']!r} "
                                                        f"on {nt}.", nid))
         issues.extend(_table_limit_issues(n, nid))
@@ -670,27 +733,34 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
         # proof of anything: it is an ordinary field of the submitted AST, so an author can set it on any node.
         here_mapped = mapped or bool(sm)
         if nt in ("ALL", "ANY"):
-            ch = n.get("children") or []
+            ch = [] if n.get("children") is None else n["children"]
             if not isinstance(ch, list):
-                issues.append(_issue("RUL_SCHEMA_INVALID", f"{nt} children must be a list of nodes.", nid))
+                issues.append(_field_issue("children", f"{nt} children must be a list of nodes.", nid))
                 return "TRUTH3"
             if len(ch) < (1 if (n.get("row_id") or n.get("decision_table")) else 2):
                 issues.append(_issue("RUL_SCHEMA_INVALID", f"{nt} requires >= 2 children.", nid))
             for c in ch:
-                t = walk(c, depth + 1, here_mapped)
+                t = walk(c, depth + 1, here_mapped, "children")
                 if t not in (None, "TRUTH3"):
                     issues.append(_issue("RUL_TYPE_MISMATCH", f"{nt} child must be a truth expression.", nid))
             return "TRUTH3"
         if nt == "NOT":
             issues.append(_issue("RUL_LINT_NOT", "NOT used; prefer positive legal formulation.", nid, "WARNING"))
-            t = walk(n.get("child"), depth + 1, here_mapped)
+            t = walk(n.get("child"), depth + 1, here_mapped, "child")
             if t not in (None, "TRUTH3"):
                 issues.append(_issue("RUL_TYPE_MISMATCH", "NOT child must be a truth expression.", nid))
             return "TRUTH3"
         if nt == "PREDICATE":
             op = n.get("operator")
+            args = [] if n.get("args") is None else n["args"]
+            for flag in ("inherits_mapping", "compiler_generated"):
+                if not isinstance(n.get(flag), (bool, type(None))):
+                    issues.append(_field_issue(flag, f"{flag} must be a boolean, not {n[flag]!r}.", nid))
             if not isinstance(op, str) or op not in SIGNATURES:
-                issues.append(_issue("RUL_UNKNOWN_OPERATOR", f"Operator {op!r} not in OperatorSetVersion 1.0.", nid))
+                issues.append(_value_issue("operator", op, f"Operator {op!r} not in OperatorSetVersion 1.0.", nid,
+                                           "RUL_UNKNOWN_OPERATOR"))
+                for a in args if isinstance(args, list) else ():  # the operands' own errors are reported with it
+                    walk(a, depth + 1, here_mapped, "args")
                 return "TRUTH3"
             if not here_mapped:
                 # RUL-REQ-008 / §08 branch coverage rule: a source mapping "directly or inherit[ed] ... from an
@@ -700,11 +770,14 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
                                      "Predicate sets inherits_mapping but no enclosing legal branch carries a source "
                                      "mapping." if n.get("inherits_mapping") else "Predicate lacks legal source mapping.",
                                      nid))
-            args = n.get("args") or []
-            if not isinstance(args, list) or len(args) != SIGNATURES[op]:
-                issues.append(_issue("RUL_SCHEMA_INVALID", f"{op} expects {SIGNATURES[op]} args.", nid))
+            if not isinstance(args, list):
+                issues.append(_field_issue("args", f"{op} args must be a list of {SIGNATURES[op]} nodes.", nid))
                 return "TRUTH3"
-            types = [walk(a, depth + 1, here_mapped) for a in args]
+            if len(args) != SIGNATURES[op]:
+                issues.append(_issue("RUL_SCHEMA_INVALID", f"{op} expects {SIGNATURES[op]} args.", nid))
+            types = [walk(a, depth + 1, here_mapped, "args") for a in args]
+            if len(args) != SIGNATURES[op]:
+                return "TRUTH3"
             if op in ("EXISTS", "IS_UNKNOWN"):
                 if not isinstance(args[0], dict) or args[0].get("node_type") != "FACT_REF":
                     issues.append(_issue("RUL_TYPE_MISMATCH", f"{op} accepts FactRef only.", nid))
@@ -721,7 +794,8 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
             key = n.get("fact")
             fd = fact_defs.get(key) if isinstance(key, str) else None
             if not fd:
-                issues.append(_issue("RUL_FACT_REF_INVALID", f"Unknown or unreleased FactDefinition {key!r}.", nid))
+                issues.append(_value_issue("fact", None if isinstance(key, str) else key,
+                                           f"Unknown or unreleased FactDefinition {key!r}.", nid, "RUL_FACT_REF_INVALID"))
                 return None
             if fd.get("status") not in (None, "RELEASED"):
                 issues.append(_issue("RUL_FACT_REF_INVALID", f"FactDefinition {key} is {fd.get('status')}.", nid))
@@ -731,7 +805,7 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
             t = n.get("type")
             v = n.get("value")
             if not isinstance(t, str):
-                issues.append(_issue("RUL_SCHEMA_INVALID", f"Literal type must be a type name, not {t!r}.", nid))
+                issues.append(_value_issue("type", t, f"Literal type must be a type name, not {t!r}.", nid))
                 return None
             if v is None:
                 issues.append(_issue("RUL_SCHEMA_INVALID", "Null literal prohibited.", nid))
@@ -774,13 +848,15 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
             svid = n.get("set_version_id")
             sv = set_versions.get(svid) if isinstance(svid, str) else None
             if not sv:
-                issues.append(_issue("RUL_SET_REF_INVALID", f"Unknown SetVersion {n.get('set_version_id')!r}.", nid))
+                issues.append(_value_issue("set_version_id", None if isinstance(svid, str) else svid,
+                                           f"Unknown SetVersion {svid!r}.", nid, "RUL_SET_REF_INVALID"))
                 return None
             set_refs.add(n["set_version_id"])
             return f"SET<{sv['element_type']}>"
         if nt == "CONTEXT_REF":
             if n.get("key") != "effective_at":
-                issues.append(_issue("RUL_PROHIBITED_CONSTRUCT", "Only CONTEXT_REF(effective_at) is allowed in v1.", nid))
+                issues.append(_value_issue("key", n.get("key"), "Only CONTEXT_REF(effective_at) is allowed in v1.", nid,
+                                           "RUL_PROHIBITED_CONSTRUCT"))
             return "DATE"
         return None
 
@@ -806,6 +882,29 @@ def validate(ast: dict, fact_defs: dict[str, dict], set_versions: dict[str, dict
     return {"ok": not errors, "issues": issues, "error_count": len(errors),
             "warning_count": len(issues) - len(errors), "required_facts": sorted(required_facts),
             "set_refs": sorted(set_refs), "node_count": counter["nodes"]}
+
+
+def draft_schema_problems(ast: Any, table: Any, vectors: Any) -> list[dict]:
+    """The errors that stop a draft from being stored: something it states does not exist in the rule language (ZA-RUL-001
+    §11 stage 1, §16 "closed schema and operator registry") - an unknown or prohibited field, node type or operator - or
+    has the wrong JSON type. They are the errors of `validate` and the table compiler that name a `field`, so a draft is
+    refused with the message validation gives. Whatever is only missing, or does not resolve or type-check yet, is stored
+    and stops the draft at validation (§10: DRAFT "Editable"; VALIDATION_FAILED "cannot advance")."""
+    issues = [] if ast is None else validate(ast, {}, {})["issues"]
+    if table is not None:
+        issues += decision_table_shape_problems(table) + [
+            _field_issue("operator", f"Decision-table column {c.get('column_id')}: operator {c['operator']!r} not in "
+                                     "OperatorSetVersion 1.0.", None, "RUL_UNKNOWN_OPERATOR")
+            for c in _objects(table, "columns") if c.get("operator") is not None
+            and not (isinstance(c["operator"], str) and c["operator"] in SIGNATURES)]
+    for vec in vectors if isinstance(vectors, list) else ():
+        issues += _unknown_vector_fields(vec)
+    return [i for i in issues if i["severity"] == "ERROR" and i.get("field")]
+
+
+def _objects(table: Any, key: str) -> list[dict]:
+    rows = table.get(key) if isinstance(table, dict) else None
+    return [x for x in rows if isinstance(x, dict)] if isinstance(rows, list) else []
 
 
 def _literal_ok(t: str, v: Any) -> bool:
@@ -1150,12 +1249,52 @@ def fact_ref_paths(trace: Any, fact_key: str) -> list[dict]:
     return out
 
 
+def execution_problem(ast: Any) -> dict | None:
+    """The first structure of the AST the evaluator does not implement, or None: the runtime half of §11 stage 1, run before
+    any node executes. The evaluator met an unknown node or operator only when it reached it, so a branch it short-circuited
+    hid one and the rule still gave an outcome; it read a CONTEXT_REF of any key as effective_at, a literal of an unknown
+    type as plain text, and an ALL without children as TRUE. A field no node reads changes no result and is not looked at
+    here, so a recorded evaluation of an older release can still be replayed (§21 "Historical")."""
+    stack = [(ast, False)]
+    while stack:
+        n, value = stack.pop()
+        if not isinstance(n, dict):
+            return _issue("RUL_SCHEMA_INVALID", "Node must be an object.")
+        nid, nt = n.get("node_id"), n.get("node_type")
+        if not isinstance(nid, str):
+            return _issue("RUL_SCHEMA_INVALID", "Every node requires a string node_id.")
+        if not isinstance(nt, str) or nt not in NODE_TYPES or (nt in VALUE_NODES) != value:
+            return _issue("RUL_UNKNOWN_NODE", f"{nt!r} is not a {'value' if value else 'truth expression'} node.", nid)
+        if nt == "PREDICATE":
+            op, args = n.get("operator"), n.get("args")
+            if not isinstance(op, str) or op not in SIGNATURES:
+                return _issue("RUL_UNKNOWN_OPERATOR", f"Operator {op!r} not in OperatorSetVersion 1.0.", nid)
+            if not isinstance(args, list) or len(args) != SIGNATURES[op]:
+                return _issue("RUL_SCHEMA_INVALID", f"{op} expects {SIGNATURES[op]} args.", nid)
+        elif nt in ("ALL", "ANY") and not (isinstance(n.get("children"), list) and n["children"]):
+            return _issue("RUL_SCHEMA_INVALID", f"{nt} children must be a non-empty list of nodes.", nid)
+        elif nt == "CONST":
+            t = n.get("type")
+            if n.get("value") is None or not isinstance(t, str) or _base(elem(t) if is_set(t) else t) not in SCALARS:
+                return _issue("RUL_SCHEMA_INVALID", f"Literal of type {t!r} is not a typed value.", nid)
+        elif nt == "CONTEXT_REF" and n.get("key") != "effective_at":
+            return _issue("RUL_PROHIBITED_CONSTRUCT", "Only CONTEXT_REF(effective_at) is allowed in v1.", nid)
+        elif nt in ("FACT_REF", "SET_REF") and not isinstance(n.get("fact" if nt == "FACT_REF" else "set_version_id"), str):
+            return _issue("RUL_SCHEMA_INVALID", f"{nt} names nothing.", nid)
+        stack.extend((c, nt == "PREDICATE") for c in reversed(_executed_children(n)))
+    return None
+
+
 def evaluate(ast: dict, facts: dict, fact_types: dict, sets: dict, context: dict) -> dict:
     """Pure deterministic evaluation. ``facts``: key -> {known, value, revision_id} | {known: False, reason}.
-    Raises RuleResourceLimitError, before any node executes, when the AST exceeds a complexity limit (RUL-REQ-029)."""
+    Raises RuleResourceLimitError, before any node executes, when the AST exceeds a complexity limit (RUL-REQ-029), and
+    RuleError when it holds a structure the evaluator does not implement (execution_problem)."""
     violations = resource_limit_violations(ast)
     if violations:
         raise RuleResourceLimitError(violations)
+    bad = execution_problem(ast)
+    if bad:
+        raise RuleError(bad["code"], bad["message"], bad["node_id"])
     ev = _Eval(facts, fact_types, sets, context)
     res, trace = ev.truth(ast)
     mat, nonmat = set(), set()
@@ -1188,6 +1327,21 @@ def _fact_value_ok(fd: dict, value: Any) -> bool:
         return False
 
 
+# The fields of a golden vector (ZA-RUL-001 §13 "GoldenVector field", and the vector_class its minimum classes need).
+VECTOR_FIELDS = frozenset({"vector_id", "vector_class", "rule_version", "draft_revision", "description", "effective_at",
+                           "record_cutoff", "facts", "expected_outcome", "trace_assertions",
+                           "source_mapping_expectations", "review_status", "regression_origin"})
+
+
+def _unknown_vector_fields(vec: Any) -> list[dict]:
+    """One RUL_SCHEMA_INVALID per field §13 does not define: a misspelled "trace_assertion" was never checked, and the
+    vector passed without the proof its author wrote."""
+    return [{"code": "RUL_SCHEMA_INVALID", "severity": "ERROR", "field": str(k),
+             "message": f"Golden vector {_shown(vec.get('vector_id'))} has unknown field {k!r}; a golden vector has only "
+                        f"{', '.join(sorted(VECTOR_FIELDS))}."}
+            for k in sorted((k for k in vec if k not in VECTOR_FIELDS), key=str)] if isinstance(vec, dict) else []
+
+
 def vector_input_problems(vec: Any, fact_defs: dict) -> list[dict]:
     """Structural and type problems of one golden vector or sandbox fixture, found before it is evaluated (ZA-RUL-001
     §13: "facts: Typed inputs or deliberate UNKNOWN reason"; expected_outcome APPLIES / DOES_NOT_APPLY / UNCERTAIN;
@@ -1198,7 +1352,7 @@ def vector_input_problems(vec: Any, fact_defs: dict) -> list[dict]:
         return {"code": code, "severity": "ERROR", "field": field, "message": msg, **kw}
     if not isinstance(vec, dict):
         return [p("RUL_SCHEMA_INVALID", None, "A golden vector must be an object.")]
-    out = []
+    out = _unknown_vector_fields(vec)
     if vec.get("expected_outcome") not in OUTCOME.values():
         out.append(p("RUL_SCHEMA_INVALID", "expected_outcome",
                      f"expected_outcome must be one of {sorted(OUTCOME.values())}, not {vec.get('expected_outcome')!r}."))

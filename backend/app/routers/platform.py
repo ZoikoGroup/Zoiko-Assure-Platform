@@ -42,8 +42,8 @@ from ..auth import INTERACTIVE_TYPES
 from ..db import CELL_ID, capability, set_tenant_scope
 from ..engines import platform_retry
 from ..engines.locks import xact_lock
-from ..iam import (close_assignment, end_sessions, is_current, provision_roles, set_account_status,
-                   sync_role_cache)
+from ..iam import (close_assignment, end_sessions, is_current, provision_roles, record_sessions_revoked,
+                   set_account_status, sync_role_cache)
 from ..models import (ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED, ACTOR_EMAIL_INDEX, APPOINTMENT_APPROVED,
                       APPOINTMENT_PENDING, APPOINTMENT_REJECTED, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor,
                       AdminAppointment, AuditEvent, AuthSession, Cell, LegalEntity, RoleAssignment, Subject, Tenant,
@@ -416,6 +416,8 @@ def provision_organisation(db, cell: Cell, *, legal_name: str, entity: EntitySpe
                **{f: (profile or {}).get(f) for f in PROFILE_FIELDS})
     db.add(t)
     db.flush()
+    emit(db, event_type="tenant.created", aggregate_type="Tenant", aggregate_id=tenant_id, tenant_id=tenant_id,
+         payload={"contracting_region": t.contracting_region, "isolation_tier": t.isolation_tier})  # ZA-TEN-001 §22
     e = LegalEntity(tenant_id=tenant_id, legal_name=entity.legal_name.strip(), country=entity.country.upper(),
                     registration_ref=(entity.registration_ref or "").strip() or None, home_cell_id=cell.cell_id)
     db.add(e)
@@ -542,9 +544,12 @@ def _end_organisation_sessions(db, tenant_id: str) -> int:
     lock_record_seq(db)  # writes the changed status first
     ids = [a for (a,) in db.execute(select(Actor.actor_id).where(Actor.tenant_id == tenant_id))]
     with capability(db, "auth"):  # revoked now, while the identity tables are reachable
-        return db.execute(update(AuthSession).where(AuthSession.actor_id.in_(ids), AuthSession.revoked_at.is_(None))
-                          .values(revoked_at=datetime.now(timezone.utc))
-                          .execution_options(synchronize_session=False)).rowcount
+        ended = db.execute(update(AuthSession).where(AuthSession.actor_id.in_(ids), AuthSession.revoked_at.is_(None))
+                           .values(revoked_at=datetime.now(timezone.utc))
+                           .returning(AuthSession.session_id, AuthSession.actor_id)
+                           .execution_options(synchronize_session=False)).all()
+    record_sessions_revoked(db, [tuple(s) for s in ended], tenant_id)
+    return len(ended)
 
 
 class ReviewIn(BaseModel):
@@ -902,7 +907,7 @@ def revoke_org_admin(ctx: Ctx, tenant_id: str, principal_id: str, reason: str) -
     # The record sequence, the sessions, then the assignments: the order the commit checks of this person's own request
     # in flight take them in (app/platform.py lock_record_seq). Their assignments cannot change meanwhile: whatever
     # grants or closes one locks the person first.
-    revoked = end_sessions(db, p.actor_id)
+    revoked = end_sessions(db, p)
     held = _admin_assignments(db, tenant_id, principal_id, lock=True)
     if not held:  # it expired since it was read above
         raise HTTPException(404, "Organisation Admin not found")

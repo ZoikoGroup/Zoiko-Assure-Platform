@@ -15,8 +15,10 @@ from ..engines import catalog, idempotency, rules
 from ..engines.facts import (assert_fact, assertion_view, display_value, input_bundle_view,
                              overlapping_current_revisions, resolve_fact)
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, DeterminationChallenge,
-                      FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject)
-from ..platform import audit, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict, utc_instants
+                      FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject,
+                      new_id)
+from ..platform import (audit, caused_by, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict,
+                        utc_instants)
 from ..security import DOSSIER_READ, READ, Ctx, authorize, entity_of
 
 router = APIRouter()
@@ -339,11 +341,14 @@ def assert_fact_ep(subject_id: str, body: FactIn, ctx: Ctx = Depends(authorize("
         # engines/applicability.lock_decisions), so this cannot deadlock with an attestation of one of them.
         plan = appl.fact_impact_plan(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd)
         appl.lock_fact_impact(ctx.db, ctx.tenant, plan)
+        changed = new_id()  # the fact.changed event, which the re-evaluations are recorded as caused by
         created = assert_fact(ctx.db, tenant_id=ctx.tenant, subject=s, fd=fd, value=body.value, valid_from=body.valid_from,
                               valid_to=body.valid_to, provenance_class=provenance, source_ref=body.source_ref,
-                              actor_id=ctx.actor.actor_id, change_kind=body.change_kind, reason=body.reason)
-        reeval = appl.reevaluate_for_fact(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, actor_id=ctx.actor.actor_id,
-                                          plan=plan)
+                              actor_id=ctx.actor.actor_id, change_kind=body.change_kind, reason=body.reason,
+                              event_id=changed)
+        with caused_by(ctx.db, changed):
+            reeval = appl.reevaluate_for_fact(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, actor_id=ctx.actor.actor_id,
+                                              plan=plan)
         ctx.db.commit()
     return {"revisions": [_fact_row(ctx.db, a, fd) for a in created], "impact_reevaluations": reeval}
 
@@ -592,10 +597,11 @@ def _watermark(db) -> dict:
 
 
 def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
-    """Deterministic reproducibility check (TIM-REQ-012, APP-REQ-003): re-resolve the exact fact revisions known at the
-    evaluation's record cutoff under its own RuleVersion and evaluator, and compare with what was recorded. Nothing is
-    written. `matches` keeps its meaning (same outcome and same input bundle hash); `checks` and `status` add the
-    stored-record checks:
+    """Deterministic reproducibility check (TIM-REQ-012, APP-REQ-003; engines/applicability.replay): run the evaluator
+    again on the fact revisions and unknown reasons the evaluation froze, under its own RuleVersion and effective time
+    (ZA-TIM-001 §06: the primary path), and verify those inputs by looking the facts up again at its record cutoff.
+    Nothing is written. `matches` keeps its meaning (same outcome and same input bundle hash); `checks` and `status` add
+    the stored-record checks:
 
       RULE_VERSION_PRESENT  the RuleVersion the evaluation names still exists (never substituted by another);
       RUNTIME_SUPPORTS_VERSIONS / RUNTIME_WITHIN_LIMITS  this runtime may execute it at all (RUL-REQ-028 / -029); if
@@ -608,7 +614,10 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
                             regression, STA-REQ-032);
       REDERIVED_BUNDLE      the fact revisions known at the cutoff re-derive the recorded inputs. Compared under one
                             build: the bundle hash includes the build, so comparing the running build's hash with the
-                            record's would fail for every evaluation of another build and hide altered inputs there;
+                            record's would fail for every evaluation of another build and hide altered inputs there.
+                            `fact_age_rule` SLICE_RECORDED_AT names a record made, and verified, under the earlier rule
+                            for when a value starts to age: its decision stands as recorded, and a new evaluation of the
+                            same facts may answer differently;
       OUTCOME, TRACE        the evaluator returns the recorded outcome and the same trace tree.
 
     status: REPRODUCED (every check passed); BUILD_CHANGED (the evaluation was recorded by another evaluator build and its
@@ -668,9 +677,7 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
         return {**result, "status": status, "checks": checks, "failed_checks": failed}
 
     try:
-        out = appl.evaluate(ctx.db, tenant_id=e.tenant_id, subject=s, odef=od, effective_at=e.effective_at,
-                            record_cutoff_seq=e.record_cutoff_seq, trigger="RECONSTRUCTION", actor_id=ctx.actor.actor_id,
-                            rule_version=rv, persist=False)
+        out = appl.replay(ctx.db, e, subject=s, odef=od, rv=rv, recorded_inputs=recorded_inputs)
     except HTTPException as x:
         if not isinstance(x.__cause__, rules.RuleError):
             raise
@@ -681,12 +688,13 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
         checks.append({"check": "REDERIVED_BUNDLE", "passed": getattr(x, "input_bundle_hash", None) == recorded_inputs})
         checks.append({"check": "OUTCOME", "passed": False, "error": x.__cause__.code, "node_id": x.__cause__.node_id})
         return classified({"reproduced_outcome": None, "matches": False, "error": x.__cause__.code})
-    checks += [{"check": "REDERIVED_BUNDLE", "passed": out["input_bundle_hash"] == recorded_inputs},
+    checks += [{"check": "REDERIVED_BUNDLE", "passed": out["input_bundle_hash"] == recorded_inputs,
+                "fact_age_rule": out["fact_age_rule"]},
                {"check": "OUTCOME", "passed": out["outcome"] == e.outcome},
                {"check": "TRACE", "passed": digest(out["trace"]) == digest(e.trace)}]
     return classified({"reproduced_outcome": out["outcome"],
                        "matches": out["outcome"] == e.outcome and out["input_bundle_hash"] == e.input_bundle_hash,
-                       "input_bundle_hash": out["input_bundle_hash"]})
+                       "input_bundle_hash": out["input_bundle_hash"], "evaluated_from": out["evaluated_from"]})
 
 
 def _determination_items(db, rows: list[ApplicabilityDetermination]) -> list[dict]:
@@ -826,7 +834,7 @@ def challenge(lineage_id: str, body: ChallengeIn, ctx: Ctx = Depends(authorize("
           reason=f"{body.challenge_class} (challenge {c.challenge_id})")
     # APP §12 minimum payload: "challenge ID, determination/evaluation IDs, challenge class, actor".
     emit(ctx.db, event_type="determination.challenged", aggregate_type="ApplicabilityDetermination", aggregate_id=lineage_id,
-         tenant_id=ctx.tenant, actor=ctx.actor_ref(), record_seq=seq,
+         tenant_id=ctx.tenant, entity_id=ctx.db.get(Subject, cur.subject_id).entity_id, actor=ctx.actor_ref(), record_seq=seq,
          payload={"challenge_id": c.challenge_id, "challenge_class": body.challenge_class,
                   "determination_revision_id": cur.revision_id, "evaluation_id": cur.evaluation_id})
     ctx.db.commit()

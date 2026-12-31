@@ -37,11 +37,11 @@ T3 = "Article 1\nEntities shall keep a complete register.\nArticle 3\nRecords ar
 S: dict = {}
 
 
-def _ingest(client, locator: str, text: str, rights: str = "OFFICIAL_REUSE_PERMITTED") -> str:
+def _ingest(client, locator: str, text: str, rights: str = "OFFICIAL_REUSE_PERMITTED", **extra) -> str:
     r = client.post("/api/catalog/sources", headers=H(AUTHOR), json={
         "authority": "SSD Authority", "jurisdiction": "EU", "source_type": "PRIMARY_LEGISLATION",
         "title": f"Diff Act {locator}", "locator": locator, "rights_class": rights, "raw_text": text,
-        "instrument_identifier": INSTR})
+        "instrument_identifier": INSTR, **extra})
     assert r.status_code == 200, r.text
     return r.json()["source_id"]
 
@@ -99,7 +99,8 @@ def world(client):
     S["s3"] = _ingest(client, loc["main"], T3)
     S["ref"] = [_ingest(client, loc["ref"], "Open text, reuse permitted.\n"),
                 _ingest(client, loc["ref"], "Licensed text, reference only.\n", rights="REFERENCE_ONLY"),
-                _ingest(client, loc["ref"], "Open text again, reuse permitted.\n")]
+                # Wider rights than the snapshot before it need a stated basis (FR-REG-005, ZA-ARCH-001 §7).
+                _ingest(client, loc["ref"], "Open text again, reuse permitted.\n", rights_basis="Reuse notice, probe")]
     S["tamper"] = [_ingest(client, loc["tamper"], "Original wording one.\n"),
                    _ingest(client, loc["tamper"], "Original wording two.\n")]
     with AdminSession() as db:

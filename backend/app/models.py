@@ -11,8 +11,8 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer,
-                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, func, text)
-from sqlalchemy.orm import Mapped, mapped_column, validates
+                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, event, func, inspect, select, text)
+from sqlalchemy.orm import Mapped, Session, mapped_column, validates
 
 from . import codes
 from .db import Base
@@ -86,6 +86,36 @@ class OutboxEvent(Base):
     available_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
     published_at: Mapped[datetime | None] = mapped_column(TS)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+
+    @property
+    def recorded_at(self) -> datetime:
+        """When the event was recorded. ``available_at`` starts as that time, and moves when a delivery is retried; the
+        time itself is kept in the payload's ``meta`` (app/platform.py emit), which rows older than it do not have."""
+        at = ((self.payload or {}).get("meta") or {}).get("recorded_at")
+        return datetime.fromisoformat(at.replace("Z", "+00:00")) if at else self.available_at
+
+    @property
+    def data(self) -> dict:
+        """What the event says: the fields its type declares (app/events.py), without ``meta``."""
+        return {k: v for k, v in (self.payload or {}).items() if k != "meta"}
+
+
+# The delivery columns, all that the publisher's database role may write (migration 0007 PUBLISHER_COLUMNS).
+OUTBOX_DELIVERY_COLUMNS = frozenset({"published_at", "attempts", "available_at"})
+
+
+@event.listens_for(OutboxEvent, "before_update")
+def _recorded_events_do_not_change(_mapper, _connection, target: OutboxEvent) -> None:
+    """A recorded event is never changed or removed (EVT-REQ-016, -050): only its delivery is updated. Engines also read
+    past events as the record of when something became known. SQL that bypasses the model is not checked: the runtime
+    role may still update its own organisation's rows (withdrawing that right needs a migration)."""
+    if {a.key for a in inspect(target).attrs if a.history.has_changes()} - OUTBOX_DELIVERY_COLUMNS:
+        raise RuntimeError("a recorded domain event cannot be changed")
+
+
+@event.listens_for(OutboxEvent, "before_delete")
+def _recorded_events_are_kept(_mapper, _connection, _target: OutboxEvent) -> None:
+    raise RuntimeError("a recorded domain event cannot be deleted")
 
 
 class IdempotencyRecord(Base):
@@ -194,6 +224,53 @@ class Subject(Base):
     display_name: Mapped[str] = mapped_column(String(200))
     parent_subject_id: Mapped[str | None] = mapped_column(String(36))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class UnitPlacementError(codes.ClientSafeValueError):
+    """A unit is not under a legal entity of its own organisation. The message is for the caller (422, app/main.py)."""
+
+
+@event.listens_for(Session, "before_flush")
+def _units_stay_under_their_legal_entity(db: Session, _context, _instances) -> None:
+    """TEN-REQ-003 / FR-ORG-002: a unit (any Subject) belongs to a legal entity of its own organisation, and its parent
+    and the units under it belong to that same entity; it never changes organisation. Checked before anything is
+    written, for every writer that uses the model (API, engine, seed, script), when a unit is added or its organisation,
+    entity or parent changes; so a refused placement writes nothing. A row whose placement does not change is left as it
+    is.
+
+    Rows of the same flush count as they will be stored, others as they are stored now. The database has no foreign key
+    on these columns, so SQL that bypasses the model is not checked."""
+    def changed(unit: Subject, *fields: str) -> bool:
+        state = inspect(unit)
+        return state.pending or any(state.attrs[f].history.has_changes() for f in fields)
+
+    placed = [s for s in (*db.new, *db.dirty)
+              if isinstance(s, Subject) and changed(s, "tenant_id", "entity_id", "parent_subject_id")]
+    if not placed:
+        return
+    units = {s.subject_id: s for s in placed}
+    entities = {e.entity_id: e for e in db.new if isinstance(e, LegalEntity) and e.entity_id}
+    stored = select(Subject.subject_id, Subject.tenant_id, Subject.entity_id)
+    for unit in placed:
+        if inspect(unit).persistent and changed(unit, "tenant_id"):
+            raise UnitPlacementError("A unit cannot be moved to another organisation. Nothing was saved.")
+        entity = entities.get(unit.entity_id) or db.execute(
+            select(LegalEntity.tenant_id).where(LegalEntity.entity_id == unit.entity_id)).first()
+        if entity is None or entity.tenant_id != unit.tenant_id:
+            raise UnitPlacementError("The legal entity was not found in this organisation. Nothing was saved.")
+        if unit.parent_subject_id is not None:
+            parent = units.get(unit.parent_subject_id) or db.execute(
+                stored.where(Subject.subject_id == unit.parent_subject_id)).first()
+            if parent is None or parent.tenant_id != unit.tenant_id:
+                raise UnitPlacementError("The parent unit was not found in this organisation. Nothing was saved.")
+            if parent.entity_id != unit.entity_id:
+                raise UnitPlacementError("The parent unit belongs to another legal entity. Choose a parent under the "
+                                         "same legal entity as the unit. Nothing was saved.")
+        if inspect(unit).persistent and changed(unit, "entity_id"):
+            under = db.execute(stored.where(Subject.parent_subject_id == unit.subject_id)).all()
+            if any(c.subject_id not in units and c.entity_id != unit.entity_id for c in under):
+                raise UnitPlacementError("Other units sit under this unit and would stay with the previous legal "
+                                         "entity. Nothing was saved.")
 
 
 ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED = "ACTIVE", "DEACTIVATED"

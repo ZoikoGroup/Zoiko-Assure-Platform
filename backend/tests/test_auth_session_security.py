@@ -217,11 +217,13 @@ def test_outbox_returns_only_the_callers_own_events(client, accounts):
     from app.platform import emit
     with AdminSession() as db:
         platform_ev = emit(db, event_type="security.content_signature_failed", aggregate_type="ContentRelease",
-                           aggregate_id="t2-outbox-probe", payload={"probe": "platform"})
+                           aggregate_id="t2-outbox-probe", payload={
+                               "content_release_id": "probe", "artifact_id": "probe", "cell_id": "probe",
+                               "verification_result": "PROBE"})
         other_ev = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="t2-outbox-probe",
-                        tenant_id=OTHER_TENANT, payload={"probe": "other"})
+                        tenant_id=OTHER_TENANT, payload={"home_cell_id": "other"})
         own_ev = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="t2-outbox-probe",
-                      tenant_id=TENANT, payload={"probe": "own"})
+                      tenant_id=TENANT, payload={"home_cell_id": "own"})
         db.commit()
     rows = client.get("/api/outbox", params={"limit": 200}, headers=H("actor-cco")).json()
     ids = {e["event_id"] for e in rows}

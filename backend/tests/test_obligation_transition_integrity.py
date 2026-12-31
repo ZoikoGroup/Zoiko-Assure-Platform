@@ -579,3 +579,21 @@ def test_obligations_of_two_definitions_for_one_requirement_are_generated_indepe
         assert S["rv"]["requirement_version_id"] in [r for r, _ in _chain(d)[2]]
         assert d["regulatory_provenance"]["integrity"]["status"] == "INTACT"
     assert len({o.lineage_id for o in _obligations(sid)}) == 2
+
+
+def test_a_re_evaluation_names_the_fact_change_that_caused_it(client, world):
+    """ZA-EVT-001 §03 "causation is immediate parent": fact.changed -> applicability.evaluated, in one request."""
+    from app.db import AdminSession
+    from app.models import OutboxEvent
+    x = _proposed("cause")
+    _fact(x["sid"], EU, False, change=True)
+    with AdminSession() as db:
+        evs = db.execute(select(OutboxEvent).where(OutboxEvent.tenant_id == TA)
+                         .order_by(OutboxEvent.record_seq)).scalars().all()
+    changed = [e for e in evs if e.event_type == "fact.changed" and e.data["subject_id"] == x["sid"]][-1]
+    again = [e for e in evs if e.event_type == "applicability.evaluated" and e.data["trigger"] == "FACT_CHANGED"
+             and e.payload["meta"].get("causation_id") == changed.event_id]
+    assert again and {e.data["subject_ref"]["id"] for e in again} == {x["sid"]}
+    assert {e.correlation_id for e in again} == {changed.correlation_id}
+    [first] = [e for e in evs if e.aggregate_id == x["ev"]["evaluation_id"] and e.event_type == "applicability.evaluated"]
+    assert "causation_id" not in first.payload["meta"]  # asked for by a person, not by an event

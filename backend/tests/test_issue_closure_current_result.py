@@ -133,7 +133,7 @@ def test_a_look_back_at_the_passing_retest_does_not_close_it_and_announces_no_ch
     message = _refused(client, failed, "VERIFICATION_NOT_CURRENT", verification_snapshot_id=back["snapshot_id"])
     assert "AS_KNOWN_THEN" in message
     with AdminSession() as db:
-        changes = [(e.payload["old"], e.payload["new"], e.aggregate_id) for e in db.execute(select(OutboxEvent).where(
+        changes = [(e.data["prior_state"], e.data["new_state"], e.aggregate_id) for e in db.execute(select(OutboxEvent).where(
             OutboxEvent.tenant_id == failed.o.tenant, OutboxEvent.event_type == "assurance.state_changed")).scalars()]
     assert changes == [("PROVEN", "FAILING", now["snapshot_id"])]
 

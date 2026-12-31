@@ -29,7 +29,7 @@ import sys
 
 import pytest
 
-from conftest import H
+from conftest import H, store_refused_draft
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"RDD-{TAG}-REG"
@@ -106,10 +106,12 @@ def world(client):
     return True
 
 
-def _draft(client, ast: dict) -> str:
-    r = client.post("/api/rules/drafts", headers=H(AUTHOR), json={
-        "obligation_definition_id": S["odef"], "authoring_mode": "AST", "ast": ast, "valid_from": "2024-01-01",
-        "golden_vectors": [], "source_mappings": [], "change_class": "EXECUTABLE_OUTCOME"})
+def _draft(client, ast: dict, *, refused: bool = False) -> str:
+    body = {"obligation_definition_id": S["odef"], "authoring_mode": "AST", "ast": ast, "valid_from": "2024-01-01",
+            "golden_vectors": [], "source_mappings": [], "change_class": "EXECUTABLE_OUTCOME"}
+    if refused:  # not saved any more (a node ID of another type); stored as before
+        return store_refused_draft(client, body, AUTHOR)
+    r = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
     assert r.status_code == 200, r.text
     return r.json()["draft_id"]
 
@@ -220,7 +222,7 @@ def test_a_draft_holding_a_non_string_node_id_is_still_diffed_in_a_fixed_order(c
     b = _ast([_pred("z1", True), {"node_type": "CONST", "node_id": 7, "type": "BOOLEAN", "value": True},
               {"node_type": "CONST", "node_id": "b1", "type": "BOOLEAN", "value": True},
               {"node_type": "CONST", "node_id": None, "type": "BOOLEAN", "value": True}])
-    out = _diff(client, _draft(client, a), _draft(client, b))
+    out = _diff(client, _draft(client, a), _draft(client, b, refused=True))
     assert _ids(out["added"]) == ["b1", None, 7]  # str first; then NoneType < int by type name
     script = ("import json, sys\n"
               "sys.path.insert(0, sys.argv[1])\n"

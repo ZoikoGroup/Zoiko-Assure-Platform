@@ -67,7 +67,7 @@ import pytest
 from sqlalchemy import func, select
 
 from app.engines import rules
-from conftest import H, add_principal
+from conftest import H, add_principal, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -966,7 +966,8 @@ def test_rul006_a_draft_using_runtime_time_never_reaches_review_or_release(clien
     t = _tag()
     p, code, at = _time_pred(t, case)
     ast = node("ALL", f"{t}_root", eq(f"{t}_1", EU, "BOOLEAN", True, sm=[f"sm_{t}_1"]), p, sm=[f"sm_{t}_root"])
-    did = _create(client, _ast_body(_odef(), ast))
+    body = _ast_body(_odef(), ast)
+    did = _create(client, body) if case == "date_literal_today" else store_refused_draft(client, body, AUTHOR)
     released = _releases()
     rep = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR)).json()
     assert rep["ok"] is False and (code, at) in issue_at(rep) and rep["error_count"] == 1, rep["issues"]
@@ -1327,7 +1328,7 @@ def test_rul023_a_fact_no_longer_released_blocks_approval_shadow_and_publication
     _not_released(monkeypatch, "RETIRED")
     before = db_fingerprint()
     r = _publish(client, did)
-    assert r.status_code == 409 and r.json()["detail"] == "Validation failure blocks publication", r.text
+    assert r.status_code == 409 and r.json()["detail"]["message"] == "Validation failure blocks publication", r.text
     assert db_fingerprint() == before and _draft(did).status == "VERIFIED"
     monkeypatch.undo()
     r = _publish(client, did)

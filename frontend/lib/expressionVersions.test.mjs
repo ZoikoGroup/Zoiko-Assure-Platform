@@ -40,6 +40,30 @@ function block(src, marker) {
   while (i < lines.length && !/^\S/.test(lines[i])) i++;
   return lines.slice(0, i).join("\n");
 }
+/** The dict literal opening at `open`, as {key: value source}, whatever the order, line breaks or comments of its keys. */
+function dictAt(src, open) {
+  const out = {};
+  let depth = 0, part = "";
+  for (const [t] of src.slice(open).matchAll(/#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\s\S]/g)) {
+    if (t.startsWith("#")) continue;
+    if ("([{".includes(t) && depth++ === 0) continue;
+    if (")]}".includes(t)) depth--;
+    if (depth > 1 || (depth === 1 && t !== ",")) { part += t; continue; }
+    const m = part.match(/^\s*"(\w+)"\s*:\s*([\s\S]*?)\s*$/);
+    if (m) out[m[1]] = m[2].replace(/\s+/g, " ");
+    part = "";
+    if (depth === 0) break;
+  }
+  return out;
+}
+/** The one dict literal in `src` that has all these keys: found by what it holds, not by where it stands. */
+function recordWith(src, ...keys) {
+  const found = [...src.matchAll(/\{/g)].map((m) => dictAt(src, m.index)).filter((d) => keys.every((k) => k in d));
+  assert.equal(found.length, 1, `one record with ${keys.join(", ")} in the backend source`);
+  return found[0];
+}
+/** A record with exactly the keys the engine writes; a key's value is its own name unless `values` gives another. */
+const recordOf = (keys, values = {}) => Object.fromEntries(keys.map((k) => [k, values[k] ?? k]));
 
 const LIST_ROUTE = block(ROUTER, '@router.get("/obligations/{lineage}/expression-versions")');
 const VIEW = block(SAT, "def view(db, e: SatisfactionExpressionVersion) -> dict:");
@@ -92,8 +116,21 @@ test("the dossier's snapshots carry each segment's version and its leaves' contr
   assert.match(dossier, /"snapshots": snapshots/);
   assert.match(dossier, /k != "dependency_manifest"/);
   assert.match(dossier, /"expression_pins": _expression_pins\(s, by_id\)/);
-  assert.match(ENGINE, /segments\.append\(\{"segment_range": \[a, b\], "expression_version_id": expr\.expression_version_id,\s*"expression_result": trace\["result"\], "assurance_state": state, "leaf_evaluations": leaves/);
-  assert.match(ENGINE, /info = \{"control_implementation_id": ci\.control_implementation_id, "control_state": ce\["state"\],\s*"reason_codes": ce\["reason_codes"\], "control_evaluation_id": ce\.get\("evaluation_id"\)/);
+  const is = (record, want) => { for (const [k, v] of Object.entries(want)) assert.equal(record[k], v, k); };
+  const segment = recordWith(ENGINE, "segment_range", "leaf_evaluations");
+  is(segment, { segment_range: "[a, b]", expression_version_id: "expr.expression_version_id", expression_result: 'trace["result"]', assurance_state: "state", leaf_evaluations: "leaves" });
+  const leaf = recordWith(ENGINE, "control_evaluation_id", "control_state");
+  is(leaf, { control_implementation_id: "ci.control_implementation_id", control_state: 'ce["state"]', reason_codes: 'ce["reason_codes"]', control_evaluation_id: 'ce.get("evaluation_id")' });
+  // A key the engine keeps for itself ("_…") is taken off before the segments are stored, so no snapshot carries it.
+  const [own, stored] = [true, false].map((mine) => Object.keys(segment).filter((k) => k.startsWith("_") === mine));
+  for (const k of own) assert.match(block(ENGINE, "def _coalesce("), new RegExp(`s\\.pop\\("${k}"\\)`), k);
+
+  // The segment those keys make, read by the page's own mapping: a key either side renames comes out null or unmatched.
+  const range = ["2026-07-01T00:00:00Z", "2026-10-01T00:00:00Z"];
+  const segments = [recordOf(stored, { segment_range: range, leaf_evaluations: [{ control_key: "C_A", ...recordOf(Object.keys(leaf)) }] })];
+  assert.deepEqual(snapshotsUsing("expression_version_id", [{ snapshot_id: "s1", segments }]).map((u) => [u.snapshotId, u.pinnedOnly, u.segments]), [["s1", false, [
+    { range, state: "assurance_state", leaves: [{ controlKey: "C_A", state: "control_state", evaluationId: "control_evaluation_id", controlImplementationId: "control_implementation_id" }] },
+  ]]]);
 });
 
 /* ------------------------------------------------------------------ fixtures */

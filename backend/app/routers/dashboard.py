@@ -8,6 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, case, func, or_, select
 
+from .. import events
 from ..auth import INTERACTIVE_TYPES
 from ..engines import control_status as cs
 from ..engines import evidence as evd
@@ -94,10 +95,10 @@ def dashboard(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
     # The evidence figures need three columns, not whole artifact rows.
     arts = db.execute(select(EvidenceArtifact.evidence_id, EvidenceArtifact.valid_until, EvidenceArtifact.coverage_from)
                       .where(EvidenceArtifact.tenant_id == t)).all()
-    lcs = evd.lifecycles(db, t, arts)
+    lcs, checked = evd.lifecycles(db, t, arts), evd.integrities(db, t, arts)
     ev_cond = {}
     for a in arts:
-        c = evd.condition_from(a, lcs[a.evidence_id], now)
+        c = evd.condition_from(a, lcs[a.evidence_id], now, integrity=checked[a.evidence_id])
         ev_cond[c] = ev_cond.get(c, 0) + 1
     head = db.get(TenantLedgerHead, t)
     issues = _open_issue_counts(db, t)  # severity -> count, counted in the database (T1)
@@ -189,7 +190,8 @@ DECISION_RULE = ("Decisions to attest: current applicability determinations that
                  "UNCERTAIN. The others are counted as not eligible, never dropped.")
 EVIDENCE_RULE = ("Evidence gaps: missing (in-force controls whose latest valid evaluation records MISSING_EVIDENCE: "
                  "required evidence does not exist or is not retrievable), stale (current evidence past its valid_until) "
-                 "and invalid (current evidence invalidated). Current: lifecycle neither SUPERSEDED nor ERASED. "
+                 "and invalid (current evidence invalidated, or whose latest integrity check failed). Current: lifecycle "
+                 "neither SUPERSEDED nor ERASED. "
                  "Superseded evidence is excluded and counted separately.")
 OCCURRENCE_RULE = ("Outstanding: recorded occurrences of ADOPTED obligations with no fulfilment recorded. Overdue: the due "
                    "time has passed. Due: the required window has opened and the due time has not passed. Upcoming: the "
@@ -335,8 +337,9 @@ def _control_figures(db, t: str, now: datetime, cutoff: int) -> dict:
 
 def _evidence_figures(db, t: str, now: datetime, missing: int) -> dict:
     """Approved rule 1. An artifact's lifecycle is the strongest of its SUPERSEDED, INVALIDATED and PAYLOAD_ERASED ledger
-    events, whatever their order, as engines/evidence folds it (ACTIVE without one), and its condition follows engines/evidence.condition_from (INVALID
-    before STALE: an invalidated artifact is invalid whatever its validity). Counted in the database."""
+    events, whatever their order, as engines/evidence folds it (ACTIVE without one), and its condition follows
+    engines/evidence.condition_from (INVALID before STALE: an artifact that is invalidated, or whose latest integrity check
+    failed, is invalid whatever its validity). Counted in the database."""
     A, L = EvidenceArtifact, EvidenceLedgerEvent
     strength = case(*[(L.event_type == e, i) for i, e in enumerate(evd.LIFECYCLE_EVENT_TYPES)])
     lifecycle = select(L.evidence_id, func.max(strength).label("ending")).where(
@@ -345,9 +348,15 @@ def _evidence_figures(db, t: str, now: datetime, missing: int) -> dict:
         select(lifecycle.c.ending, func.count()).select_from(A)
         .join(lifecycle, lifecycle.c.evidence_id == A.evidence_id)
         .where(A.tenant_id == t).group_by(lifecycle.c.ending)).all()}
-    stale = db.execute(select(func.count()).select_from(A).outerjoin(lifecycle, lifecycle.c.evidence_id == A.evidence_id)
-                       .where(A.tenant_id == t, lifecycle.c.evidence_id.is_(None), A.valid_until < now)).scalar_one()
-    invalid = folded.get("INVALIDATED", 0)
+    # The latest check of each artifact (engines/evidence.integrities): a damaged one that was restored is intact again.
+    check = select(L.evidence_id, L.canonical_event_body["result"].as_string().label("result"),
+                   func.row_number().over(partition_by=L.evidence_id, order_by=L.ledger_seq.desc()).label("newest")).where(
+        L.tenant_id == t, L.event_type == "VERIFIED").subquery()
+    damaged = select(check.c.evidence_id).where(check.c.newest == 1, check.c.result == evd.INTEGRITY_FAILED)
+    live = (select(func.count()).select_from(A).outerjoin(lifecycle, lifecycle.c.evidence_id == A.evidence_id)
+            .where(A.tenant_id == t, lifecycle.c.evidence_id.is_(None)))
+    stale = db.execute(live.where(A.valid_until < now, A.evidence_id.not_in(damaged))).scalar_one()
+    invalid = folded.get("INVALIDATED", 0) + db.execute(live.where(A.evidence_id.in_(damaged))).scalar_one()
     return {"gaps": missing + stale + invalid, "missing": missing, "stale": stale, "invalid": invalid,
             "superseded_excluded": folded.get("SUPERSEDED", 0), "rule": EVIDENCE_RULE}
 
@@ -631,10 +640,12 @@ def _test_runs_by_month(db, t: str, months: list[str]) -> dict[str, dict[str, in
 
 
 def _recent_events(db, t: str) -> list[dict]:
-    """The organisation's eight newest outbox events, newest first. Outbox events record no actor."""
+    """The organisation's eight newest outbox events, newest first, without who acted. Security events are left out, as
+    from GET /outbox (ZA-EVT-001 §04 visibility)."""
     return [{"event_type": e.event_type, "aggregate_type": e.aggregate_type, "aggregate_id": e.aggregate_id,
-             "record_seq": e.record_seq, "at": e.available_at}
-            for e in db.execute(select(OutboxEvent).where(OutboxEvent.tenant_id == t)
+             "record_seq": e.record_seq, "at": e.recorded_at}
+            for e in db.execute(select(OutboxEvent).where(
+                OutboxEvent.tenant_id == t, OutboxEvent.event_type.not_in(sorted(events.security_types())))
                                 .order_by(OutboxEvent.record_seq.desc()).limit(8)).scalars()]
 
 

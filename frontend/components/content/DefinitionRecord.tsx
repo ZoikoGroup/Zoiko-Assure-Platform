@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useId, useState } from "react";
 import { api, useApi } from "@/lib/api";
 import { AUTHOR, linked, linkReasonProblems, linksEditable, requirementHref, unlinkProblems, type ListContext } from "@/lib/contentOps";
+import { shownText } from "@/lib/sourceRights";
 import { fmtDate } from "@/lib/format";
 import { Badge, Card, CoverageBadge, Hash, KV, Modal, Notice, Table, useToast } from "@/components/ui";
 import { SectionRead } from "@/components/ControlRecords";
@@ -49,7 +50,7 @@ export function DefinitionRecord({ id, read, ctx }: { id: string; read: Read; ct
           {d.links.map((l: any) => (
             <tr key={l.provision_id}>
               <td className="td">{l.missing ? <span className="text-xs text-amber-800">Provision {l.provision_id} not found</span>
-                : <><div className="mono text-xs">{l.provision.locator}</div><div className="text-xs text-slate-700">{l.provision.duty_bearer} {l.provision.modality} {l.provision.action}</div></>}</td>
+                : <><div className="mono text-xs">{l.provision.locator}</div><div className="text-xs text-slate-700">{shownText(l.provision.duty_bearer)} {l.provision.modality} {shownText(l.provision.action)}</div></>}</td>
               <td className="td">{l.requirement_version ? <><Link href={requirementHref(l.requirement_version.requirement_version_id, ctx)} className={linkCls}>{l.requirement_version.title}</Link>
                 <div className="mono text-[11px] text-slate-500">{l.requirement_version.requirement_key} v{l.requirement_version.version_number}</div></> : "—"}</td>
               <td className="td text-xs">{l.source ? <Hash value={l.source.fingerprint} n={8} /> : "—"}</td>

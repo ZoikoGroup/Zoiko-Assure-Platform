@@ -20,7 +20,7 @@ import secrets
 import pytest
 from sqlalchemy import select
 
-from conftest import H
+from conftest import H, store_refused_draft
 from test_authorization import db_fingerprint
 from test_source_mapping_inheritance import VECTORS, pred
 
@@ -94,10 +94,13 @@ def ast(tag, mappings=None):
             "children": [pred(f"{tag}_a"), pred(f"{tag}_b", fact="entity.financial_entity_type")]}
 
 
-def _create(client, tag, records, ast_=None) -> str:
-    r = client.post("/api/rules/drafts", headers=H(AUTHOR), json={
-        "obligation_definition_id": S["odef"], "authoring_mode": "AST", "ast": ast_ or ast(tag), "golden_vectors": VECTORS,
-        "valid_from": "2025-01-01", "change_class": "EXECUTABLE_OUTCOME", "source_mappings": records})
+def _create(client, tag, records, ast_=None, *, refused: bool = False) -> str:
+    body = {"obligation_definition_id": S["odef"], "authoring_mode": "AST", "ast": ast_ or ast(tag),
+            "golden_vectors": VECTORS, "valid_from": "2025-01-01", "change_class": "EXECUTABLE_OUTCOME",
+            "source_mappings": records}
+    if refused:  # not saved any more (a value of the wrong type); stored as before
+        return store_refused_draft(client, body, AUTHOR)
+    r = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
     assert r.status_code == 200, r.text
     return r.json()["draft_id"]
 
@@ -255,7 +258,7 @@ def test_the_validation_report_shows_coverage_and_orphans_without_blocking(clien
 def test_coverage_of_malformed_content_is_reported_without_failing(client, world):
     tag = f"mf{next(_n)}"
     did = _create(client, tag, [rec(tag), "not-a-record", {"mapping_type": "DIRECT_TEXT"}],
-                  ast_=ast(tag, mappings=f"sm_{tag}_root"))  # a string where a list is required
+                  ast_=ast(tag, mappings=f"sm_{tag}_root"), refused=True)  # a string where a list is required
     r = client.post(f"/api/rules/drafts/{did}/validate", headers=H(AUTHOR))
     assert r.status_code == 200, r.text
     cov = r.json()["source_mapping_coverage"]

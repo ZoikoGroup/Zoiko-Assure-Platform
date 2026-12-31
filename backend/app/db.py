@@ -262,9 +262,12 @@ def set_tenant_scope(db: Session, tenant_id: str | None) -> None:
     _restamp(db)
 
 
-def set_principal(db: Session, tenant_id: str | None, actor_id: str | None, session_id: str | None = None) -> None:
-    """The authenticated principal, its organisation and its session, in the database context (one re-stamp)."""
+def set_principal(db: Session, tenant_id: str | None, actor_id: str | None, session_id: str | None = None,
+                  actor_type: str | None = None) -> None:
+    """The authenticated principal, its organisation and its session, in the database context (one re-stamp).
+    ``actor_type`` is for the events recorded in this session (app/platform.py emit); the database is not told it."""
     db.info["tenant_id"], db.info["actor_id"], db.info["auth_session_id"] = tenant_id, actor_id, session_id
+    db.info["actor_type"] = actor_type
     _restamp(db)
 
 

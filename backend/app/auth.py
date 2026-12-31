@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from . import mfa_pause, ratelimit
 from .db import capability, get_db, set_principal, set_system_scope, set_tenant_scope
+from .iam import record_sessions_revoked
 from .models import (ACCOUNT_ACTIVE, ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_REJECTED, Actor, AuthCredential, AuthIdentity,
                      AuthSession, Tenant)
 from .platform import audit, ensure_utc
@@ -159,7 +160,7 @@ def resolve_token_with_status(db: Session, token: str) -> tuple[Actor, AuthSessi
         raise HTTPException(401, "Unknown actor")
     if actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: refused on every request, even for a session that escaped revocation
         raise HTTPException(401, "Session is no longer valid; sign in again")
-    set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)
+    set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id, actor.actor_type)
     # A session of a PENDING_REVIEW organisation stays valid (its holder sees the review status); what it may reach is
     # decided per request (app/security.py get_ctx). SUSPENDED and REJECTED end it.
     status = tenant_status(db, actor)
@@ -393,7 +394,7 @@ def start_session(db: Session, actor: Actor, request: Request, *, reason: str | 
     token = issue_token(sess)
     db.add(sess)
     db.flush()
-    set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id)  # authenticated: its own registry rows are readable
+    set_principal(db, actor.tenant_id, actor.actor_id, sess.session_id, actor.actor_type)  # its own registry rows are readable
     if mfa_pause.paused() and mfa_applies(db, actor):  # the record says the key was not asked for (app/mfa_pause.py)
         reason = "; ".join(filter(None, (reason, mfa_pause.AUDIT_NOTE)))
     audit(db, action="auth.login", object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id,
@@ -422,6 +423,7 @@ def _logout(authorization: str | None, db: Session):
     sess.revoked_at = datetime.now(timezone.utc)
     set_tenant_scope(db, actor.tenant_id)
     audit(db, action="auth.logout", object_type="Actor", object_id=actor.actor_id, actor=actor, tenant_id=actor.tenant_id)
+    record_sessions_revoked(db, [(sess.session_id, actor.actor_id)], actor.tenant_id)
     db.commit()
     return {"ok": True}
 
@@ -498,13 +500,15 @@ def _change_password(body: PasswordIn, authorization: str | None, db: Session):
     cred.password_hash, cred.must_change, cred.updated_at = hash_password(pw), False, datetime.now(timezone.utc)
     cred.failed_attempts, cred.locked_until = 0, None
     # revoke every other session for this actor
-    revoked = 0
+    revoked = []
     for s in db.execute(select(AuthSession).where(AuthSession.actor_id == actor.actor_id,
                                                   AuthSession.revoked_at.is_(None),
                                                   AuthSession.session_id != sess.session_id)).scalars():
-        s.revoked_at, revoked = datetime.now(timezone.utc), revoked + 1
+        s.revoked_at = datetime.now(timezone.utc)
+        revoked.append((s.session_id, s.actor_id))
     audit(db, action="auth.password_changed", object_type="Actor", object_id=actor.actor_id, actor=actor,
-          tenant_id=actor.tenant_id, reason=f"{revoked} other session(s) revoked")
+          tenant_id=actor.tenant_id, reason=f"{len(revoked)} other session(s) revoked")
+    record_sessions_revoked(db, revoked, actor.tenant_id)
     db.commit()
     return {"ok": True}
 

@@ -626,7 +626,7 @@ def test_the_review_transition_and_its_event_are_unchanged(client, world):
     r = _submit(client, did)
     assert r.status_code == 200 and r.json()["status"] == "IN_REVIEW"
     [event] = _review_events(did)
-    assert set(event) == {"revision", "ast_hash"} and event["revision"] == 1  # the event payload is unchanged
+    assert set(event) == {"revision", "ast_hash", "meta"} and event["revision"] == 1  # what it says is unchanged
 
 
 def test_a_submission_refused_by_validation_runs_no_vectors_and_stores_no_report(client, world):

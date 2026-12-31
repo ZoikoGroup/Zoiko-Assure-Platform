@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from .. import codes
 from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionContractVersion, IPEAnomaly, IPEEvaluation,
                       IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition, TestRun)
-from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex
+from ..platform import audit, canonical_json, caused_by, digest, emit, ensure_utc, next_record_seq, sha256_hex
 from ..security import Requirement
 from . import evidence as evd
 from .test_results import CLOCK_SKEW
@@ -191,6 +191,14 @@ def _coverage(payload: dict, now: datetime) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _valid_until(payload: dict, coverage_to: datetime) -> datetime:
+    """How long the evidence of the extraction counts, as the source stated it. Checked before anything is written."""
+    try:
+        return coverage_to + timedelta(days=payload.get("validity_days", 35))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(422, "payload.validity_days is not a number of days that gives a date") from None
+
+
 def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorInstallation, payload: dict,
                        actor_id: str, ipe_policy: IPEPolicyVersion, test_definition_id: str | None = None) -> dict:
     connector = db.get(ConnectorDefinition, installation.connector_id)
@@ -203,6 +211,7 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     pages = payload.get("pages", [])
     now = datetime.now(timezone.utc)
     cov_from, cov_to = _coverage(payload, now)
+    valid_until = _valid_until(payload, cov_to)
     boundary = payload.get("consistency_boundary")
     actual_scopes = payload.get("actual_scopes", installation.granted_scopes)
     params = payload.get("parameters", {})
@@ -353,7 +362,7 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     art = evd.capture_evidence(db, tenant_id=tenant_id, entity_id=installation.entity_id, content=canonical_json(export),
                                title=f"{connector.name} — {ext.source_object} export", content_type="application/json",
                                origin_class="SYSTEM_DIRECT", acquisition_method="API", provenance_class="P1_SYSTEM_DIRECT",
-                               coverage_from=cov_from, coverage_to=cov_to, valid_until=cov_to + timedelta(days=payload.get("validity_days", 35)),
+                               coverage_from=cov_from, coverage_to=cov_to, valid_until=valid_until,
                                actor_id=actor_id, source_system=connector.key, source_run_id=run.source_run_id,
                                source_observed_at=now, source_checksum=payload.get("source_checksum"),
                                idempotency_key=run.request_fingerprint + str(seq))
@@ -379,16 +388,21 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
                                source_run_id=run.source_run_id, evidence_ids=[art.evidence_id], detail=detail,
                                record_seq=next_record_seq(db))
             db.add(test_run)
-    emit(db, event_type=f"source_run.{'completed' if outcome != 'PARTIAL' else 'partial'}", aggregate_type="SourceRun",
-         aggregate_id=run.source_run_id, tenant_id=tenant_id, entity_id=installation.entity_id,
-         payload={"connector": connector.key, "build": connector.build_version, "outcome": outcome,
-                  "population_manifest_id": pm.population_manifest_id})
-    emit(db, event_type="ipe.evaluated", aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
-         payload={"source_run_id": run.source_run_id, "completeness": comp, "accuracy": acc, "overall": overall, "reason_codes": reasons})
+    ran = emit(db, event_type=f"source_run.{'completed' if outcome != 'PARTIAL' else 'partial'}", aggregate_type="SourceRun",
+               aggregate_id=run.source_run_id, tenant_id=tenant_id, entity_id=installation.entity_id,
+               payload={"connector": connector.key, "build": connector.build_version, "outcome": outcome,
+                        "population_manifest_id": pm.population_manifest_id})
+    with caused_by(db, ran.event_id):
+        evaluated = emit(db, event_type="ipe.evaluated", aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id,
+                         tenant_id=tenant_id, entity_id=installation.entity_id,
+                         payload={"source_run_id": run.source_run_id, "completeness": comp, "accuracy": acc,
+                                  "overall": overall, "reason_codes": reasons})
     if overall in ("IPE_FAILED", "IPE_INCONCLUSIVE"):
-        emit(db, event_type="ipe.failed" if overall == "IPE_FAILED" else "ipe.inconclusive", aggregate_type="IPEEvaluation",
-             aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
-             payload={"reason_codes": reasons, "affected_evidence_ids": [art.evidence_id]})
+        with caused_by(db, evaluated.event_id):
+            emit(db, event_type="ipe.failed" if overall == "IPE_FAILED" else "ipe.inconclusive",
+                 aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
+                 entity_id=installation.entity_id,
+                 payload={"reason_codes": reasons, "affected_evidence_ids": [art.evidence_id]})
     db.flush()
     return {"source_run": run, "population_manifest": pm, "ipe_evaluation": ev, "evidence": art, "test_run": test_run}
 

@@ -42,6 +42,14 @@ export const NOT_ASSESSED_MEANING = "No snapshot of a period containing today ha
 export const periodUnclearMeaning = (current: Current) =>
   `There is no current state: ${current?.not_current_because ?? "more than one assessed period contains today"}. No rule says which of them is the current one.`;
 
+/** Whether an exception has effect now: approved, and inside its approved interval, [valid_from, valid_to), at the server's
+ *  instant (`valid_at` of the answer it came with, never this computer's clock), as the register counts open exceptions
+ *  (backend/app/engines/governance.py exception_in_force). One that has ended, or has not begun, applies to nothing. */
+export function exceptionInForce(x: { state: string | null; valid_from: string; valid_to: string }, current: Current): boolean {
+  const now = current ? Date.parse(current.valid_at) : NaN;
+  return x.state === "APPROVED" && Date.parse(x.valid_from) <= now && now < Date.parse(x.valid_to);
+}
+
 /** Perspectives that state what is known now (backend/app/engines/assurance.py CURRENT_PERSPECTIVES). Every other one is
  *  a look-back: what was known at another moment. */
 const CURRENT_PERSPECTIVES = ["CURRENT", "RECONSTRUCTED_NOW"];

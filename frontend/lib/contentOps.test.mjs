@@ -13,6 +13,7 @@ import {
   linkReasonProblems, linked, linksEditable, listHref, listParams, outcomeUncertain, provisionEditBody, provisionHolds, provisionProblems, readListContext,
   refusalCode, requirementBody, requirementHref, requirementProblems, requirementsPath, unlinkProblems, verifyBlockers, RULE_STATUSES, ruleStatusTone,
 } from "./contentOps.ts";
+import { RIGHTS_CLASSES, RIGHTS_NOTE, extractionBlocked, shownText } from "./sourceRights.ts";
 
 const read = (p) => readFileSync(new URL(`../../backend/${p}`, import.meta.url), "utf8").replace(/\r\n/g, "\n");  // CRLF working copies
 const ROUTER = read("app/routers/catalog.py");
@@ -176,7 +177,11 @@ test("coverage: the provisions of a version some definition links, from the defi
   assert.deepEqual(idx.defs.get("rv1").map((d) => d.key), ["D1", "D2"]);
   assert.equal(linkIndex(null).provisions.size, 0);
   // The definitions list carries each definition's linked provisions, as provision rows (with requirement_version_id).
-  assert.match(route('@router.get("/obligation-definitions")'), /d\["provisions"\] = \[to_dict\(p\) for p in provisions\[o\.obligation_definition_id\]\]/);
+  // Each row comes from source_rights.provision_records: the whole row (to_dict), only its protected wording withheld.
+  const list = route('@router.get("/obligation-definitions")');
+  assert.match(list, /records = \{d\["provision_id"\]: d for d in source_rights\.provision_records\(/);
+  assert.match(list, /d\["provisions"\] = \[records\[p\.provision_id\] for p in provisions\[o\.obligation_definition_id\]\]/);
+  assert.match(read("app/engines/source_rights.py"), /def provision_records\([\s\S]*?withhold\(to_dict\(p\), /);
   assert.match(read("app/models.py"), /class Provision\(Base\):[\s\S]*?requirement_version_id: Mapped\[str\]/);
 });
 
@@ -239,4 +244,26 @@ test("after a lost answer, the record decides: same version identity, saved valu
   for (const e of [{ status: 400 }, { status: 403 }, { status: 404 }, { status: 409 }, { status: 422 }, null]) assert.equal(outcomeUncertain(e), false, JSON.stringify(e));
   assert.equal(refusalCode({ status: 409, detail: { error: "DUPLICATE_LINK", message: "x" } }), "DUPLICATE_LINK");
   assert.equal(refusalCode({ status: 409, detail: "plain" }), null);
+});
+
+/* ------------------------------------------------------------------ source rights (lib/sourceRights.ts) */
+
+test("the form offers exactly the classes the backend accepts, each with its meaning", () => {
+  const accepted = read("app/engines/source_rights.py").match(/RightsClass = Literal\[([^\]]+)\]/)[1].match(/[A-Z_]+/g);
+  assert.deepEqual([...RIGHTS_CLASSES], accepted);
+  assert.deepEqual(Object.keys(RIGHTS_NOTE), accepted);
+});
+
+test("extraction is offered only with the permissions the backend asks for", () => {
+  const asked = read("app/engines/catalog.py").match(/for op in \(([^)]+)\) if not source_rights\.permits/)[1].match(/[a-z_]+/g);
+  const all = Object.fromEntries(asked.map((op) => [op, true]));
+  assert.equal(extractionBlocked({ permissions: all }), undefined);
+  for (const op of asked) assert.match(extractionBlocked({ permissions: { ...all, [op]: false } }), /own words/, op);
+  assert.equal(extractionBlocked({}), undefined);  // an answer without permissions: the server decides
+});
+
+test("a withheld field says so and an empty one is not mistaken for it", () => {
+  assert.equal(shownText(null), "Withheld under source rights");
+  assert.equal(shownText("maintain a register"), "maintain a register");
+  assert.equal(shownText(""), "");
 });

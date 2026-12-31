@@ -394,7 +394,8 @@ def get_ctx(request: Request, authorization: str | None = Header(default=None),
             actor = db.get(Actor, x_actor_id)
             if actor is None or actor.status != ACCOUNT_ACTIVE:  # SA5 BE-02: a deactivated account is refused
                 raise HTTPException(401, "Unknown actor")
-            set_principal(db, actor.tenant_id, actor.actor_id)  # PostgreSQL RLS: this request sees only its tenant
+            # PostgreSQL RLS: this request sees only its tenant
+            set_principal(db, actor.tenant_id, actor.actor_id, actor_type=actor.actor_type)
             org_status = tenant_status(db, actor)
         # A self-registered organisation awaiting review (app/registration.py) reaches no route that needs a principal,
         # reads included, whatever roles its people hold: they may only sign in, see their session and its review

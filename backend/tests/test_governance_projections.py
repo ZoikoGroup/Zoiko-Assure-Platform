@@ -75,7 +75,7 @@ def test_legal_hold_place_and_release_record_event_audit_and_outbox_together(cli
     assert out["evidence.hold_placed"].record_seq == placed.record_seq
     rel = out["privacy.legal_hold_released"]
     assert (rel.record_seq, rel.aggregate_type, rel.aggregate_id) == (released.record_seq, "LegalHold", hold_id)
-    assert rel.payload == {"hold_id": hold_id, "evidence_id": eid}  # identifiers only: no reason text, no evidence
+    assert rel.data == {"hold_id": hold_id, "evidence_id": eid}  # identifiers only: no reason text, no evidence
     (h,) = _rows(LegalHold, hold_id=hold_id)
     assert h.status == "RELEASED" and h.released_at is not None
     assert client.post(f"/api/evidence/{eid}/release-hold", headers=H("actor-gc"), json={"reason": "again"}).status_code == 409

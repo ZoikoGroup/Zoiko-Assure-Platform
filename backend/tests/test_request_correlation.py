@@ -62,7 +62,8 @@ def test_work_outside_a_request_has_none(client):
     from app.platform import audit, emit
     with AdminSession() as db:
         audit(db, action="probe.command", object_type="Probe", object_id="1")
-        e = emit(db, event_type="probe.command", aggregate_type="Probe", aggregate_id="1", tenant_id=None, payload={})
+        e = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="1", tenant_id=None,
+                 payload={"home_cell_id": "cell"})
         db.flush()
         assert e.correlation_id is None
         db.rollback()

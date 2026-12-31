@@ -288,7 +288,7 @@ def test_shadow_and_publication_refuse_an_ast_table_verified_before_the_check(cl
     r = client.post(f"/api/rules/drafts/{did}/shadow", headers=H(RELEASE))
     assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_DUPLICATE_ROW", r.text
     r = client.post(f"/api/rules/drafts/{did}/publish", headers=H(RELEASE), json={"label": f"rad-{TAG}", "changelog": "x"})
-    assert r.status_code == 409 and r.json()["detail"] == "Validation failure blocks publication", r.text
+    assert r.status_code == 409 and r.json()["detail"]["message"] == "Validation failure blocks publication", r.text
     assert db_fingerprint() == before
 
 
@@ -565,7 +565,7 @@ def test_approval_shadow_and_publication_refuse_an_unproven_single_match_reviewe
     assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_OVERLAP", r.text
     r = client.post(f"/api/rules/drafts/{verified}/publish", headers=H(RELEASE),
                     json={"label": f"rad-sm-{TAG}", "changelog": "x"})
-    assert r.status_code == 409 and r.json()["detail"] == "Validation failure blocks publication", r.text
+    assert r.status_code == 409 and r.json()["detail"]["message"] == "Validation failure blocks publication", r.text
     assert db_fingerprint() == before
 
 

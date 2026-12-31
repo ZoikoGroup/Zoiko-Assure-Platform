@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import insert, select
 
 from conftest import H, add_principal
 from test_authorization import db_fingerprint
@@ -212,10 +212,9 @@ def test_an_entity_fact_is_resolved_from_this_organisations_legal_entity_only(cl
         db.add(LegalEntity(entity_id=eid, tenant_id=TA, legal_name="Shared Ltd", country="DE", home_cell_id=CELL_ID,
                            subject_id=le_sid))
         db.flush()
-        # Recorded first, so an unscoped, unordered lookup meets it first.
-        db.add(Subject(subject_id=f"s-0foreign-{TAG.lower()}", tenant_id=TB, entity_id=eid, subject_type="LEGAL_ENTITY",
-                       display_name="Foreign row"))
-        db.flush()
+        # Recorded first, so an unscoped, unordered lookup meets it first. Written past the model, which refuses it.
+        db.execute(insert(Subject).values(subject_id=f"s-0foreign-{TAG.lower()}", tenant_id=TB, entity_id=eid,
+                                          subject_type="LEGAL_ENTITY", display_name="Foreign row", active=True))
         db.add(Subject(subject_id=le_sid, tenant_id=TA, entity_id=eid, subject_type="LEGAL_ENTITY", display_name="Shared Ltd"))
         db.add(Subject(subject_id=asset, tenant_id=TA, entity_id=eid, subject_type="AI_ASSET", display_name="Model"))
         db.commit()
