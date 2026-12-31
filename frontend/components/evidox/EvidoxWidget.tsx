@@ -162,8 +162,8 @@ function Panel({ docked }: { docked: boolean }) {
   const busy = s.phase === "sending" || s.handoff.step === "submitting" || s.handoff.step === "unknown";
   const tool = `${btn} w-9 shrink-0 !px-0 text-slate-700 hover:bg-slate-100`;   // five of these share the top bar
   const shell = docked && wide
-    ? `za-panel-in fixed bottom-4 right-4 top-[93px] z-[10000] flex flex-col rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl ${big ? "w-[min(62vw,56rem)]" : "w-[min(40vw,38rem)]"}`
-    : `za-panel-in fixed inset-0 z-[10000] flex flex-col bg-white text-slate-900 shadow-2xl sm:inset-auto sm:bottom-4 sm:right-4 sm:rounded-2xl sm:border sm:border-slate-200 ${big ? "sm:h-[calc(100vh-2rem)] sm:w-[min(56rem,calc(100vw-2rem))]" : "sm:h-[min(40rem,calc(100vh-2rem))] sm:w-[24rem]"}`;
+    ? `za-panel-in fixed bottom-4 right-4 top-[93px] z-[var(--za-chat-z,50)] flex flex-col rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-2xl ${big ? "w-[min(62vw,56rem)]" : "w-[min(40vw,38rem)]"}`
+    : `za-panel-in fixed inset-0 z-[var(--za-chat-z,50)] flex flex-col bg-white text-slate-900 shadow-2xl sm:inset-auto sm:bottom-4 sm:right-4 sm:rounded-2xl sm:border sm:border-slate-200 ${big ? "sm:h-[calc(100vh-2rem)] sm:w-[min(56rem,calc(100vw-2rem))]" : "sm:h-[min(40rem,calc(100vh-2rem))] sm:w-[24rem]"}`;
   return (
     <div ref={panel} role="dialog" aria-modal="false" aria-labelledby={titleId}
       onKeyDown={(e) => { if (e.key !== "Escape") return; if (showHistory) setShowHistory(false); else minimise(); }}
