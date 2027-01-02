@@ -8,8 +8,13 @@ memory. Pinned here:
     across the cases they handled: no obligation; a definition or subject that cannot be found; no snapshot; snapshots
     tied on created_at (the snapshot ID decides, descending); closed earlier revisions (not listed); APPROVED and other
     exception states; another organisation's rows naming the same obligation lineage;
+  * the open-exception count is of the approved exceptions in force at the read (T2 product-owner decision): an expired
+    or not yet started approved exception is not counted, as no other state is;
   * the number of SQL statements does not grow with the number of obligations;
   * the order stays the record order (record_from_seq, then revision ID), ties included;
+  * `current_assurance`, added since (H-A), is the exact per-snapshot answer; what it may state is in
+    test_current_assurance.py, and which period it is of in test_current_period.py (the snapshots here are of one period,
+    which contains the day the register is read on);
   * at the API, an organisation sees only its own obligations and counts, and a caller without dossier read is refused.
 
 Synthetic rows are written inside a transaction that is rolled back and the route function is called on it; the API
@@ -25,12 +30,16 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select
 
 from conftest import H, add_principal
+from key_evidence_support import today_is
 
 TAG = secrets.token_hex(3).lower()
 AT = datetime(2026, 3, 4, 5, 6, 7, 123456, tzinfo=timezone.utc)
+# The end of the synthetic exceptions' validity: still ahead whenever the suite runs, so they are in force at the read
+# (the register counts only approved exceptions in force then, T2).
+IN_FORCE_UNTIL = datetime.now(timezone.utc) + timedelta(days=365)
 LARGE = 400
 
 
@@ -38,6 +47,11 @@ LARGE = 400
 def _app(client):
     """The schema and the seeded catalogue (obligation definitions) exist once the application has started."""
     return client
+
+
+@pytest.fixture(autouse=True)
+def within_the_period(monkeypatch):
+    today_is(monkeypatch, 2026, 3, 20)
 
 
 @contextmanager
@@ -65,9 +79,13 @@ def _count(db, fn):
 
 
 def _reference(db, tenant):
-    """The register as the per-row reads built it (the route before this change), for comparison only."""
+    """The register as the per-row reads built it (the route before this change), for comparison only, with each row's
+    current assurance as the exact check of its snapshot gives it (engines/assurance.py not_current_because); its
+    open-exception count states the T2 rule on its own: approved, and in force at the read."""
+    from app.engines.assurance import not_current_because
+    from app.routers import assurance as register
     from app.models import AssuranceSnapshot, ExceptionRecord, ObligationDefinition, ObligationInstance, Subject
-    from app.platform import to_dict
+    from app.platform import current_watermark, to_dict, utc_instants
     from app.routers.assurance import _missing
     out = []
     for o in db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant,
@@ -76,17 +94,32 @@ def _reference(db, tenant):
         d = to_dict(o)
         od = db.get(ObligationDefinition, o.obligation_definition_id)
         subject = db.get(Subject, o.subject_id)
-        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind} if od else
-                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind"))
+        d["definition"] = ({"key": od.key, "title": od.title, "schedule_kind": od.schedule_kind,
+                            "coverage_mode": od.coverage_mode} if od else  # GLS-REQ-018 (test_coverage_mode_reads)
+                           _missing("obligation_definition_id", o.obligation_definition_id, "key", "title", "schedule_kind",
+                                    "coverage_mode"))
         d["subject"] = to_dict(subject) if subject else _missing("subject_id", o.subject_id, "display_name")
         snap = db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == tenant,
                                                           AssuranceSnapshot.obligation_lineage_id == o.lineage_id)
                           .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())
                           ).scalars().first()
         d["latest_snapshot"] = {k: v for k, v in to_dict(snap).items() if k not in ("segments", "dependency_manifest")} if snap else None
+        why = not_current_because(db, snap, "probe") if snap else None
+        shown = {k: getattr(snap, k) if snap else None for k in ("snapshot_id", "period_from", "period_to", "perspective",
+                                                                 "record_cutoff_seq", "created_at")}
+        known = current_watermark(db)
+        d["current_assurance"] = utc_instants({
+            "status": "NO_SNAPSHOT" if snap is None else "NOT_CURRENT" if why else snap.state,
+            "state": snap.state if snap and not why else None, **shown, "not_current_because": why,
+            "valid_at": datetime(2026, 3, 20, 12, tzinfo=timezone.utc),
+            "record_watermark": {"cell_id": known["cell_id"], "record_seq": known["record_seq"]}})
+        now = register.datetime.now(timezone.utc)  # the read's own clock (within_the_period)
         d["open_exceptions"] = db.query(ExceptionRecord).filter(ExceptionRecord.tenant_id == tenant,
                                                                 ExceptionRecord.target_id == o.lineage_id,
-                                                                ExceptionRecord.state == "APPROVED").count()
+                                                                ExceptionRecord.state == "APPROVED",
+                                                                ExceptionRecord.valid_from <= now,
+                                                                or_(ExceptionRecord.valid_to.is_(None),
+                                                                    ExceptionRecord.valid_to > now)).count()
         out.append(d)
     return out
 
@@ -127,9 +160,12 @@ class _World:
         return next_record_seq(self.db)
 
     def tenant(self):
-        from app.models import Tenant
+        from app.db import CELL_ID
+        from app.models import LegalEntity, Tenant
         t = self._id("t")
         self.db.add(Tenant(tenant_id=t, legal_name=f"{t} Group", contracting_region="EU"))
+        self.db.flush()
+        self.db.add(LegalEntity(entity_id=f"{t}-e", tenant_id=t, legal_name=f"{t} Ltd", country="DE", home_cell_id=CELL_ID))
         self.db.flush()
         return t
 
@@ -166,11 +202,11 @@ class _World:
             created_by="probe", created_at=at))
         return sid
 
-    def exception(self, tenant, target, state):
+    def exception(self, tenant, target, state, *, valid_from=AT, valid_to=IN_FORCE_UNTIL):
         from app.models import ExceptionRecord
         self.db.add(ExceptionRecord(exception_id=self._id("x"), tenant_id=tenant, target_type="OBLIGATION",
                                     target_id=target, reason="probe", state=state, requested_by="probe",
-                                    valid_from=AT, valid_to=AT + timedelta(days=90), record_seq=self.seq()))
+                                    valid_from=valid_from, valid_to=valid_to, record_seq=self.seq()))
 
     def flush(self):
         self.db.flush()
@@ -218,6 +254,8 @@ def test_the_register_is_the_per_row_result_on_mixed_data():
         no_subject = w.obligation(a, missing_subject, w.defs[2])
         for state in ("APPROVED", "APPROVED", "PENDING_APPROVAL", "REJECTED", "REVOKED"):
             w.exception(a, tied, state)
+        w.exception(a, tied, "APPROVED", valid_to=AT + timedelta(days=9))                  # expired: not counted
+        w.exception(a, tied, "APPROVED", valid_from=IN_FORCE_UNTIL - timedelta(days=30))   # not started: not counted
         w.exception(a, no_subject, "APPROVED")
         # Another organisation naming the same lineage: never counted, never shown.
         w.exception(b, tied, "APPROVED")
@@ -234,7 +272,8 @@ def test_the_register_is_the_per_row_result_on_mixed_data():
         assert by[tied]["open_exceptions"] == 2 and by[no_subject]["open_exceptions"] == 1
         assert by[no_snapshot]["latest_snapshot"] is None and by[no_snapshot]["open_exceptions"] == 0
         assert by[no_definition]["definition"] == {"obligation_definition_id": f"{w.p}-no-such-definition", "key": None,
-                                                   "title": None, "schedule_kind": None, "missing": True}
+                                                   "title": None, "schedule_kind": None, "coverage_mode": None,
+                                                   "missing": True}
         assert by[no_subject]["subject"] == {"subject_id": missing_subject, "display_name": None, "missing": True}
         assert len([o for o in got if o["lineage_id"] == no_snapshot]) == 1  # closed revisions are not listed
         _, got_b = _measure(db, _register, b)
@@ -270,11 +309,11 @@ def test_the_statement_count_does_not_grow_with_the_register(n):
         before, old = _measure(db, _reference, t)
         _same(got, old)
         assert len(got) == n
-        assert statements == 5, statements  # obligations, definitions, subjects, latest snapshots, exception counts
+        assert statements == 6, statements  # obligations, definitions, subjects, watermark, snapshots, exception counts
         assert before >= 1 + 2 * n          # the per-row reads: at least a snapshot and a count per obligation
 
 
-def test_a_larger_register_is_the_same_and_stays_at_five_statements(capsys):
+def test_a_larger_register_is_the_same_and_stays_at_six_statements(capsys):
     with _session() as db:
         w = _World(db, "large")
         t = w.tenant()
@@ -288,7 +327,7 @@ def test_a_larger_register_is_the_same_and_stays_at_five_statements(capsys):
                 runs.append(time.perf_counter() - start)
             timings[name] = (statements, min(runs), out)
         _same(timings["batched"][2], timings["per_row"][2])
-        assert timings["batched"][0] == 5 and len(timings["batched"][2]) == LARGE
+        assert timings["batched"][0] == 6 and len(timings["batched"][2]) == LARGE
         with capsys.disabled():
             print(f"\n[obligation register, {LARGE} obligations] batched: {timings['batched'][0]} statements, "
                   f"{timings['batched'][1] * 1000:.1f} ms; per-row: {timings['per_row'][0]} statements, "

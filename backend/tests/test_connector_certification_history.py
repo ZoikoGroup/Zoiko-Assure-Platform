@@ -95,7 +95,7 @@ def test_a_certification_change_records_history_audit_and_outbox_together(client
         f"SUSPENDED|{entra.runtime_health}")  # audit contract unchanged
     (o,) = [x for x in _rows(OutboxEvent, aggregate_id=cid) if x.record_seq == ev.record_seq]
     assert (o.event_type, o.tenant_id) == ("connector.certification_changed", None)
-    assert o.payload == {  # ZA-EVT-001 STATE_CHANGED profile; no free-text reason (EVT-REQ-025)
+    assert o.data == {  # ZA-EVT-001 STATE_CHANGED profile; no free-text reason (EVT-REQ-025)
         "resource_id": cid,
         "prior_state": {"certification": entra.certification, "runtime_health": entra.runtime_health},
         "new_state": {"certification": "SUSPENDED", "runtime_health": entra.runtime_health},

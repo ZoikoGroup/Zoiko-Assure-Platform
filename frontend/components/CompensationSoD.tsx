@@ -11,7 +11,7 @@ export function CompensationSoDNote({ id, stage }: { id?: string; stage: "propos
       <Notice tone={stage === "approve" ? "warn" : "info"}>
         <p className="font-medium">Separation of duties</p>
         <ul className="mt-1 list-disc space-y-0.5 pl-5">
-          <li>Designing a compensation, or owning the controls it relies on, is a separate duty from giving its final assurance approval (ZA-IAM-001 §10).</li>
+          <li>Designing a compensation, or owning the controls it relies on, is a separate duty from giving its final assurance approval.</li>
           <li>Where policy marks a compensation material, the final approval should come from an independently authorised assurance or risk reviewer.</li>
           <li>Where dual approval is required, one person must not fill more than one approval role, including through linked accounts.</li>
         </ul>

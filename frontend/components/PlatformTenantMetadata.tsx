@@ -1,26 +1,29 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Activity, Building2, CircleOff, Clock, Layers, RefreshCw, Settings2 } from "lucide-react";
-import { api, errText } from "@/lib/api";
+import { errText } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
+import { registryFigures } from "@/lib/registryFigures";
 import { Alert, Button, EmptyState, ErrorState, Skeleton, StateBadge, TBody, THead, Table, Td, Th, Tr, DescriptionList } from "./ds";
 import {
   OrganisationStatus, RegistryHeading, RegistryScope, RegistrySection, SortChip, type RegistryEntity, type RegistryOrg,
 } from "./PlatformAdmin";
 import { count, fmtUtcSeconds } from "./platformQueue";
+import { useRegistrySnapshot } from "./RegistrySnapshot";
 import { usePageTitle, useSortedRows } from "./ui";
 
 /* Tenant Metadata: a registry-wide, read-only summary of what the platform records about every customer organisation
    (placement, residency and lifecycle), for the Zoiko Super Admin (Platform Control Plane).
 
    One source only: the organisation registry, GET /platform/organisations (routers/platform.py `_view`), the read the
-   Super Admin role is served (manage_organisations). It is read once when the page opens and once per Refresh or Try
-   again, never on a timer and never retried on its own, because each read is recorded in the platform's
-   administrative audit trail (platform.organisation_registry_read). No organisation's own record is requested
+   Super Admin role is served (manage_organisations). It comes from the shared registry snapshot (SA4 · FE-04,
+   components/RegistrySnapshot.tsx): read once for every Super Admin screen and again on Refresh or Try again, never on a
+   timer, because each read is recorded in the platform's administrative audit trail
+   (platform.organisation_registry_read). No organisation's own record is requested
    (GET /platform/organisations/{id} records a view in that organisation's audit trail), and nothing is changed: editing,
    suspending and appointing admins stay in Tenants & Entities, which each organisation name links to.
 
@@ -76,37 +79,17 @@ function toRegistry(body: unknown): Registry {
   return { orgs, skippedOrgs, skippedEntities };
 }
 
-/** The registry, read on mount and on each explicit request. A read that fails keeps the last good rows on screen. */
+/** The registry, from the shared snapshot (components/RegistrySnapshot.tsx, SA4 · FE-04): read only if no Super Admin
+ *  screen has read it yet, and again on Refresh. A read that fails keeps the last good rows on screen, as before. */
 function useRegistry() {
-  const [data, setData] = useState<Registry | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
-  const [readAt, setReadAt] = useState<string | null>(null);
-  const seq = useRef(0);
-
-  const read = useCallback(async () => {
-    const id = ++seq.current;
-    setLoading(true);
-    setError(null);
-    try {
-      // A literal path, so the backend's frontend-contract test (test_sidebar_integration.py) checks this call.
-      const registry = toRegistry(await api<unknown>("/platform/organisations"));
-      if (id !== seq.current) return;  // superseded, or the page closed
-      setData(registry);
-      setReadAt(new Date().toISOString());
-    } catch (e) {
-      if (id === seq.current) setError(e);
-    } finally {
-      if (id === seq.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void read();
-    return () => { seq.current++; };
-  }, [read]);
-
-  return { data, error, loading, readAt, read };
+  const snapshot = useRegistrySnapshot();
+  const { ensure, refresh } = snapshot;
+  useEffect(() => { void ensure(); }, [ensure]);
+  const data = useMemo(() => (snapshot.data ? toRegistry(snapshot.data) : null), [snapshot.data]);
+  const read = useCallback(async () => { await refresh(); }, [refresh]);
+  // Nothing read yet counts as loading, so the page opens on its loading state rather than an empty one.
+  const loading = snapshot.loading || (!snapshot.data && !snapshot.error);
+  return { data, error: snapshot.error, loading, readAt: snapshot.readAt, changedAt: snapshot.changedAt, read };
 }
 
 /* -------------------------------------------------------------------------------------------------- formatting */
@@ -131,7 +114,7 @@ const orgHref = (tenantId: string) => `/organisations/${encodeURIComponent(tenan
 export function PlatformTenantMetadata() {
   const { setTitle } = usePageTitle();
   useEffect(() => { setTitle(TITLE); return () => setTitle(""); }, [setTitle]);
-  const { data, error, loading, readAt, read } = useRegistry();
+  const { data, error, loading, readAt, changedAt, read } = useRegistry();
   const orgs = useMemo(() => data?.orgs ?? [], [data]);
   const entities = useMemo(() => orgs.flatMap((o) => o.entities.map((e) => ({ ...e, org: o }))), [orgs]);
   const firstLoad = loading && !data;
@@ -141,10 +124,11 @@ export function PlatformTenantMetadata() {
       <RegistryHeading kicker="Zoiko platform administration" title={TITLE}
         actions={<div className="flex flex-wrap items-center gap-x-4 gap-y-2 xl:justify-end">
           <p className="type-caption text-fg-muted">
-            Last read:{" "}
+            Registry read:{" "}
             {readAt
               ? <time dateTime={readAt} className="font-semibold tabular-nums text-fg-secondary">{fmtUtcSeconds(readAt)}</time>
               : <span className="font-semibold text-fg-secondary">{loading ? "reading…" : "not yet"}</span>}
+            {readAt && changedAt && <>, with your changes since</>}
           </p>
           <Button variant="secondary" icon={RefreshCw} loading={loading} onClick={() => void read()}>{loading ? "Reading…" : "Refresh"}</Button>
         </div>}>
@@ -156,8 +140,8 @@ export function PlatformTenantMetadata() {
 
       <RegistryScope>
         <span className="font-semibold text-fg">Registry metadata only, read-only.</span> Every read of the organisation registry, including each Refresh,
-        is recorded in the platform&apos;s administrative audit trail. This page reads it once when it opens and again only when you ask. Changes to an
-        organisation are made in Tenants &amp; Entities.
+        is recorded in the platform&apos;s administrative audit trail. One read is shared by every Super Admin screen and made again only when you
+        select Refresh. Changes to an organisation are made in Tenants &amp; Entities.
       </RegistryScope>
 
       {firstLoad ? <MetadataLoading /> : !data ? (
@@ -202,15 +186,19 @@ export function PlatformTenantMetadata() {
 type Row = Entity & { org: Org };
 
 function PlacementSummary({ orgs, entities }: { orgs: Org[]; entities: Row[] }) {
+  // Organisations per contracting region and legal entities per home cell are the Command Center's figures too: both
+  // come from lib/registryFigures.ts (SA4 · FE-06), so the two screens cannot disagree. Not recorded is the empty key.
+  const f = useMemo(() => registryFigures(orgs), [orgs]);
+  const asRows = (counts: { key: string | null; n: number }[]) => counts.map((c) => ({ key: c.key ?? "", n: c.n }));
   return (
     <RegistrySection title="Placement summary"
       description={`Counted from the registry: ${count(orgs.length, "organisation")} and ${count(entities.length, "legal entity", "legal entities")}. Placement is assigned by the server when an organisation or entity is registered.`}>
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <Tally title="Organisations by contracting region" rows={tally(orgs.map((o) => o.contracting_region))} unit="organisation" />
+        <Tally title="Organisations by contracting region" rows={asRows(f.regions)} unit="organisation" />
         <Tally title="Organisations by isolation tier" rows={tally(orgs.map((o) => o.isolation_tier))} unit="organisation" code />
         <Tally title="Organisations by status" rows={tally(orgs.map((o) => o.status))} unit="organisation"
           render={(k) => (k ? <OrganisationStatus status={k} /> : <span className="text-fg-muted">{NOT_RECORDED}</span>)} />
-        <Tally title="Legal entities by home cell" rows={tally(entities.map((e) => e.home_cell_id))} unit="legal entity" units="legal entities" code />
+        <Tally title="Legal entities by home cell" rows={asRows(f.entitiesByCell)} unit="legal entity" units="legal entities" code />
         <Tally title="Legal entities by region" rows={tally(entities.map((e) => e.region ?? ""))} unit="legal entity" units="legal entities" />
         <Tally title="Legal entities by country" rows={tally(entities.map((e) => e.country))} unit="legal entity" units="legal entities" code />
       </div>

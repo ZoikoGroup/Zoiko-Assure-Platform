@@ -31,12 +31,17 @@ Zoiko-Assure-Platform/
 │   ├── tools/               # one-off import of the old SQLite demo database
 │   ├── verifier/            # offline audit-package verifier
 │   ├── requirements.txt
+│   ├── Dockerfile           # backend image, with requirements.lock.txt
 │   └── .env.example         # backend configuration template
 ├── frontend/                # Next.js web application
 │   ├── app/                 # routes (App Router)
 │   ├── components/          # application shell, navigation, shared UI
 │   ├── lib/                 # API client, roles, formatting
+│   ├── Dockerfile           # frontend image
 │   └── .env.example         # frontend configuration template
+├── docker-compose.yml       # the whole stack on one machine, for development (docs/docker.md)
+├── docker/                  # set-up of the stack's own database
+├── .env.example             # settings of the Docker stack only
 ├── docs/                    # migrations runbook, CI/CD, architecture audit, roadmap, decision briefs
 ├── .github/                 # CI and deployment workflows, CI helper scripts
 ├── ARCHITECTURE.md
@@ -61,7 +66,7 @@ keys, and is git-ignored.
 | Organisations and tenancy | Customer organisations (tenants), legal entities and subjects. A platform Super Admin keeps the organisation registry, with no access to customer evidence | Implemented for a single cell (`eu-west-cell-a`) |
 | Identity and authorisation | Password sign-in, server-side sessions, and an authorisation guard on every state-changing route | Partial: no SSO, SCIM or MFA, and the browser token is kept in `localStorage` (P-12, I-06) |
 | Database enforcement | PostgreSQL 17 with row-level security on 41 tenant tables, an append-only ledger and audit log, immutable completed results and published catalogue, and versioned migrations | Implemented, with open findings: the runtime role can switch on the RLS bypass (I-01), RLS is not forced (P-02), and the owner role can disable the immutability triggers (A10) |
-| Audit history and events | Append-only audit log of state transitions and a transactional outbox | Partial: outbox events are written but not delivered to a broker (P-04) |
+| Audit history and events | Append-only audit log of state transitions and a transactional outbox | Partial: outbox events are written to a checked contract, and the publishing step exists, but no broker is chosen, so nothing is delivered yet (P-04) |
 
 The IDs in the State column are findings in the [architecture audit](docs/backend-architecture-audit.md).
 
@@ -121,7 +126,7 @@ HKDF, HMAC-SHA256 and Ed25519 signatures. A single process serves every route un
 **Persistence:** PostgreSQL 17 is the only runtime database. The API refuses to start without `DATABASE_URL`, and
 SQLite is allowed only for isolated test runs. Two roles are used:
 - `assure_app`: the runtime role. It is not the owner and is subject to row-level security. Every request runs as this role, with the caller's tenant set on its transaction.
-- `assure`: the owner role. It applies migrations and runs the start-up checks, account bootstrap and demo seed.
+- `assure`: the owner role. `python -m app.migrate upgrade` uses it to apply migrations, create the bootstrap accounts and, with `ZA_DEMO_MODE=1`, seed the demo fixture. API start-up never seeds or creates accounts.
 
 **Files outside the database:** evidence payloads, packages, checkpoints and development keys live in `backend/var/`.
 Payloads can't be decrypted without the matching keys, so back up `backend/var/` together with the database.
@@ -156,7 +161,7 @@ Run migrations only through the project's command, from `backend/`:
 ```
 
 **Rules:**
-- **Start-up is read-only.** The API checks that both roles reach the same database, that the schema is at this build's head revision, and that the runtime role is least-privilege. Otherwise it refuses to start. It never creates or changes the schema.
+- **Start-up is read-only.** The API checks that both roles reach the same database, that the server does not record it as one of another environment, that the schema is at this build's head revision, and that the runtime role is least-privilege. Otherwise it refuses to start. It never creates or changes the schema.
 - **Back up before you upgrade** a database that holds data, following the [migrations runbook](docs/database-migrations.md).
 - **`downgrade` is for disposable databases and rehearsals only.** Never run it against your development database.
 - **Never stamp a revision by hand.** Running raw `alembic upgrade`, `stamp` or `downgrade` is refused.
@@ -171,7 +176,9 @@ database that is already migrated. It never creates tables. The import:
 - inserts only, so a repeat run adds nothing;
 - runs in one transaction;
 - re-verifies every tenant's evidence ledger;
-- opens the SQLite file read-only.
+- opens the SQLite file read-only;
+- runs in development and test only, with the settings of the target's own API;
+- needs the keys that the old database was written with in `ZA_DATA_DIR`, and refuses a database of another installation.
 
 Its docstring lists every guarantee. Back up first, then dry-run, then apply, from `backend/`:
 
@@ -183,6 +190,9 @@ New-Item -ItemType Directory -Force var\backups | Out-Null
 ```
 
 ## Local Development
+
+Two ways, each with a database of its own: everything in containers ([docs/docker.md](docs/docker.md)), or the services on
+the machine itself, as described here. Both use ports 5173 and 8000, so run one at a time.
 
 The commands are for Windows PowerShell and start in the repository root.
 
@@ -240,6 +250,9 @@ In `backend\.env`:
 
 Both point at `127.0.0.1:5433/assure`. Real environment variables override `backend\.env`.
 
+`ZA_ENVIRONMENT=development` comes with the template. It has no default: without it, the API does not start and
+`app.migrate upgrade` changes nothing.
+
 The frontend needs no configuration for local use. To change the API address, copy `frontend\.env.example` to
 `frontend\.env.local`.
 
@@ -255,6 +268,19 @@ Set-Location backend
 .\.venv\Scripts\python.exe -m app.migrate check     # expect "check passed"
 Set-Location ..
 ```
+
+**Create the two keys, once per installation.** With `ZA_DEMO_MODE=1`, `upgrade` has already done this for an empty
+database. Otherwise, put your name in place of `<you>`:
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.migrate provision-evidence-key --operator "<you>"   # without it, no evidence can be captured
+.\.venv\Scripts\python.exe -m app.migrate provision-signing-key --operator "<you>"    # without it, nothing can be signed
+Set-Location ..
+```
+
+A second run changes nothing. A lost key is never replaced: restore it from your backup of `backend\var`
+([runbook](docs/ci-cd.md#keys-of-an-installation)).
 
 ### 5. Start the backend and frontend (two terminals)
 
@@ -277,21 +303,22 @@ Open the app at exactly **http://localhost:5173**: `ZA_CORS` allows only that or
 
 ### 6. Sign in
 
-Open http://localhost:5173 and you are sent to `/login`. A normal start seeds nothing, so accounts come from one of two
-places.
+Open http://localhost:5173 and you are sent to `/login`. Starting the API never seeds data or creates an account.
+Apart from self-registration, accounts come from one of two places, both handled by `python -m app.migrate upgrade`
+(step 4) each time it runs.
 
-**Bootstrap accounts.** These are created at start-up from `ZA_BOOTSTRAP_*` settings in `backend\.env`; the template
-documents each one.
+**Bootstrap accounts.** `app.migrate upgrade` creates these from the `ZA_BOOTSTRAP_*` settings in `backend\.env`; the
+template documents each one.
 - A Super Admin, who manages customer organisations and has no access to customer data.
 - An Organisation Admin, for an organisation that already exists.
 
-**Demo mode.** With `ZA_DEMO_MODE=1` and a local `ZA_DEMO_PASSWORD`, the first start on an **empty** database does two
-things:
-- It loads the synthetic **Customer Zero** fixture: Zoiko Group, with a UK and an EU entity, AI assets, the DORA / AI Act / UK GDPR catalogue, signed rule releases, evidence, exceptions and snapshots.
-- It creates a demo account for every seeded person, as `<actor-id>@zoiko.example` with the password you chose.
+**Demo mode.** With `ZA_DEMO_MODE=1` and a local `ZA_DEMO_PASSWORD`, `app.migrate upgrade` does two things:
+- On an **empty** database, it loads the synthetic **Customer Zero** fixture: Zoiko Group, with a UK and an EU entity, AI assets, the DORA / AI Act / UK GDPR catalogue, signed rule releases, evidence, exceptions and snapshots.
+- It gives the password you chose to the fixture's 13 sign-in accounts, `<actor-id>@zoiko.example`, if they have none. No other account ever gets it: not a real, self-registered, bootstrap, deactivated or SSO-linked account, and not a fixture account that has since been changed. An existing password is never replaced.
 
-If the frontend also has `NEXT_PUBLIC_ZA_DEMO_MODE=1`, the sign-in page lists the account emails. It never shows a
-password.
+With `ZA_ENVIRONMENT=development` (or `test`) in `backend\.env` and `NEXT_PUBLIC_ZA_DEMO_MODE=1` in a development
+frontend (`next dev`), the sign-in page lists those fixture accounts' emails, names and roles. It never lists another
+account or an organisation, and never shows a password.
 
 | Demo account | Try |
 |---|---|
@@ -312,8 +339,8 @@ How sign-in behaves:
 
 ### PostgreSQL in Docker (alternative)
 
-The repository has no Docker Compose file or application images. On a machine without a local PostgreSQL service,
-run PostgreSQL alone in a container on the same port, then continue from step 3:
+To run everything in containers, see [docs/docker.md](docs/docker.md). To run only PostgreSQL in one, on a machine without
+a local PostgreSQL service, use the same port, then continue from step 3:
 
 ```powershell
 docker run -d --name zoiko-assure-pg --restart unless-stopped -e POSTGRES_USER=assure -e POSTGRES_PASSWORD=<owner-password> -e POSTGRES_DB=assure -p 127.0.0.1:5433:5432 -v zoiko_assure_pgdata:/var/lib/postgresql/data postgres:17-alpine
@@ -328,12 +355,14 @@ The full list is in `backend/.env.example` and `frontend/.env.example`.
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | *(required)* | Runtime role (`assure_app`). Without it the API refuses to start |
-| `DATABASE_ADMIN_URL` | = `DATABASE_URL` | Owner role: migrations, start-up checks, account bootstrap, demo seed |
+| `DATABASE_ADMIN_URL` | = `DATABASE_URL` | Owner role, for `python -m app.migrate`: migrations, account bootstrap and demo seed (never at API start-up) |
+| `ZA_ENVIRONMENT` | *(required)* | `development`, `test`, `staging` or `production`, exactly. Without it the API refuses to start |
+| `ZA_KEY_PROVIDER` | *(unset)* | Where the evidence master key and the signing key are kept. Unset or `file`: local files, in development and test only. Staging and production need a managed provider, and there is none yet, so the API refuses to start there |
 | `ZA_DB_CONNECT_TIMEOUT` | `10` | Seconds to wait for a PostgreSQL connection |
 | `ZA_DATA_DIR` | `backend/var` | Evidence store, packages, checkpoints, development keys |
 | `ZA_CORS` | `http://localhost:5173` | Allowed browser origins (exact origins only) |
 | `ZA_SESSION_HOURS` | `8` | Session lifetime |
-| `ZA_DEMO_MODE` | `0` | `1` seeds the Customer Zero fixture into an empty database |
+| `ZA_DEMO_MODE` | `0` | `1`: `python -m app.migrate upgrade` seeds the synthetic Customer Zero fixture into an empty database and gives `ZA_DEMO_PASSWORD` to its sign-in accounts only. Development and test only; `/api/health` reports it as `demo_mode` |
 | `ZA_DEMO_PASSWORD` | *(none)* | Local demo password. Never commit it |
 | `ZA_BOOTSTRAP_*` | *(none)* | One-time Super Admin and Organisation Admin accounts |
 | `ZA_TSA_URL` | *(unset)* | Records the intended RFC 3161 timestamp service. Timestamping is not implemented yet: checkpoints stay `TSA_PENDING` |
@@ -370,23 +399,30 @@ skipped.
 ### Tests on PostgreSQL
 
 The full suite includes the row-level security, migration, immutability and snapshot proofs. It needs:
-- an **empty** PostgreSQL test database, which it migrates and seeds itself;
-- `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL` set to that database.
+- an **empty** PostgreSQL test database, which it migrates and seeds itself, recorded as a test database by the server's
+  superuser (the `ALTER DATABASE` below);
+- `ZA_TEST_DATABASE_URL` and `ZA_TEST_DATABASE_ADMIN_URL` set to that database;
+- `ZA_ENVIRONMENT` set to `test`.
+
+On any other database it stops before the first test and changes nothing. The name doesn't count: a database called
+`assure_test` is refused until it is recorded as one. Never record a database that holds anything you want to keep.
 
 It never reads `DATABASE_URL`. You can keep both variables in `backend\.env` and load them into the session:
 
 ```powershell
 # once, or whenever the test database holds data from an earlier run (as the PostgreSQL superuser; deletes test data only):
 #   DROP DATABASE IF EXISTS assure_test;  CREATE DATABASE assure_test OWNER assure;
+#   ALTER DATABASE assure_test SET zoiko_assure.environment = 'test';
 Set-Location backend
 Get-Content .env | Where-Object { $_ -match '^ZA_TEST_DATABASE_(ADMIN_)?URL=' } | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "Env:$k" $v }
+$env:ZA_ENVIRONMENT = "test"
 .\.venv\Scripts\python.exe -m pytest -q
-Remove-Item Env:ZA_TEST_DATABASE_URL, Env:ZA_TEST_DATABASE_ADMIN_URL
+Remove-Item Env:ZA_ENVIRONMENT, Env:ZA_TEST_DATABASE_URL, Env:ZA_TEST_DATABASE_ADMIN_URL
 ```
 
 Roles belong to the whole PostgreSQL server, not one database. Use the same `assure_app` password in the test URLs as
-in `DATABASE_URL`. Otherwise the test run's migration step changes the runtime role's password, and the development
-API can no longer connect.
+in `DATABASE_URL`. With another one the tests refuse to run, because setting them up would change the runtime role's
+password and the development API could no longer connect.
 
 ### Frontend checks
 
@@ -401,11 +437,13 @@ npm run build        # production build (next build)
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` defines five jobs:
+`.github/workflows/ci.yml` defines seven jobs:
 - `frontend`: the frontend checks above.
 - `backend-unit`: the SQLite backend suite.
 - `backend-postgres`: the full backend suite on a disposable PostgreSQL 17. Its test gate requires minimum counts of RLS, migration, immutability and snapshot-determinism tests.
 - `security`: a repository hygiene scan, and an npm advisory report that does not block.
+- `docker`: builds the container images and checks the Compose stack on a database of its own.
+- `restore`: backs up, restores and verifies a disposable installation.
 - `ci-success`: the single required check. It passes only when every other job succeeds.
 
 See [docs/ci-cd.md](docs/ci-cd.md).
@@ -417,10 +455,12 @@ See [docs/ci-cd.md](docs/ci-cd.md).
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design, code map, request flow, security model, invariants, glossary |
 | [docs/database-migrations.md](docs/database-migrations.md) | Migration runbook: states, backups, recovery, writing a migration |
 | [docs/ci-cd.md](docs/ci-cd.md) | CI jobs and gates, deployment workflow, environment secrets |
+| [docs/docker.md](docs/docker.md) | Running everything in containers: first start, migrations, backup and restore |
 | [docs/backend-architecture-audit.md](docs/backend-architecture-audit.md) | Backend audit against the specifications, findings, implementation status, security review |
 | [docs/backend-architecture-roadmap.md](docs/backend-architecture-roadmap.md) | Staged remediation plan and its status |
 | [docs/backend-decision-brief-snapshot-versioning.md](docs/backend-decision-brief-snapshot-versioning.md) | Decisions needed on snapshot manifest format and engine versioning |
 | [docs/backend-decision-brief-content-signature-trust.md](docs/backend-decision-brief-content-signature-trust.md) | Decisions needed on content-release signature trust |
+| [governance/adr/register.yaml](governance/adr/register.yaml) | Architecture decisions of the applicability and assurance engines, and what is still undecided. None is accepted yet |
 | [docs/frontend-backend-build-plan.md](docs/frontend-backend-build-plan.md), [backend/backend-build-plan.md](backend/backend-build-plan.md), [frontend/frontend-build-plan.md](frontend/frontend-build-plan.md) | Build plans |
 
 The ZA-* engineering specifications (ARCH, DOM, PRD, GLS, DAT, TEN, IAM, SEC, APP, RUL, TIM, STA, EVD, IPE, TRC, QA
@@ -433,7 +473,7 @@ and others) are kept outside this repository.
 Development stand-ins that must be replaced before production:
 - **Keys:** a local file-based key store (`backend/var/keys/`) stands in for a cloud KMS/HSM. One signing key signs checkpoints, packages and content releases.
 - **Identity:** local password sign-in stands in for OIDC/SAML federation and SCIM provisioning. The session token is kept in browser `localStorage`.
-- **Runtime:** one process plays one cell (`eu-west-cell-a`). Outbox events are not relayed to a broker.
+- **Runtime:** one process plays one cell (`eu-west-cell-a`). Outbox events are not relayed to a broker: `backend/app/event_delivery.py` publishes them in order with retries, but no broker (OPEN-05) and nothing to run it are chosen yet. `python -m app.event_delivery status` shows what is waiting or held, and `release` sends a held event again.
 - **Timestamping:** RFC 3161 timestamping of checkpoints is not implemented.
 
 **Production:** nothing in this README is production configuration, and no hosting target exists yet (G-10). When a
@@ -441,6 +481,7 @@ production database is provisioned:
 - Use PostgreSQL 17 with the same two roles: an owner for schema changes (`NOSUPERUSER CREATEROLE`) and a non-owner runtime role (`NOBYPASSRLS`). The API refuses to start if the runtime role is over-privileged.
 - Supply both database URLs from the deployment's secret store, as `ZA_DATABASE_URL` and `ZA_MIGRATION_DATABASE_URL`. Never put them in a committed file. Use TLS (`?sslmode=verify-full`) and credentials separate from local ones.
 - Schema changes run in the deploy workflow's migration step, after a pre-migration backup. The backup step is not implemented yet.
-- Keep `ZA_DEMO_MODE=0` and set `ZA_CORS` to the real origin. Never run the SQLite import tool against a production database.
+- Set `ZA_ENVIRONMENT`. Staging and production also need a managed key provider, which is not chosen or built yet, and never use local key files.
+- Keep `ZA_DEMO_MODE=0` (`app.migrate upgrade` refuses demo mode there) and set `ZA_CORS` to the real origin. Never run the SQLite import tool against a production database.
 
 See [docs/ci-cd.md](docs/ci-cd.md).

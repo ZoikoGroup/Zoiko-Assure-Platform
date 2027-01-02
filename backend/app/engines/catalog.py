@@ -30,7 +30,7 @@ from sqlalchemy import select
 from ..models import (ContentRelease, FactDefinition, Instrument, ObligationDefinition, Provision, RegulatorySource,
                       RequirementVersion, RuleVersion)
 from ..platform import audit, emit, next_record_seq, sha256_hex, to_dict
-from . import selection
+from . import selection, source_rights
 from .selection import AmbiguousSelection
 
 # ZA-GLS-001 §04: machine code -> allowed next states.
@@ -103,22 +103,13 @@ def source_ref(s: RegulatorySource | None) -> dict | None:
             "publication_date": s.publication_date, "effective_date": s.effective_date, "record_seq": s.record_seq}
 
 
-def text_displayable(s: RegulatorySource) -> bool:
-    """Whether the source's rights permit showing its text (FR-REG-005): the rule GET /catalog/sources applies."""
-    return s.rights_class != "REFERENCE_ONLY"
+def source_view(s: RegulatorySource, *, organisation: bool) -> dict:
+    """The full source record, with text withheld where the source's rights do not permit this reader to see it
+    (FR-REG-005; source_rights.source_record)."""
+    return {**source_rights.source_record(s, organisation=organisation), "fingerprint_intact": fingerprint_intact(s)}
 
 
-def source_view(s: RegulatorySource) -> dict:
-    """The full source record, with text withheld where the rights record does not permit display (FR-REG-005)."""
-    d = to_dict(s)
-    if not text_displayable(s):
-        d["raw_text"] = None
-        d["display_note"] = "Text withheld under rights record; locator and fingerprint retained."
-    d["fingerprint_intact"] = fingerprint_intact(s)
-    return d
-
-
-def snapshot_diff(db, s: RegulatorySource) -> dict:
+def snapshot_diff(db, s: RegulatorySource, *, organisation: bool) -> dict:
     """WF-01 "view diff" (ZA-PRD-001 §13): one source snapshot against the snapshot before it of the same source (same
     authority, jurisdiction and authoritative locator, in record order: source_versions, the chain the change inbox
     names as previous_source_id). Read-only; derived from the two stored snapshots only.
@@ -126,13 +117,16 @@ def snapshot_diff(db, s: RegulatorySource) -> dict:
     ``text_diff`` is the line-level difference of the stored texts (lines keep their terminators, so the texts differ
     exactly when a hunk exists): each hunk names the half-open [start, end) line ranges on both sides and their lines,
     verbatim; equal runs are left out. It is given only when both texts are stored, both may be displayed under their
-    rights (text_displayable, FR-REG-005) and both still match their fingerprints (fingerprint_intact): otherwise it is
-    null and nothing of either text is shown (fail closed), and each side's flags say why. A first snapshot has no
-    previous one, so both are null."""
+    rights to this reader (source_rights.text_visible, FR-REG-005) and both still match their fingerprints
+    (fingerprint_intact): otherwise it is null and nothing of either text is shown (fail closed), and each side's flags
+    say why. A first snapshot has no previous one, so both are null."""
     import difflib
     chain = source_versions(db, s)
     pos = next(i for i, x in enumerate(chain) if x.source_id == s.source_id)
     prev = chain[pos - 1] if pos else None
+
+    def text_displayable(x: RegulatorySource) -> bool:
+        return source_rights.text_visible(x, organisation=organisation)
 
     def side(x: RegulatorySource) -> dict:
         return {**source_ref(x), "snapshot_number": chain.index(x) + 1, "fetched_at": x.fetched_at,
@@ -165,6 +159,16 @@ def find_duplicate_snapshot(db, *, authority: str, jurisdiction: str, locator: s
         RegulatorySource.lifecycle != "WITHDRAWN")).scalars().first()
 
 
+def lock_source(db, source_id: str) -> RegulatorySource | None:
+    """The source snapshot row-locked and read fresh (None if there is none). Every path that changes a source's
+    lifecycle takes this lock before it reads the state it validates and before the instrument lock: source ->
+    instrument -> record sequence, the order POST /catalog/sources/{id}/classify takes them. Without it a concurrent
+    requirement creation validated and moved a stale copy (a second, false CLASSIFIED -> REVIEW_REQUIRED record) and
+    locked the two rows in the opposite order to classification (deadlock)."""
+    return db.execute(select(RegulatorySource).where(RegulatorySource.source_id == source_id).with_for_update()
+                      .execution_options(populate_existing=True)).scalars().first()
+
+
 def require_derivable(s: RegulatorySource | None) -> RegulatorySource:
     """A source new requirement content may be grounded in: classified, not withdrawn or superseded, derivation
     permitted by its rights record, fingerprint and reference present and intact."""
@@ -174,8 +178,9 @@ def require_derivable(s: RegulatorySource | None) -> RegulatorySource:
         code = "SOURCE_NOT_CLASSIFIED" if s.lifecycle in ("DISCOVERED", "INGESTED") else "SOURCE_NOT_USABLE"
         raise _conflict(code, f"Source {s.source_id} is {s.lifecycle}; requirement content needs a CLASSIFIED source "
                               "that is not withdrawn or superseded (ZA-GLS-001 §04).", source_id=s.source_id)
-    if not (s.rights_record or {}).get("derive", True):
-        raise _conflict("SOURCE_RIGHTS_PROHIBIT_DERIVATION", "Rights record prohibits derivation", source_id=s.source_id)
+    if not source_rights.permits(s, "derive"):
+        raise _conflict("SOURCE_RIGHTS_PROHIBIT_DERIVATION", "Rights record prohibits derivation", source_id=s.source_id,
+                        rights_class=s.rights_class)
     if not grounded(s):
         raise _conflict("SOURCE_NOT_GROUNDED", "The source has no fingerprint or authoritative reference (ZA-DAT-001 §05).",
                         source_id=s.source_id)
@@ -183,6 +188,53 @@ def require_derivable(s: RegulatorySource | None) -> RegulatorySource:
         raise _conflict("SOURCE_FINGERPRINT_MISMATCH", "The stored source text no longer matches its fingerprint.",
                         source_id=s.source_id)
     return s
+
+
+def require_extractable(s: RegulatorySource) -> None:
+    """Machine extraction reads the source text and copies its sentences into proposals, so it needs model use, storage
+    and customer display (requirement content is read by organisations). FR-REG-005; ZA-ARCH-001 §7; ZA-DOM-001 §4.1."""
+    missing = [op for op in ("store", "model_use", "customer_display") if not source_rights.permits(s, op)]
+    if missing:
+        raise _conflict("SOURCE_RIGHTS_PROHIBIT_EXTRACTION",
+                        "The source's rights do not permit machine extraction of its text. Write the requirement in "
+                        "Zoiko's own words with a reference to the source (POST /catalog/requirements).",
+                        source_id=s.source_id, rights_class=s.rights_class, not_permitted=missing)
+
+
+def refuse_reproduction(db, source_ids, texts: dict[str, Any]) -> None:
+    """Refuse (409, nothing written) text that reproduces a source whose text customers may not see. ``texts``: name ->
+    value (any JSON value; every string in it is checked). The answer names the fields and sources, never the text."""
+    protected = source_rights.protected_by_source(db, source_ids)
+    problems = [{"source_id": sid, "fields": fields} for sid, phrases in sorted(protected.items())
+                if (fields := source_rights.reproduced_fields(texts, phrases))]
+    if problems:
+        raise _conflict("SOURCE_RIGHTS_PROHIBIT_REPRODUCTION",
+                        "This text repeats wording of a source whose rights do not permit showing it to customers. State "
+                        "the meaning in Zoiko's own words and keep the reference (FR-REG-005, ZA-RUL-001 §08).",
+                        problems=problems)
+
+
+def cited_sources(db, *, provision_ids=(), requirement_version_ids=()) -> set[str]:
+    """The source snapshots behind these provisions and requirement versions."""
+    rv_ids = {r for r in requirement_version_ids if isinstance(r, str)}
+    pids = {p for p in provision_ids if isinstance(p, str)}
+    if pids:
+        rv_ids |= set(db.execute(select(Provision.requirement_version_id).where(Provision.provision_id.in_(pids))).scalars())
+    if not rv_ids:
+        return set()
+    return set(db.execute(select(RequirementVersion.source_id).where(
+        RequirementVersion.requirement_version_id.in_(rv_ids))).scalars())
+
+
+def refuse_reproduction_in_rule(db, odef: ObligationDefinition, source_mappings: list | None,
+                                texts: dict[str, Any]) -> None:
+    """refuse_reproduction for a rule's own content, against every source it rests on: those of the definition's linked
+    provisions and those its source mappings cite. Drafts are readable by organisations and released rules are signed for
+    them, so it is applied when a draft is saved and again at publication (ZA-RUL-001 §08, §15)."""
+    mappings = [m for m in source_mappings or [] if isinstance(m, dict)]
+    sources = cited_sources(db, provision_ids=[*(odef.provision_ids or []), *(m.get("provision_id") for m in mappings)],
+                            requirement_version_ids=[m.get("requirement_version_id") for m in mappings])
+    refuse_reproduction(db, sources, {"source_mappings": source_mappings, **texts})
 
 
 def classify(ctx, s: RegulatorySource, instrument: Instrument) -> None:
@@ -253,13 +305,26 @@ def create_version(ctx, *, source: RegulatorySource, instrument: Instrument, req
                    locator: str, summary: str | None, valid_from: date, valid_to: date | None, provisions: list[dict],
                    origin: str, provision_origin: str, provision_lifecycle: str) -> tuple[RequirementVersion, list[Provision]]:
     """A new RequirementVersion in REVIEW_REQUIRED with its provisions; earlier versions are never touched (DOM §1.1:
-    revisions are immutable once closed). Validation, lock, identity and duplicate checks first; one transaction."""
+    revisions are immutable once closed). Validation, lock, identity and duplicate checks first; one transaction.
+    ``source`` must have been read with lock_source before ``instrument`` was locked (lock_source: one lock order)."""
     db = ctx.db
     require_derivable(source)
     if valid_to is not None and valid_to <= valid_from:
         raise HTTPException(422, "valid_to must be later than valid_from (half-open legal date range).")
     check_identity(db, requirement_key=requirement_key, instrument=instrument, source=source, locator=locator,
                    valid_from=valid_from)
+    if not provisions:
+        # DOM §13 "RequirementVersion 1:N atomic provisions" (as verify and POST /requirements already apply it): a version
+        # without one could never be verified, and its source would be marked REVIEW_REQUIRED (GLS §04 "Human review is
+        # required") with nothing to review. Refused before anything is written (decision of the project head,
+        # 2026-12-01: an extraction proposing nothing creates no version and leaves the source as it was).
+        raise HTTPException(422, {"error": "REQUIREMENT_HAS_NO_PROVISIONS",
+                                  "message": "A requirement version is created with its atomic provisions (DOM §13: "
+                                             "RequirementVersion 1:N ProvisionVersion); none was proposed or given.",
+                                  "source_id": source.source_id})
+    refuse_reproduction(db, [source.source_id], {
+        "title": title, "summary": summary, "locator": locator,
+        **{f"provisions[{i}].{k}": v for i, p in enumerate(provisions) for k, v in p.items()}})
     seq = next_record_seq(db)
     rv = RequirementVersion(requirement_key=requirement_key, instrument_id=instrument.instrument_id,
                             source_id=source.source_id, title=title, locator=locator, summary=summary,
@@ -296,7 +361,9 @@ def lock_version(db, rv_id: str) -> RequirementVersion:
 
 def verify(ctx, rv_id: str) -> RequirementVersion:
     """Qualified human review: REVIEW_REQUIRED -> VERIFIED for the version and all its provisions (INV-09, FR-REG-002).
-    Row-locked, so concurrent reviews of one version give exactly one transition."""
+    Row-locked, so concurrent reviews of one version give exactly one transition. The provisions are locked too, after
+    the version and before the record sequence (the established order: lock_release_content, revise_provision), and read
+    as locked: the content checked below is the content that becomes VERIFIED, and no edit can change it in between."""
     db = ctx.db
     rv = lock_version(db, rv_id)
     if rv.lifecycle != "REVIEW_REQUIRED":
@@ -308,7 +375,8 @@ def verify(ctx, rv_id: str) -> RequirementVersion:
                                                "fingerprint and authoritative reference (ZA-DAT-001 §05, FR-REG-001).",
                         source_id=rv.source_id)
     provs = db.execute(select(Provision).where(Provision.requirement_version_id == rv_id)
-                       .order_by(Provision.locator, Provision.provision_id)).scalars().all()
+                       .order_by(Provision.locator, Provision.provision_id).with_for_update()
+                       .execution_options(populate_existing=True)).scalars().all()
     if not provs:
         raise _conflict("REQUIREMENT_HAS_NO_PROVISIONS", "A requirement version is verified with its atomic provisions "
                                                          "(DOM §13: RequirementVersion 1:N ProvisionVersion).")
@@ -318,6 +386,7 @@ def verify(ctx, rv_id: str) -> RequirementVersion:
         raise _conflict("PROVISIONS_NOT_REVIEWED", "All proposed provisions must be reviewed/encoded (duty bearer etc.) "
                                                    "before VERIFIED; AI-extracted proposals are never verified directly "
                                                    "(INV-09).", provision_ids=unreviewed)
+    _require_rights_clear(db, rv, provs)
     seq = next_record_seq(db)
     move(db, rv, object_type="RequirementVersion", object_id=rv_id, to="VERIFIED", actor=ctx.actor,
          action="requirement.verify", record_seq=seq)
@@ -328,22 +397,53 @@ def verify(ctx, rv_id: str) -> RequirementVersion:
     return rv
 
 
+def _content_texts(rv: RequirementVersion, provs: list[Provision]) -> dict[str, Any]:
+    return {**{k: getattr(rv, k) for k in source_rights.REQUIREMENT_TEXT},
+            **{f"{p.provision_id}.{k}": getattr(p, k) for p in provs for k in source_rights.PROVISION_TEXT}}
+
+
+def _require_rights_clear(db, rv: RequirementVersion, provs: list[Provision]) -> None:
+    """Content that becomes VERIFIED rests on a source that permits derivation and repeats no protected wording of it
+    (rows written before create_version and revise_provision refused that)."""
+    src = db.get(RegulatorySource, rv.source_id)
+    if not source_rights.permits(src, "derive"):
+        raise _conflict("SOURCE_RIGHTS_PROHIBIT_DERIVATION", "Rights record prohibits derivation", source_id=src.source_id,
+                        rights_class=src.rights_class)
+    refuse_reproduction(db, [src.source_id], _content_texts(rv, provs))
+
+
 PROVISION_FIELDS = ("duty_bearer", "modality", "action", "regulated_object", "timing", "normalized_meaning",
                     "evidence_expectation")
 
 
 def revise_provision(ctx, provision_id: str, values: dict, reason: str | None) -> Provision:
     """Edit a provision under review. Each edit is recorded with the prior values of the fields it changed, so the
-    draft's change history is kept (DOM-INV-15); verified and published provisions are never edited in place."""
+    draft's change history is kept (DOM-INV-15); verified and published provisions are never edited in place.
+
+    Locked in the established order (lock_release_content): the requirement version, then the provision, then the record
+    sequence, as verify() takes them. An edit and a verification of the same version are therefore ordered: one commits
+    before the other reads, so a verification never marks VERIFIED content it did not check, an edit never changes
+    content a verification has checked, and the two never wait on each other in a cycle. Both rows are read as locked
+    (populate_existing), never from a copy loaded before the lock."""
     db = ctx.db
-    p = db.execute(select(Provision).where(Provision.provision_id == provision_id).with_for_update()).scalars().first()
+    rv_id = db.execute(select(Provision.requirement_version_id).where(Provision.provision_id == provision_id)).scalar()
+    if rv_id is None:
+        raise HTTPException(404, "provision not found")
+    rv = db.execute(select(RequirementVersion).where(RequirementVersion.requirement_version_id == rv_id)
+                    .with_for_update().execution_options(populate_existing=True)).scalars().first()
+    p = db.execute(select(Provision).where(Provision.provision_id == provision_id).with_for_update()
+                   .execution_options(populate_existing=True)).scalars().first()
     if p is None:
         raise HTTPException(404, "provision not found")
-    rv = db.get(RequirementVersion, p.requirement_version_id)
     if p.lifecycle not in EDITABLE_PROVISION or (rv is not None and rv.lifecycle != "REVIEW_REQUIRED"):
         raise _conflict("PROVISION_NOT_EDITABLE", "Released/verified provisions are immutable; create a new version",
                         lifecycle=p.lifecycle, requirement_lifecycle=rv.lifecycle if rv else None)
+    sources = [rv.source_id] if rv is not None else []
+    refuse_reproduction(db, sources, {**{k: values.get(k) for k in PROVISION_FIELDS}, "reason": reason})
     changed = {k: getattr(p, k) for k in PROVISION_FIELDS if values.get(k) != getattr(p, k)}
+    for phrases in source_rights.protected_by_source(db, sources).values():
+        for k in source_rights.reproduced_fields(changed, phrases):  # protected wording is not copied into the trail
+            changed[k] = "[withheld under source rights]"
     seq = next_record_seq(db)
     for k in PROVISION_FIELDS:
         setattr(p, k, values.get(k))
@@ -472,6 +572,16 @@ def release_binding(db, odef: ObligationDefinition) -> list[dict]:
             problems.append({"code": "SOURCE_NOT_GROUNDED", "requirement_version_id": rv_id, "source_id": rv.source_id})
         elif src.lifecycle == "WITHDRAWN":
             problems.append({"code": "SOURCE_WITHDRAWN", "requirement_version_id": rv_id, "source_id": rv.source_id})
+        # ZA-RUL-001 §15: a content rights flag blocks release until resolved.
+        if src is not None and not source_rights.permits(src, "derive"):
+            problems.append({"code": "SOURCE_RIGHTS_PROHIBIT_RELEASE", "requirement_version_id": rv_id,
+                             "source_id": rv.source_id, "rights_class": src.rights_class})
+        elif src is not None and (phrases := source_rights.protected_phrases(src)):
+            texts = {"definition_title": odef.title, "definition_key": odef.key,
+                     **_content_texts(rv, [provs[p] for p in pids])}
+            if fields := source_rights.reproduced_fields(texts, phrases):
+                problems.append({"code": "CONTENT_REPRODUCES_RESTRICTED_SOURCE", "requirement_version_id": rv_id,
+                                 "source_id": rv.source_id, "fields": fields})
         binding.append({"requirement_version_id": rv_id, "requirement_key": rv.requirement_key,
                         "source_id": rv.source_id, "source_fingerprint": src.fingerprint if src else None,
                         "source_locator": src.locator if src else None, "locator": rv.locator,
@@ -480,7 +590,8 @@ def release_binding(db, odef: ObligationDefinition) -> list[dict]:
     if problems:
         raise _conflict("RELEASE_CONTENT_NOT_VERIFIED", "Every provision a release binds must belong to a VERIFIED or "
                                                         "PUBLISHED requirement version grounded in an intact source "
-                                                        "snapshot (INV-06, INV-09, FR-REG-001/002).", problems=problems)
+                                                        "snapshot whose rights permit it (INV-06, INV-09, "
+                                                        "FR-REG-001/002/005).", problems=problems)
     return binding
 
 
@@ -639,10 +750,18 @@ def _cited_source_problems(db, mid: str, rv: RequirementVersion | None, cited_fi
     return []
 
 
+def replaces_for_valid_time(new: RequirementVersion, old: RequirementVersion) -> bool:
+    """Whether publishing ``new`` supersedes ``old`` (ZA-GLS-001 §04 "SUPERSEDED: A newer published version replaces this
+    version for future valid time"). A version whose half-open legal valid range ends at or before ``old`` begins
+    replaces it for no valid time (it encodes an earlier period of the law), so ``old`` stays PUBLISHED. Any other newer
+    version (one reaching into ``old``'s valid time, or following it) supersedes it, as before."""
+    return not (new.valid_to is not None and new.valid_to <= old.valid_from)
+
+
 def publish_bound(ctx, binding: list[dict], *, content_release_id: str, record_seq: int) -> dict:
     """With the release: each bound VERIFIED version and its provisions become PUBLISHED, and older PUBLISHED versions
-    of the same requirement become SUPERSEDED (GLS §04 "A newer published version replaces this version"). Their
-    content is not altered; the successor's valid_from marks the change."""
+    of the same requirement that it replaces for future valid time (replaces_for_valid_time) become SUPERSEDED (GLS §04).
+    Their content is not altered; the successor's valid_from marks the change."""
     db, published, superseded = ctx.db, [], []
     for b in binding:
         rv = lock_version(db, b["requirement_version_id"])
@@ -664,7 +783,8 @@ def publish_bound(ctx, binding: list[dict], *, content_release_id: str, record_s
              payload={"requirement_key": rv.requirement_key, "content_release_id": content_release_id,
                       "source_fingerprint": b["source_fingerprint"]})
         for old in versions_of(db, rv.requirement_key):
-            if old.requirement_version_id != rv.requirement_version_id and old.lifecycle == "PUBLISHED":
+            if old.requirement_version_id != rv.requirement_version_id and old.lifecycle == "PUBLISHED" \
+                    and replaces_for_valid_time(rv, old):
                 move(db, old, object_type="RequirementVersion", object_id=old.requirement_version_id, to="SUPERSEDED",
                      actor=ctx.actor, action="requirement.lifecycle", record_seq=record_seq,
                      reason=f"Superseded by {rv.requirement_version_id} in content release {content_release_id}")
@@ -747,10 +867,21 @@ def coverage_of(ast: Any, source_mappings: list | None) -> dict:
     }
 
 
-def provision_ref(p: Provision) -> dict:
-    return {"provision_id": p.provision_id, "locator": p.locator, "duty_bearer": p.duty_bearer, "modality": p.modality,
-            "action": p.action, "regulated_object": p.regulated_object, "semantic_origin": p.semantic_origin,
-            "lifecycle": p.lifecycle}
+def provision_ref(p: Provision, withheld: dict[str, list[str]] | None = None) -> dict:
+    """``withheld``: source_rights.withheld_provision_fields for the provisions shown."""
+    ref = {"provision_id": p.provision_id, "locator": p.locator, "duty_bearer": p.duty_bearer, "modality": p.modality,
+           "action": p.action, "regulated_object": p.regulated_object, "semantic_origin": p.semantic_origin,
+           "lifecycle": p.lifecycle}
+    return source_rights.withhold(ref, [k for k in (withheld or {}).get(p.provision_id, []) if k in _REF_TEXT])
+
+
+_REF_TEXT = ("duty_bearer", "action", "regulated_object")
+
+
+def provision_refs(db, provs: list[Provision], source: RegulatorySource | None = None) -> list[dict]:
+    """``source``: the one source all of ``provs`` come from, when the caller has read it."""
+    withheld = source_rights.withheld_provision_fields(db, provs, source)
+    return [provision_ref(p, withheld) for p in provs]
 
 
 def requirement_ref(db, rv: RequirementVersion, *, numbers: dict[str, int] | None = None) -> dict:
@@ -861,11 +992,14 @@ def trace_rule_version(db, rule: RuleVersion, as_of_record_seq: int | None = Non
     requirement versions and source fingerprints. DEFINITION_DERIVED: the release predates that binding, so the chain
     is read from the definition's provision links as they are now."""
     odef = db.get(ObligationDefinition, rule.obligation_definition_id)
+    # Read once and held for the whole trace: release_bound_requirements gets the same row from the session.
+    cr = db.get(ContentRelease, rule.content_release_id) if rule.content_release_id else None
     bound = release_bound_requirements(db, rule)
+    held: list = []  # the requirement versions and sources _derive reads, which the loop below reads again
     if bound is not None:
         basis, entries = "RELEASE_BOUND", bound
     else:
-        basis, entries = "DEFINITION_DERIVED", _derive(db, odef)
+        basis, entries = "DEFINITION_DERIVED", _derive(db, odef, keep=held)
     requirements, problems = [], []
     for b in entries:
         rv_id = b["requirement_version_id"]
@@ -897,12 +1031,15 @@ def trace_rule_version(db, rule: RuleVersion, as_of_record_seq: int | None = Non
             problems.append(_problem("REQUIREMENT_CONTENT_MISMATCH", "MISMATCH", requirement_version_id=rv_id))
         if basis == "RELEASE_BOUND" and not b.get("content_sha256"):
             problems.append(_problem("CONTENT_DIGEST_NOT_BOUND", "UNVERIFIABLE", requirement_version_id=rv_id))
+        # The bound source decides what may be shown of the provisions only when it is theirs; otherwise theirs is looked up.
+        theirs = src if src and rv and rv.source_id == src.source_id \
+            and all(p.requirement_version_id == rv_id for p in provs) else None
         requirements.append({
             "requirement": requirement_ref(db, rv) if rv else {"requirement_version_id": rv_id, "missing": True},
             "source": source_ref(src), "bound_source_fingerprint": b.get("source_fingerprint"),
             "fingerprint_matches_binding": fingerprint_matches,
             "bound_content_sha256": b.get("content_sha256"), "content_matches_binding": content_matches,
-            "provisions": [provision_ref(p) for p in provs], "missing_provision_ids": missing_pids})
+            "provisions": provision_refs(db, provs, theirs), "missing_provision_ids": missing_pids})
     if basis == "DEFINITION_DERIVED":
         # Read from the definition's provision links as they are now, so it cannot prove what the rule was built on.
         problems.append(_problem("NOT_RELEASE_BOUND", "UNVERIFIABLE", content_release_id=rule.content_release_id))
@@ -915,7 +1052,6 @@ def trace_rule_version(db, rule: RuleVersion, as_of_record_seq: int | None = Non
         if diff["linked_not_bound"] or diff["bound_not_linked"]:
             problems.append(_problem("DEFINITION_LINKS_DIFFER_FROM_RELEASE", "MISMATCH",
                                      obligation_definition_id=odef.obligation_definition_id, **diff))
-    cr = db.get(ContentRelease, rule.content_release_id) if rule.content_release_id else None
     problems += _rule_problems(db, rule)  # includes SOURCE_MAPPINGS_MISMATCH against the release's mapping binding
     entry = next((e for e in ((cr.manifest or {}).get("rule_versions") or []) if isinstance(e, dict)
                   and e.get("rule_version_id") == rule.rule_version_id), None) if cr and isinstance(cr.manifest, dict) else None
@@ -1027,7 +1163,9 @@ def release_ref(db, cr: ContentRelease | None, as_of_record_seq: int | None = No
             "correction_of_release_id": cr.correction_of_release_id, "corrected_by_release_ids": list(corrected_by)}
 
 
-def _derive(db, odef: ObligationDefinition | None) -> list[dict]:
+def _derive(db, odef: ObligationDefinition | None, *, keep: list | None = None) -> list[dict]:
+    """``keep``: a list the caller holds, to which each requirement version and source read here is added, so the
+    caller's own reads of them are answered by the session instead of the database."""
     if odef is None:
         return []
     by_rv: dict[str, list[str]] = {}
@@ -1037,6 +1175,8 @@ def _derive(db, odef: ObligationDefinition | None) -> list[dict]:
     for rv_id, pids in sorted(by_rv.items()):
         rv = db.get(RequirementVersion, rv_id)
         src = db.get(RegulatorySource, rv.source_id) if rv else None
+        if keep is not None:
+            keep += [rv, src]
         out.append({"requirement_version_id": rv_id, "source_id": rv.source_id if rv else None,
                     "source_fingerprint": src.fingerprint if src else None, "provision_ids": sorted(pids)})
     return out
@@ -1084,7 +1224,7 @@ def trace_requirement(db, rv: RequirementVersion) -> dict:
                        .order_by(Provision.locator, Provision.provision_id)).scalars().all()
     return {"requirement": requirement_ref(db, rv), "source": source_ref(src),
             "newer_source_snapshots": [source_ref(s) for s in snapshots if src and s.record_seq > src.record_seq],
-            "provisions": [provision_ref(p) for p in provs], "obligation_definitions": _downstream(db, provs, _today()),
+            "provisions": provision_refs(db, provs), "obligation_definitions": _downstream(db, provs, _today()),
             "issues": [i for i in validate(db)["issues"] if i.get("requirement_version_id") == rv.requirement_version_id]}
 
 
@@ -1097,7 +1237,7 @@ def trace_source(db, s: RegulatorySource) -> dict:
     for rv in rvs:
         provs = db.execute(select(Provision).where(Provision.requirement_version_id == rv.requirement_version_id)
                            .order_by(Provision.locator, Provision.provision_id)).scalars().all()
-        out.append({"requirement": requirement_ref(db, rv), "provisions": [provision_ref(p) for p in provs],
+        out.append({"requirement": requirement_ref(db, rv), "provisions": provision_refs(db, provs),
                     "obligation_definitions": _downstream(db, provs, on)})
     return {"source": source_ref(s), "snapshots": [source_ref(x) for x in source_versions(db, s)], "requirements": out}
 
@@ -1237,6 +1377,8 @@ def create_definition(ctx, *, key: str, title: str, instrument: Instrument, subj
     validate_template(db, satisfaction_template)
     for rv_id, pid in links:
         _linkable(db, instrument.instrument_id, rv_id, pid)
+    refuse_reproduction(db, cited_sources(db, provision_ids=pids),
+                        {"key": key, "title": title, "satisfaction_template": satisfaction_template, "reason": reason})
     if db.execute(select(ObligationDefinition.obligation_definition_id).where(ObligationDefinition.key == key)).first():
         raise _conflict("OBLIGATION_DEFINITION_KEY_EXISTS", f"Obligation definition {key} already exists.", key=key)
     o = ObligationDefinition(key=key, title=title, instrument_id=instrument.instrument_id, provision_ids=list(pids),
@@ -1279,8 +1421,8 @@ def lock_release_content(db, odef: ObligationDefinition, draft: RuleDraft) -> di
     publication supersedes older PUBLISHED versions in publish_bound, after it has taken the record sequence, so it must
     already hold them). Requirement versions first, then provisions, each in ID order: a deterministic order shared by
     every publication, taken after the draft and definition rows and before the rule scope, the decision scopes and the
-    record sequence (the established lock order). Content review (verify: version, then sequence) and provision edits
-    (provision, then sequence) take no lock against this order, so no cycle can form.
+    record sequence (the established lock order). Content review (verify) and provision edits (revise_provision) take the
+    same order (version, then its provisions, then the sequence), so no cycle can form with them.
 
     Effect: a concurrent change to these rows (a supersession by another publication, or any lifecycle change made
     below the API) either commits before this publication reads them, so the validation below sees it, or waits until
@@ -1323,6 +1465,9 @@ def add_link(ctx, odef_id: str, requirement_version_id: str, provision_id: str, 
     if provision_id in (o.provision_ids or []):
         raise _conflict("DUPLICATE_LINK", "The provision is already linked.", provision_id=provision_id)
     _linkable(db, o.instrument_id, requirement_version_id, provision_id)
+    refuse_reproduction(db, cited_sources(db, provision_ids=[provision_id]),
+                        {"key": o.key, "title": o.title, "satisfaction_template": o.satisfaction_template,
+                         "reason": reason})
     o.provision_ids = [*(o.provision_ids or []), provision_id]
     audit(db, action="obligation_definition.link", object_type="ObligationDefinition", object_id=odef_id, actor=ctx.actor,
           record_seq=next_record_seq(db),
@@ -1375,11 +1520,12 @@ def definition_view(db, o: ObligationDefinition) -> dict:
     cur = rule_currency(db, o.obligation_definition_id)
     rule = cur["head"]
     links = []
+    withheld = source_rights.withheld_provision_fields(db, definition_provisions(db, o))
     for pid in o.provision_ids or []:
         p = db.get(Provision, pid)
         rv = db.get(RequirementVersion, p.requirement_version_id) if p else None
         src = db.get(RegulatorySource, rv.source_id) if rv else None
-        links.append({"provision_id": pid, "provision": provision_ref(p) if p else None,
+        links.append({"provision_id": pid, "provision": provision_ref(p, withheld) if p else None,
                       "requirement_version": requirement_ref(db, rv) if rv else None,
                       "source": {"source_id": src.source_id, "fingerprint": src.fingerprint, "locator": src.locator}
                       if src else None, "missing": p is None})
@@ -1405,6 +1551,7 @@ def validate(db) -> dict:
     rvs = {r.requirement_version_id: r for r in db.execute(select(RequirementVersion)).scalars()}
     provs = list(db.execute(select(Provision)).scalars())
     prov_ids = {p.provision_id: p for p in provs}
+    protected = {sid: ph for sid, s in sources.items() if (ph := source_rights.protected_phrases(s))}
     with_provisions = {p.requirement_version_id for p in provs}
     # Read once and held for the whole check (the session's identity map holds rows weakly): every definition, every
     # PUBLISHED rule version (each definition's latest is selected from them, as current_rule_version selects it) and
@@ -1420,6 +1567,22 @@ def validate(db) -> dict:
         if not fingerprint_intact(s):
             issues.append(_issue("SOURCE_FINGERPRINT_MISMATCH", "ERROR", "Stored source text no longer matches its "
                                  "fingerprint.", source_id=s.source_id))
+        if not source_rights.recognised(s):
+            issues.append(_issue("SOURCE_RIGHTS_CLASS_UNKNOWN", "ERROR", "The rights class is not one the platform knows, "
+                                 "so nothing is permitted for this source (FR-REG-005).", source_id=s.source_id,
+                                 rights_class=s.rights_class))
+        elif s.raw_text is not None and not source_rights.permits(s, "store"):
+            issues.append(_issue("SOURCE_TEXT_STORED_WITHOUT_RIGHT", "ERROR", "Text is stored for a source whose rights do "
+                                 "not permit storing it (recorded before this was enforced).", source_id=s.source_id))
+    for p in provs:
+        phrases = protected.get(rvs[p.requirement_version_id].source_id) if p.requirement_version_id in rvs else None
+        fields = source_rights.reproduced_fields({k: getattr(p, k) for k in source_rights.PROVISION_TEXT}, phrases) \
+            if phrases else []
+        if fields:
+            issues.append(_issue("CONTENT_REPRODUCES_RESTRICTED_SOURCE", "ERROR", "A provision repeats wording of a source "
+                                 "whose rights do not permit showing it; the fields are withheld on read (FR-REG-005).",
+                                 provision_id=p.provision_id, requirement_version_id=p.requirement_version_id,
+                                 source_id=rvs[p.requirement_version_id].source_id, fields=fields))
     keys: dict[str, set[str]] = {}
     for rv in rvs.values():
         ids = {"requirement_version_id": rv.requirement_version_id, "requirement_key": rv.requirement_key}

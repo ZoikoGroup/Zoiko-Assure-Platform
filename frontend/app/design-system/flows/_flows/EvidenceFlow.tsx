@@ -141,7 +141,7 @@ function EvidenceSteps() {
               ["Origin · method", <code key="o" className="type-code">HUMAN_UPLOAD · FILE_UPLOAD</code>],
               ["Provenance class", <code key="p" className="type-code">P4_MANUAL_UNATTESTED</code>],
               ["Source system", <code key="s" className="break-all type-code">upload:{file?.name}</code>],
-              ["Submitted by", `${you.name} (${you.roles})`],
+              ["Submitted by", `${you.name} (${you.rolesInText})`],
               ["Review status", <StateBadge key="r" code="PENDING_REVIEW" size="sm" />],
               ["Your copy's SHA-256", <code key="h" className="break-all type-code">{digest}</code>],
             ]} />

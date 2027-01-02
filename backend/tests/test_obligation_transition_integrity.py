@@ -28,7 +28,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -170,8 +170,12 @@ def _proposed(name, *, eu=True, odef=None) -> dict:
 
 
 def _attest(lineage, decision="ADOPT", **extra):
+    """An attestation of the revision the module's CCO reads as current, pinned with the evaluation it rests on (both
+    required); `extra` may name other pins. An actor that cannot read the lineage still sends a well-formed request,
+    which the server refuses itself."""
+    pins = {} if {"revision_id", "evaluation_id"} <= extra.keys() else attest_pins(S["client"], H(CCO), lineage)
     return S["client"].post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                            json={"decision": decision, "authority_basis": "Board delegation OTI", **extra})
+                            json={"decision": decision, "authority_basis": "Board delegation OTI", **pins, **extra})
 
 
 def _challenge(lineage, cls="FACT_WRONG", detail="The entity type is wrong"):
@@ -376,7 +380,11 @@ def test_invalid_attestations_and_challenges_are_refused_with_structured_errors_
     a = _proposed("refuse-a")["lineage"]
     assert _attest(a).status_code == 200                           # ADOPTED
 
-    def post(lineage, body, path="attest"):
+    pins = {lin: attest_pins(client, H(CCO), lin) for lin in (p, r, j, a)}
+    nowhere = {"revision_id": "no-such-revision", "evaluation_id": "no-such-evaluation"}
+
+    def post(lineage, body, path="attest"):  # an attest request names the current pins unless the case names its own
+        body = {**pins.get(lineage, nowhere), **body} if path == "attest" else body
         return client.post(f"/api/applicability/determinations/{lineage}/{path}", headers=H(CCO), json=body)
 
     def validation(field):
@@ -459,7 +467,7 @@ def _engine_attest(lineage):
     from app.security import Ctx
     with _session() as db:
         r = appl.attest(db, ctx=Ctx(db=db, actor=db.get(Actor, CCO)), determination_lineage_id=lineage,
-                        decision="ADOPT", authority_basis="Board delegation OTI")
+                        decision="ADOPT", authority_basis="Board delegation OTI", **attest_pins_db(db, TA, lineage))
         db.commit()
         return r["determination"].revision_id
 
@@ -571,3 +579,21 @@ def test_obligations_of_two_definitions_for_one_requirement_are_generated_indepe
         assert S["rv"]["requirement_version_id"] in [r for r, _ in _chain(d)[2]]
         assert d["regulatory_provenance"]["integrity"]["status"] == "INTACT"
     assert len({o.lineage_id for o in _obligations(sid)}) == 2
+
+
+def test_a_re_evaluation_names_the_fact_change_that_caused_it(client, world):
+    """ZA-EVT-001 §03 "causation is immediate parent": fact.changed -> applicability.evaluated, in one request."""
+    from app.db import AdminSession
+    from app.models import OutboxEvent
+    x = _proposed("cause")
+    _fact(x["sid"], EU, False, change=True)
+    with AdminSession() as db:
+        evs = db.execute(select(OutboxEvent).where(OutboxEvent.tenant_id == TA)
+                         .order_by(OutboxEvent.record_seq)).scalars().all()
+    changed = [e for e in evs if e.event_type == "fact.changed" and e.data["subject_id"] == x["sid"]][-1]
+    again = [e for e in evs if e.event_type == "applicability.evaluated" and e.data["trigger"] == "FACT_CHANGED"
+             and e.payload["meta"].get("causation_id") == changed.event_id]
+    assert again and {e.data["subject_ref"]["id"] for e in again} == {x["sid"]}
+    assert {e.correlation_id for e in again} == {changed.correlation_id}
+    [first] = [e for e in evs if e.aggregate_id == x["ev"]["evaluation_id"] and e.event_type == "applicability.evaluated"]
+    assert "causation_id" not in first.payload["meta"]  # asked for by a person, not by an event

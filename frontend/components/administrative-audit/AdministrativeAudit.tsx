@@ -1,11 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { Lock, ScrollText } from "lucide-react";
 import { Alert, EmptyState, ErrorState, Field, Select, Skeleton, TabPanel, Tabs } from "@/components/ds";
 import { RegistryHeading, RegistryScope, RegistrySection } from "@/components/PlatformAdmin";
 import { useSyntheticDataBadge } from "@/components/Shell";
-import { DemoTag, useTabInView } from "@/components/platformDemo";
+import { BackendRequired, DemoTag, useTabInView } from "@/components/platformDemo";
 import { usePageTitle } from "@/components/ui";
 import { AuditEventDetails } from "./AuditEventDetails";
 import { AuditFilters } from "./AuditFilters";
@@ -94,6 +95,12 @@ export function PlatformAdministrativeAudit() {
         screen only illustrates how such records could be explored. Field names follow the audit model; display names, outcome, category and
         review flags are illustrative.
       </RegistryScope>
+      <Alert tone="info" title="Live administrative records">
+        Each organisation&apos;s own record in{" "}
+        <Link href="/organisations" className="font-semibold text-accent-fg underline-offset-4 hover:underline">Tenants &amp; Entities</Link>{" "}
+        lists its 50 most recent platform changes (creation, renames, suspensions, reactivations and Organisation Admin appointments), read
+        from its audit trail. Opening a record is itself recorded in that organisation&apos;s audit trail.
+      </Alert>
 
       {loading && !data && !error ? <AuditLoading /> : kind === "denied" ? (
         <RegistrySection title="Audit events">
@@ -141,6 +148,7 @@ export function PlatformAdministrativeAudit() {
 
       <AuditExportControls />
       <AuditIntegrityPanel />
+      <BackendRequired screen="/administrative-audit" />
 
       {open && (
         <AuditEventDetails row={open} position={at + 1} total={stepList.length} related={related}

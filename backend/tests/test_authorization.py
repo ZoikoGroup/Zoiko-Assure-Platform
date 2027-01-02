@@ -121,25 +121,69 @@ CONTENT_AUTHOR_ROUTES = {
     ("POST", "/api/rules/drafts/{draft_id}/validate"), ("POST", "/api/rules/drafts/{draft_id}/test"),
     ("POST", "/api/rules/drafts/{draft_id}/sandbox"), ("POST", "/api/rules/drafts/{draft_id}/submit-review"),
     ("POST", "/api/rules/drafts/{draft_id}/shadow")}
+# Security review D2 (migration 0020): each of these needs a WebAuthn confirmation of that action and target, which the
+# development identity header cannot carry (it has no session). Through the header even the Super Admin reaches none of
+# them: each answers 403 STEP_UP_REQUIRED and is recorded, as the matrix below checks for authz-super.
 ORGANISATION_REGISTRY = {("POST", "/api/platform/organisations"), ("PATCH", "/api/platform/organisations/{tenant_id}"),
                          ("POST", "/api/platform/organisations/{tenant_id}/status"),
-                         ("POST", "/api/platform/organisations/{tenant_id}/admins")}
+                         ("POST", "/api/platform/organisations/{tenant_id}/admins"),
+                         # Review of a self-registered organisation (approve or reject; migration 0019)
+                         ("POST", "/api/platform/organisations/{tenant_id}/review"),
+                         # SA5 BE-02: Organisation Admin account status
+                         ("POST", "/api/platform/principals/{principal_id}/deactivate"),
+                         ("POST", "/api/platform/principals/{principal_id}/reactivate"),
+                         # D1: appointing to an organisation with an active admin is decided by another Super Admin
+                         ("POST", "/api/platform/organisations/{tenant_id}/admin-appointments/{appointment_id}/approve"),
+                         ("POST", "/api/platform/organisations/{tenant_id}/admin-appointments/{appointment_id}/reject"),
+                         # SA5 BE-01
+                         ("POST", "/api/platform/organisations/{tenant_id}/admins/{actor_id}/revoke")}
+# SA1 BE-07 slice (app/step_up.py): any HUMAN platform principal enrols a security key and steps up, on its own identity
+# only, and asks for a challenge to confirm a platform action with it (migration 0020; refused 422 for an unknown action).
+STEP_UP_SELF_SERVICE = {("POST", "/api/auth/webauthn/registration/options"), ("POST", "/api/auth/webauthn/registration"),
+                        ("POST", "/api/auth/step-up/options"), ("POST", "/api/auth/step-up"),
+                        ("POST", "/api/auth/step-up/action-options"),
+                        # BE-01 F1 (migration 0017): revoking one's own key with another, and asking for recovery
+                        ("POST", "/api/auth/webauthn/credentials/{key_id}/revocation/options"),
+                        ("POST", "/api/auth/webauthn/credentials/{key_id}/revoke"),
+                        ("POST", "/api/auth/webauthn/recovery-requests")}
+# BE-01 F1 (D6): another Super Admin decides a recovery request (manage_organisations; never the requester).
+RECOVERY_APPROVAL = {("POST", "/api/auth/webauthn/recovery-requests/{request_id}/approval/options"),
+                     ("POST", "/api/auth/webauthn/recovery-requests/{request_id}/approve"),
+                     ("POST", "/api/auth/webauthn/recovery-requests/{request_id}/reject")}
 # Stage 4b: the Organisation Admin may delegate admin (appoint a TENANT_SECURITY_ADMIN); which roles it may then
 # actually assign is decided per role in app/iam.py and tested in tests/test_role_registry.py.
 ROLE_REGISTRY_MUTATIONS = {("POST", "/api/role-assignments"), ("POST", "/api/role-assignments/{assignment_id}/revoke")}
+# Migration 0024 (app/invitations.py): the role administrators invite people, proposing only roles they may assign; which
+# roles is decided per role as for the registry and tested in tests/test_org_invitations.py.
+INVITATION_MUTATIONS = {("POST", "/api/invitations"), ("POST", "/api/invitations/{invitation_id}/resend"),
+                        ("POST", "/api/invitations/{invitation_id}/revoke")}
 # The only state-changing routes each principal may reach; every other one must answer 403 and write nothing.
+# Assure Copilot: a read-only question answered under the caller's own 'read' permission; writes only its own turn record.
+COPILOT_TURN = {("POST", "/api/copilot/turns")}
 ALLOWED = {
     "actor-ext-auditor": READ_ONLY_CHECKS,  # ZA-IAM-001 §08: no tenant admin/business mutations
     "actor-agent": set(),  # no route: agent identities are not bound to AuthorityGrants yet
-    "actor-audit": READ_ONLY_CHECKS | {("POST", "/api/obligations/{lineage}/snapshots"),
+    "actor-audit": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/obligations/{lineage}/snapshots"),
                                        ("POST", "/api/controls/{ci_id}/evaluate"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/packages"), ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},
-    "authz-owner": READ_ONLY_CHECKS | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS,  # Organisation Admin
-    "actor-admin": READ_ONLY_CHECKS | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
+    "authz-owner": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities")} | ROLE_REGISTRY_MUTATIONS
+                   | INVITATION_MUTATIONS,  # Organisation Admin
+    "actor-admin": READ_ONLY_CHECKS | COPILOT_TURN | {("POST", "/api/org/entities"), ("POST", "/api/ledger/checkpoint"),
                                        ("POST", "/api/ipe/source-runs/{run_id}/evaluate-ipe")},  # tenant PLATFORM_ADMIN
-    "actor-content-analyst": CONTENT_AUTHOR_ROUTES,
-    "authz-super": ORGANISATION_REGISTRY,
+    "actor-content-analyst": CONTENT_AUTHOR_ROUTES | STEP_UP_SELF_SERVICE,
+    "authz-super": STEP_UP_SELF_SERVICE | RECOVERY_APPROVAL,  # ORGANISATION_REGISTRY: needs a confirmation (D2)
 }
+
+
+def test_every_organisation_registry_write_and_nothing_else_needs_a_key_confirmation():
+    """Security review D2: the routes whose guard asks for a WebAuthn confirmation are exactly the Super Admin's
+    registry writes, each naming its own action."""
+    from app.main import ROUTERS
+    from app.security import operations
+    confirmed = {(o.method, o.path): o.requirement.step_up_action for o in operations(ROUTERS)
+                 if o.requirement is not None and o.requirement.step_up}
+    assert set(confirmed) == ORGANISATION_REGISTRY
+    assert len(set(confirmed.values())) == len(confirmed) and all(confirmed.values())
 
 
 def test_every_state_changing_route_is_guarded_or_explicitly_public():
@@ -147,7 +191,18 @@ def test_every_state_changing_route_is_guarded_or_explicitly_public():
     from app.security import PUBLIC_MUTATIONS, unguarded_mutations
     assert unguarded_mutations(ROUTERS) == []
     assert set(PUBLIC_MUTATIONS) == {"/api/auth/login", "/api/auth/logout", "/api/auth/password",
-                                     "/api/packages/verify-upload"}
+                                     "/api/packages/verify-upload",
+                                     # self-service registration, verification and password reset (migration 0018)
+                                     "/api/auth/register", "/api/auth/register/resend", "/api/auth/register/verify",
+                                     "/api/auth/onboarding", "/api/auth/password-reset/request",
+                                     "/api/auth/password-reset/confirm",
+                                     # federated sign-in (OpenID Connect, migration 0018)
+                                     "/api/auth/sso/{provider_id}/start", "/api/auth/sso/{provider_id}/callback",
+                                     "/api/auth/sso/exchange",
+                                     # an appointed Organisation Admin's emailed enrolment link (security review D1)
+                                     "/api/auth/admin-enrolment/confirm",
+                                     # an invitee's emailed invitation link (migration 0024, app/invitations.py)
+                                     "/api/auth/invitations/lookup", "/api/auth/invitations/accept"}
     assert len(mutating_routes()) >= 60
 
 
@@ -282,7 +337,7 @@ def test_other_organisations_cannot_touch_or_see_these_records(client, actors):
             ("authz-b-cco", "/api/exceptions", {"target_type": "OBLIGATION", "target_id": a["dora"], "reason": "probe",
                                                 "valid_from": "2026-07-01T00:00:00Z", "valid_to": "2026-08-01T00:00:00Z"}),
             ("authz-b-cco", f"/api/applicability/determinations/{a['determination']}/attest",
-             {"decision": "ADOPT", "authority_basis": "probe"}),
+             {"decision": "ADOPT", "authority_basis": "probe", "revision_id": "probe", "evaluation_id": "probe"}),
             ("authz-b-cco", "/api/evidence-conflicts/authz-conflict-a/resolve", {"reason": "probe"}),
             ("authz-b-cco", "/api/packages", {"entity_id": "entity-eu", "period_from": "2026-07-01T00:00:00Z",
                                               "period_to": "2026-10-01T00:00:00Z", "obligation_lineage_ids": [a["dora"]]}),

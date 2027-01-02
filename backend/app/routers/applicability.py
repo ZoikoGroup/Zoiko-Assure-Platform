@@ -15,8 +15,10 @@ from ..engines import catalog, idempotency, rules
 from ..engines.facts import (assert_fact, assertion_view, display_value, input_bundle_view,
                              overlapping_current_revisions, resolve_fact)
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, DeterminationChallenge,
-                      FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject)
-from ..platform import audit, current_watermark, emit, ensure_utc, next_record_seq, to_dict
+                      FactAssertion, FactConflict, FactDefinition, FactRequest, ObligationDefinition, RuleVersion, Subject,
+                      new_id)
+from ..platform import (audit, caused_by, current_watermark, digest, emit, ensure_utc, next_record_seq, to_dict,
+                        utc_instants)
 from ..security import DOSSIER_READ, READ, Ctx, authorize, entity_of
 
 router = APIRouter()
@@ -56,7 +58,8 @@ def _fact_row(db, a: FactAssertion, fd: FactDefinition) -> dict:
 def fact_profile(subject_id: str, valid_at: Instant | None = None,
                  known_seq: int | None = Query(default=None, ge=RECORD_SEQ_MIN),
                  ctx: Ctx = Depends(authorize(*READ, entity=SUBJECT))):
-    """Fact profile at an explicit bitemporal coordinate (CURRENT if both omitted; echoed back)."""
+    """Fact profile at an explicit bitemporal coordinate (CURRENT if both omitted; echoed back with its perspective,
+    _profile_perspective)."""
     s = ctx.scoped(ctx.db.get(Subject, subject_id), "subject")
     wm = current_watermark(ctx.db)
     if known_seq is not None and known_seq > wm["record_seq"]:
@@ -64,7 +67,10 @@ def fact_profile(subject_id: str, valid_at: Instant | None = None,
         # every other historical read and as applicability evaluation).
         raise HTTPException(422, {"error": "RECORD_SEQ_IN_FUTURE",
                                   "message": f"known_seq is beyond the current record sequence {wm['record_seq']}"})
-    valid_at = ensure_utc(valid_at) or datetime.now(timezone.utc)
+    # This request's current instant, read once: the default valid time, and what a given valid_at is "past" against.
+    now = datetime.now(timezone.utc)
+    requested_valid_at = ensure_utc(valid_at)
+    valid_at = requested_valid_at or now
     known = known_seq if known_seq is not None else wm["record_seq"]
     # Stable orders (fact key; conflicts by creation, then ID), never physical row order.
     fds = {f.fact_definition_id: f for f in ctx.db.execute(select(FactDefinition).order_by(FactDefinition.key)).scalars()}
@@ -80,11 +86,28 @@ def fact_profile(subject_id: str, valid_at: Instant | None = None,
                      "resolution": {k: v for k, v in r.items() if k != "value"} | (
                          {"value": display_value(fd.sensitivity, r["value"])} if r["known"] else {})})
     conflicts = [to_dict(c) for c in ctx.db.execute(select(FactConflict).where(FactConflict.tenant_id == ctx.tenant,
-                                                                               FactConflict.subject_id == subject_id)
+                                                                               FactConflict.subject_id == subject_id,
+                                                                               FactConflict.status == "OPEN")
                                                     .order_by(FactConflict.created_at, FactConflict.conflict_id)).scalars()]
-    return {"subject": to_dict(s), "perspective": {"valid_at": valid_at, "known_seq": known, "cell_id": wm["cell_id"],
-                                                   "perspective": "CURRENT" if known_seq is None else "CUSTOM_BITEMPORAL"},
-            "facts": rows, "conflicts": conflicts}
+    perspective = _profile_perspective(requested_valid_at, known_seq, now)
+    return utc_instants({"subject": to_dict(s), "perspective": {"valid_at": valid_at, "known_seq": known,
+                                                                "cell_id": wm["cell_id"], "perspective": perspective},
+                         "facts": rows, "conflicts": conflicts})
+
+
+def _profile_perspective(valid_at: datetime | None, known_seq: int | None, now: datetime) -> str:
+    """The temporal perspective of the fact profile's coordinates. ZA-TIM-001 §01: RECONSTRUCTED_NOW is
+    "valid_at = V; known_at = current watermark" for a past valid time V, and "Current means current on both axes";
+    ZA-API-001 §10 "Reconstructed past: Past valid_at, current watermark; response perspective=reconstructed_now".
+    So a valid_at the caller gave, earlier than the request's current instant ``now``, read without a record cutoff
+    (at the current watermark) is RECONSTRUCTED_NOW. Everything else is unchanged: CURRENT without a record cutoff,
+    CUSTOM_BITEMPORAL with one. The labels of a valid_at at or after ``now`` alone and of known_seq alone are open
+    owner decisions (TASK-025)."""
+    if known_seq is not None:
+        return "CUSTOM_BITEMPORAL"
+    if valid_at is not None and valid_at < now:
+        return "RECONSTRUCTED_NOW"
+    return "CURRENT"
 
 
 @router.get("/subjects/{subject_id}/facts/history")
@@ -102,7 +125,8 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                        valid_to: Instant | None = None, ctx: Ctx = Depends(authorize(*READ, entity=SUBJECT))):
     """Impact preview of a proposed change of one fact over [valid_from, valid_to) (ZA-APP-001 §16 WF-APP-02, a region
     of the fact profile and read under its authorization; dependents per ZA-TIM-001 §17): the current revisions such a
-    write would close and carve, and the obligation definitions, rule versions, recorded evaluations, current
+    write overlaps (a change closes and carves them; a new assertion closes its own source's only), and the obligation
+    definitions, rule versions, recorded evaluations, current
     determinations and obligations, and assurance snapshots that depend on the fact over that interval
     (appl.fact_change_dependents). Dependencies only: nothing is evaluated, written or locked, no value is taken and no
     outcome is predicted ("no predicted legal result shown unless shadow evaluation is explicitly run"; no fact-change
@@ -130,7 +154,7 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                                               valid_to=valid_to, known_seq=known)
     dependents = appl.fact_change_dependents(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, valid_from=valid_from,
                                              valid_to=valid_to, known_seq=known)
-    return {"perspective": {"perspective": "CURRENT", "known_seq": known, "cell_id": wm["cell_id"]},
+    return utc_instants({"perspective": {"perspective": "CURRENT", "known_seq": known, "cell_id": wm["cell_id"]},
             "proposed_change": {"subject_id": s.subject_id, "fact_key": fd.key,
                                 "fact_definition_id": fd.fact_definition_id, "valid_from": valid_from,
                                 "valid_to": valid_to},
@@ -143,7 +167,7 @@ def fact_change_impact(subject_id: str, fact_key: str | None = None, valid_from:
                        "obligations": sum(d["obligation"] is not None for d in dependents),
                        "assurance_snapshots": sum(len(d["assurance_snapshots"]) for d in dependents)},
             "note": "Dependencies only: nothing was evaluated or written and no outcome is predicted (ZA-APP-001 "
-                    "WF-APP-02: no predicted legal result unless a shadow evaluation is explicitly run)."}
+                    "WF-APP-02: no predicted legal result unless a shadow evaluation is explicitly run)."})
 
 
 # ------------------------------------------------------------------ subject applicability history
@@ -317,13 +341,21 @@ def assert_fact_ep(subject_id: str, body: FactIn, ctx: Ctx = Depends(authorize("
         # engines/applicability.lock_decisions), so this cannot deadlock with an attestation of one of them.
         plan = appl.fact_impact_plan(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd)
         appl.lock_fact_impact(ctx.db, ctx.tenant, plan)
+        changed = new_id()  # the fact.changed event, which the re-evaluations are recorded as caused by
         created = assert_fact(ctx.db, tenant_id=ctx.tenant, subject=s, fd=fd, value=body.value, valid_from=body.valid_from,
                               valid_to=body.valid_to, provenance_class=provenance, source_ref=body.source_ref,
-                              actor_id=ctx.actor.actor_id, change_kind=body.change_kind, reason=body.reason)
-        reeval = appl.reevaluate_for_fact(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, actor_id=ctx.actor.actor_id,
-                                          plan=plan)
+                              actor_id=ctx.actor.actor_id, change_kind=body.change_kind, reason=body.reason,
+                              event_id=changed)
+        with caused_by(ctx.db, changed):
+            reeval = appl.reevaluate_for_fact(ctx.db, tenant_id=ctx.tenant, holder=s, fd=fd, actor_id=ctx.actor.actor_id,
+                                              plan=plan)
         ctx.db.commit()
     return {"revisions": [_fact_row(ctx.db, a, fd) for a in created], "impact_reevaluations": reeval}
+
+
+# ZA-API-001 §08: an optional Idempotency-Key on evaluation requests and the two determination actions
+# (engines/idempotency.py).
+IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
 
 
 class EvalIn(BaseModel):
@@ -339,6 +371,12 @@ class EvalIn(BaseModel):
 
 
 _LOOK_UP = object()
+# GET /applicability/evaluations?view=summary (T4.5): the stored columns a summary row leaves out. The trace and input
+# bundle grow with the rule and its inputs; the input bundle hash and the evaluation key are hashes over the facts' values,
+# left out as the subject history summaries leave them (_EVALUATION_SUMMARY_FIELDS). They stay on
+# GET /applicability/evaluations/{id}, which applies the fact-value redaction.
+_EVALUATION_FULL_ONLY = frozenset({"trace", "input_bundle", "input_bundle_hash", "evaluation_key"})
+EvaluationListView = Literal["full", "summary"]
 
 
 def _fact_sensitivities(db, evaluations) -> dict[str, str | None]:
@@ -391,18 +429,49 @@ def _eval_view(db, e: ApplicabilityEvaluation, det=_LOOK_UP, traces: dict | None
     return d
 
 
+def _eval_summary(e: ApplicabilityEvaluation, s: Subject | None, od: ObligationDefinition | None,
+                  rv: RuleVersion | None, det: ApplicabilityDetermination | None) -> dict:
+    """A row of GET /applicability/evaluations?view=summary (T4.5): the full row (_eval_view) without
+    _EVALUATION_FULL_ONLY, evaluation_key_profile and regulatory_provenance, and its rule version without the source
+    mappings. Every value it shows is the full row's, a reference that cannot be found included
+    (tests/test_applicability_list_reads.py); nothing here reads the database."""
+    d = {k: v for k, v in to_dict(e).items() if k not in _EVALUATION_FULL_ONLY}
+    d["obligation_definition"] = ({"key": od.key, "title": od.title, "material": od.material} if od else
+                                  missing_ref("obligation_definition_id", e.obligation_definition_id, "key", "title"))
+    d["subject"] = ({"display_name": s.display_name, "subject_type": s.subject_type} if s else
+                    missing_ref("subject_id", e.subject_id, "display_name", "subject_type"))
+    d["rule_version"] = ({"version": rv.version, "ast_hash": rv.ast_hash, "content_release_id": rv.content_release_id}
+                         if rv else {"rule_version_id": e.rule_version_id, "missing": True})
+    d["current_determination"] = to_dict(det) if det else None
+    return d
+
+
 def missing_ref(id_field: str, value: str | None, *fields: str) -> dict:
     """A referenced record that cannot be found: its ID, the display fields as null and ``missing: true``."""
     return {id_field: value, **dict.fromkeys(fields), "missing": True}
 
 
 def evaluation_provenance(e: ApplicabilityEvaluation, rule: RuleVersion, trace: dict) -> dict:
-    """The rule trace as this evaluation's provenance: plus whether the rule belongs to the evaluated definition."""
-    return catalog.with_problems(trace, catalog.evaluation_rule_problems(e, rule))
+    """The rule trace as this evaluation's provenance: plus whether the rule belongs to the evaluated definition. Its
+    instants (the content release's published_at) are UTC instants with "Z" on the wire (ZA-API-001 §03)."""
+    return utc_instants(catalog.with_problems(trace, catalog.evaluation_rule_problems(e, rule)))
+
+
+EVALUATE_OPERATION = "POST /applicability/evaluations"
 
 
 @router.post("/applicability/evaluations")
-def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evaluation"))):
+def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evaluation")),
+                       idempotency_key: IdempotencyKey = None):
+    """Request (and record) an evaluation (APP-REQ-016: "Evaluation requests ... MUST be idempotent under retries and
+    concurrency"). Without an Idempotency-Key nothing changes. With one (engines/idempotency.py, ZA-API-001 §08, as the
+    determination actions use it), the request as the evaluation reads it is bound to the key: a retry returns the
+    evaluation the first request committed ("exact replay returns the previously committed evaluation response or
+    equivalent reference", APP §06), never a second one, even when the record watermark or the facts moved in between
+    (the defaults are resolved when evaluating: now and the current watermark); the key with another request is 409
+    idempotency_conflict; a concurrent duplicate waits for the first. The key is recorded in the evaluation's own
+    transaction, so a request that fails records nothing and its retry evaluates. The subject is checked first, so a key
+    never answers for a subject the caller cannot see."""
     s = ctx.scoped(ctx.db.get(Subject, body.subject_id), "subject")
     od = ctx.db.get(ObligationDefinition, body.obligation_definition_id)
     if not od:
@@ -411,10 +480,22 @@ def request_evaluation(body: EvalIn, ctx: Ctx = Depends(authorize("request_evalu
     if body.record_cutoff_seq is not None and body.record_cutoff_seq > now_seq:
         raise HTTPException(422, {"error": "RECORD_SEQ_IN_FUTURE",
                                   "message": f"record_cutoff_seq is beyond the current record sequence {now_seq}"})
+    # As the evaluation reads it: the effective instant in UTC (the evaluation's own reading), an omitted one as omitted.
+    request = {"subject_id": body.subject_id, "obligation_definition_id": body.obligation_definition_id,
+               "effective_at": ensure_utc(body.effective_at).isoformat() if body.effective_at else None,
+               "record_cutoff_seq": body.record_cutoff_seq, "trigger": body.trigger}
+    done = idempotency.replay(ctx.db, tenant_id=ctx.tenant, operation=EVALUATE_OPERATION, key=idempotency_key,
+                              request=request)
+    if done is not None:
+        prior = ctx.db.get(ApplicabilityEvaluation, done)
+        if prior is not None and prior.tenant_id == ctx.tenant:
+            return _eval_view(ctx.db, prior)
     with appl.integrity_fail_closed(ctx.db, actor=ctx.actor, tenant_id=ctx.tenant):
         ev = appl.evaluate(ctx.db, tenant_id=ctx.tenant, subject=s, odef=od,
                            effective_at=body.effective_at or datetime.now(timezone.utc),
                            record_cutoff_seq=body.record_cutoff_seq, trigger=body.trigger, actor_id=ctx.actor.actor_id)
+        idempotency.remember(ctx.db, tenant_id=ctx.tenant, operation=EVALUATE_OPERATION, key=idempotency_key,
+                             request=request, result_ref=ev.evaluation_id)
     ctx.db.commit()
     return _eval_view(ctx.db, ev)
 
@@ -439,7 +520,14 @@ def evaluate_all(subject_id: str, ctx: Ctx = Depends(authorize("request_evaluati
 
 
 @router.get("/applicability/evaluations")
-def list_evaluations(subject_id: str | None = None, ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+def list_evaluations(subject_id: str | None = None, view: EvaluationListView = "full",
+                     ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
+    """The organisation's applicability evaluations, newest first (record sequence, then ID), the newest 200 at most;
+    with ``subject_id``, one subject's. ``view`` (T4.5): ``full``, the default and unchanged, gives each row with its
+    frozen input bundle as a response may show it, its trace, its rule's source mappings and its regulatory provenance
+    (_eval_view); ``summary`` gives the same rows in the same order under the same cut, each without those, the input
+    bundle hash, the evaluation key and its profile (_eval_summary): what a list screen shows, without tracing each
+    rule version or reading the facts' sensitivities."""
     q = select(ApplicabilityEvaluation).where(ApplicabilityEvaluation.tenant_id == ctx.tenant)
     if subject_id:
         q = q.where(ApplicabilityEvaluation.subject_id == subject_id)
@@ -453,6 +541,13 @@ def list_evaluations(subject_id: str | None = None, ctx: Ctx = Depends(authorize
                 ObligationDefinition.obligation_definition_id.in_({e.obligation_definition_id for e in evs}))).scalars(),
             *ctx.db.execute(select(RuleVersion).where(RuleVersion.rule_version_id.in_({e.rule_version_id for e in evs}))).scalars()]
     dets = appl.current_determinations(ctx.db, ctx.tenant, {(e.subject_id, e.obligation_definition_id) for e in evs})
+    if view == "summary":
+        subjects = {x.subject_id: x for x in refs if isinstance(x, Subject)}
+        defs = {x.obligation_definition_id: x for x in refs if isinstance(x, ObligationDefinition)}
+        rvs = {x.rule_version_id: x for x in refs if isinstance(x, RuleVersion)}
+        return [_eval_summary(e, subjects.get(e.subject_id), defs.get(e.obligation_definition_id),
+                              rvs.get(e.rule_version_id), dets.get((e.subject_id, e.obligation_definition_id)))
+                for e in evs]
     traces: dict = {}
     sensitivities = _fact_sensitivities(ctx.db, evs)
     out = [_eval_view(ctx.db, e, dets.get((e.subject_id, e.obligation_definition_id)), traces, sensitivities)
@@ -502,10 +597,11 @@ def _watermark(db) -> dict:
 
 
 def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
-    """Deterministic reproducibility check (TIM-REQ-012, APP-REQ-003): re-resolve the exact fact revisions known at the
-    evaluation's record cutoff under its own RuleVersion and evaluator, and compare with what was recorded. Nothing is
-    written. `matches` keeps its meaning (same outcome and same input bundle hash); `checks` and `status` add the
-    stored-record checks:
+    """Deterministic reproducibility check (TIM-REQ-012, APP-REQ-003; engines/applicability.replay): run the evaluator
+    again on the fact revisions and unknown reasons the evaluation froze, under its own RuleVersion and effective time
+    (ZA-TIM-001 §06: the primary path), and verify those inputs by looking the facts up again at its record cutoff.
+    Nothing is written. `matches` keeps its meaning (same outcome and same input bundle hash); `checks` and `status` add
+    the stored-record checks:
 
       RULE_VERSION_PRESENT  the RuleVersion the evaluation names still exists (never substituted by another);
       RUNTIME_SUPPORTS_VERSIONS / RUNTIME_WITHIN_LIMITS  this runtime may execute it at all (RUL-REQ-028 / -029); if
@@ -518,7 +614,10 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
                             regression, STA-REQ-032);
       REDERIVED_BUNDLE      the fact revisions known at the cutoff re-derive the recorded inputs. Compared under one
                             build: the bundle hash includes the build, so comparing the running build's hash with the
-                            record's would fail for every evaluation of another build and hide altered inputs there;
+                            record's would fail for every evaluation of another build and hide altered inputs there.
+                            `fact_age_rule` SLICE_RECORDED_AT names a record made, and verified, under the earlier rule
+                            for when a value starts to age: its decision stands as recorded, and a new evaluation of the
+                            same facts may answer differently;
       OUTCOME, TRACE        the evaluator returns the recorded outcome and the same trace tree.
 
     status: REPRODUCED (every check passed); BUILD_CHANGED (the evaluation was recorded by another evaluator build and its
@@ -578,9 +677,7 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
         return {**result, "status": status, "checks": checks, "failed_checks": failed}
 
     try:
-        out = appl.evaluate(ctx.db, tenant_id=e.tenant_id, subject=s, odef=od, effective_at=e.effective_at,
-                            record_cutoff_seq=e.record_cutoff_seq, trigger="RECONSTRUCTION", actor_id=ctx.actor.actor_id,
-                            rule_version=rv, persist=False)
+        out = appl.replay(ctx.db, e, subject=s, odef=od, rv=rv, recorded_inputs=recorded_inputs)
     except HTTPException as x:
         if not isinstance(x.__cause__, rules.RuleError):
             raise
@@ -591,12 +688,41 @@ def _replay(ctx: Ctx, e: ApplicabilityEvaluation) -> dict:
         checks.append({"check": "REDERIVED_BUNDLE", "passed": getattr(x, "input_bundle_hash", None) == recorded_inputs})
         checks.append({"check": "OUTCOME", "passed": False, "error": x.__cause__.code, "node_id": x.__cause__.node_id})
         return classified({"reproduced_outcome": None, "matches": False, "error": x.__cause__.code})
-    checks += [{"check": "REDERIVED_BUNDLE", "passed": out["input_bundle_hash"] == recorded_inputs},
+    checks += [{"check": "REDERIVED_BUNDLE", "passed": out["input_bundle_hash"] == recorded_inputs,
+                "fact_age_rule": out["fact_age_rule"]},
                {"check": "OUTCOME", "passed": out["outcome"] == e.outcome},
                {"check": "TRACE", "passed": digest(out["trace"]) == digest(e.trace)}]
     return classified({"reproduced_outcome": out["outcome"],
                        "matches": out["outcome"] == e.outcome and out["input_bundle_hash"] == e.input_bundle_hash,
-                       "input_bundle_hash": out["input_bundle_hash"]})
+                       "input_bundle_hash": out["input_bundle_hash"], "evaluated_from": out["evaluated_from"]})
+
+
+def _determination_items(db, rows: list[ApplicabilityDetermination]) -> list[dict]:
+    """Each current determination revision as the register lists it, with its subject's name and its obligation
+    definition's key, title and coverage mode. The subjects and definitions are read once for all of ``rows`` (T4.5),
+    not once per row: by ID alone, as db.get read each (the request session's row-level security applies to both), so
+    each item is exactly what the per-row reads built (tests/test_applicability_list_reads.py)."""
+    subjects = ({s.subject_id: s for s in db.execute(select(Subject).where(
+        Subject.subject_id.in_(sorted({r.subject_id for r in rows})))).scalars()} if rows else {})
+    defs = ({o.obligation_definition_id: o for o in db.execute(select(ObligationDefinition).where(
+        ObligationDefinition.obligation_definition_id.in_(sorted({r.obligation_definition_id for r in rows}))))
+        .scalars()} if rows else {})
+    out = []
+    for r in rows:
+        d = to_dict(r)
+        s = subjects.get(r.subject_id)
+        od = defs.get(r.obligation_definition_id)
+        d["subject"] = s.display_name if s else None
+        d["obligation_definition"] = od.key if od else None
+        d["obligation_title"] = od.title if od else None
+        # The definition's stored coverage_mode (GLS-REQ-018; ZA-API-001 §17 field name), as the dossier and the
+        # evaluation's regulatory_provenance show it: a candidate of a definition that is not ENCODED is never read as
+        # encoded support. None, like the key, when the definition cannot be found.
+        d["coverage_mode"] = od.coverage_mode if od else None
+        # A reference that cannot be found is named, never a failure of the whole register (no foreign key covers it).
+        d["missing_references"] = [k for k, v in (("subject_id", s), ("obligation_definition_id", od)) if v is None]
+        out.append(d)
+    return out
 
 
 @router.get("/applicability/determinations")
@@ -605,18 +731,7 @@ def determinations(ctx: Ctx = Depends(authorize(*DOSSIER_READ))):
                                                                    ApplicabilityDetermination.record_to_seq.is_(None))
                           .order_by(ApplicabilityDetermination.record_from_seq,
                                     ApplicabilityDetermination.revision_id)).scalars().all()
-    out = []
-    for r in rows:
-        d = to_dict(r)
-        s = ctx.db.get(Subject, r.subject_id)
-        od = ctx.db.get(ObligationDefinition, r.obligation_definition_id)
-        d["subject"] = s.display_name if s else None
-        d["obligation_definition"] = od.key if od else None
-        d["obligation_title"] = od.title if od else None
-        # A reference that cannot be found is named, never a failure of the whole register (no foreign key covers it).
-        d["missing_references"] = [k for k, v in (("subject_id", s), ("obligation_definition_id", od)) if v is None]
-        out.append(d)
-    return out
+    return _determination_items(ctx.db, rows)
 
 
 class AttestIn(BaseModel):
@@ -624,15 +739,13 @@ class AttestIn(BaseModel):
     decision: str  # ADOPT | REJECT
     authority_basis: str = Field(max_length=200)  # column size (API-REQ-033)
     reason: str | None = None
-    # The exact determination revision reviewed and the evaluation it rests on (APP §12 "exact determination revision";
-    # APP §16 "stale/superseded revision cannot be silently attested"). Optional, so existing callers keep working;
-    # when sent, a decision on any other revision or evaluation is refused with 409.
-    revision_id: str | None = Field(default=None, max_length=36)
-    evaluation_id: str | None = Field(default=None, max_length=36)
-
-
-# ZA-API-001 §08: an optional Idempotency-Key on the two determination actions (engines/idempotency.py).
-IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key")]
+    # The exact determination revision reviewed and the evaluation the decision rests on. Both required: APP §12
+    # "Adopt/reject exact determination revision", APP §13 "exact determination revision", ZA-API-001 §14 "target
+    # ETag/revision", and the APP §09 statement names "ApplicabilityEvaluation [ID]". Nothing falls back to the current
+    # state when one is missing; a decision on any other revision or evaluation is refused with 409
+    # (engines/applicability.attest).
+    revision_id: str = Field(min_length=1, max_length=36)
+    evaluation_id: str = Field(min_length=1, max_length=36)
 
 
 @router.post("/applicability/determinations/{lineage_id}/attest")
@@ -721,25 +834,64 @@ def challenge(lineage_id: str, body: ChallengeIn, ctx: Ctx = Depends(authorize("
           reason=f"{body.challenge_class} (challenge {c.challenge_id})")
     # APP §12 minimum payload: "challenge ID, determination/evaluation IDs, challenge class, actor".
     emit(ctx.db, event_type="determination.challenged", aggregate_type="ApplicabilityDetermination", aggregate_id=lineage_id,
-         tenant_id=ctx.tenant, actor=ctx.actor_ref(), record_seq=seq,
+         tenant_id=ctx.tenant, entity_id=ctx.db.get(Subject, cur.subject_id).entity_id, actor=ctx.actor_ref(), record_seq=seq,
          payload={"challenge_id": c.challenge_id, "challenge_class": body.challenge_class,
                   "determination_revision_id": cur.revision_id, "evaluation_id": cur.evaluation_id})
     ctx.db.commit()
     return to_dict(c)
 
 
-@router.get("/fact-requests")
-def fact_requests(ctx: Ctx = Depends(authorize(*READ))):
+FactRequestStatus = Literal["OPEN", "IN_PROGRESS", "RESOLVED"]
+
+
+def _fact_request_items(db, rows: list[FactRequest]) -> list[dict]:
+    """Each fact request as the list shows it, with its fact definition's key, label, type, domain and attestation policy
+    and its subject's name. The definitions and subjects are read once for all of ``rows`` (T3), not once per request;
+    each item is exactly what the per-request reads built."""
+    defs = ({d.fact_definition_id: d for d in db.execute(select(FactDefinition).where(
+        FactDefinition.fact_definition_id.in_(sorted({fr.fact_definition_id for fr in rows})))).scalars()} if rows else {})
+    names = ({s.subject_id: s.display_name for s in db.execute(select(Subject).where(
+        Subject.subject_id.in_(sorted({fr.subject_id for fr in rows})))).scalars()} if rows else {})
     out = []
-    for fr in ctx.db.execute(select(FactRequest).where(FactRequest.tenant_id == ctx.tenant)
-                             .order_by(FactRequest.created_at.desc(), FactRequest.request_id)).scalars():
+    for fr in rows:
         d = to_dict(fr)
-        fd = ctx.db.get(FactDefinition, fr.fact_definition_id)
+        fd = defs[fr.fact_definition_id]
         d["fact_key"], d["fact_label"], d["data_type"], d["enum_domain"] = fd.key, fd.label, fd.data_type, fd.enum_domain
         d["manual_attestation_policy"] = fd.manual_attestation_policy
-        d["subject"] = ctx.db.get(Subject, fr.subject_id).display_name
+        d["subject"] = names[fr.subject_id]
         out.append(d)
     return out
+
+
+@router.get("/fact-requests")
+def fact_requests(status: list[FactRequestStatus] | None = Query(None), limit: pagination.PageLimit = None,
+                  cursor: pagination.PageCursor = None, include_total: pagination.IncludeTotal = False,
+                  ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's missing-fact requests, newest first, then request ID. ``status`` (repeatable; T3): only
+    requests in one of these statuses (OPEN and IN_PROGRESS are the open ones). Without it the response is unchanged.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3) in the same order, the cursor bound to
+    ``status``. A request row carries no record sequence; its created_at is set when it is raised and never changed, so a
+    request raised during a walk sorts before every page already read and is listed by the next walk. A request
+    resolved during a walk leaves a status-filtered walk from the next page on. With ``include_total`` the page also
+    gives page.total, the requests matching the same filter when the page is read."""
+    F = FactRequest
+    q = select(F).where(F.tenant_id == ctx.tenant)
+    statuses = sorted(set(status)) if status else None
+    if statuses:
+        q = q.where(F.status.in_(statuses))
+    if not pagination.paged(limit, cursor):
+        return _fact_request_items(ctx.db, ctx.db.execute(q.order_by(F.created_at.desc(), F.request_id)).scalars().all())
+    pg = pagination.ListPage(ctx.db, f"fact-requests:{ctx.tenant}",
+                             {"sort": "created_at:desc,request_id", "status": statuses}, limit, cursor,
+                             pagination.instant, str)
+    base = q
+    if pg.after is not None:
+        q = q.where(pagination.after_newest_first(F.created_at, F.request_id, pg.after))
+    rows = ctx.db.execute(q.order_by(F.created_at.desc(), F.request_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: _fact_request_items(ctx.db, page),
+                     lambda fr: [pagination.instant_text(fr.created_at), fr.request_id],
+                     total=pg.count(base) if include_total else None)
 
 
 def _fact_request_entity(db, fr: FactRequest) -> str | None:
@@ -880,7 +1032,16 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
 
     Each side is answered as known at its record cutoff and echoes it (TIM-REQ-017), so a cutoff that has not been
     reached yet is refused (422 RECORD_SEQ_IN_FUTURE, as every other historical read): answering it with today's
-    records would label a later answer with a sequence nothing was recorded at. An unknown definition is 404."""
+    records would label a later answer with a sequence nothing was recorded at. An unknown definition is 404.
+
+    Differences use the TIM §12 classes, each of which says what a later record did, so they are assigned from the
+    earlier cutoff to the later one whichever side the caller put it on (the sides are returned as requested;
+    LEGAL_VERSION_CHANGED runs from the earlier answer's rule version to the later one's). A fact is compared by what was
+    known about it at each cutoff (its resolution there: the resolved assertion's content, or UNKNOWN; see _known_facts),
+    for every fact either answer's trace consulted: a fact that one answer's rule path skipped is not a change of
+    knowledge, and neither is a new revision ID with the same content (TIM-REQ-027: a valid-time split re-creates an
+    unaffected slice as a new revision). A difference still names the revision (or UNKNOWN) on each side. Read-only: no
+    evaluation or fact conflict is recorded."""
     s = ctx.scoped(ctx.db.get(Subject, subject_id), "subject")
     od = ctx.db.get(ObligationDefinition, obligation_definition_id)
     if od is None:
@@ -892,25 +1053,67 @@ def compare(subject_id: str, obligation_definition_id: str, valid_at: Instant,
     sides = {}
     with appl.integrity_fail_closed(ctx.db, actor=ctx.actor, tenant_id=ctx.tenant):
         for name, seq in (("left", left_seq), ("right", right_seq)):
+            # TIM-REQ-017: each side echoes the exact RecordWatermark it was answered at, as the assurance historical
+            # comparison's sides do and TIM §12's compare wireframe shows (known_at: cell + seq): this cell's sequence,
+            # the subject's single home cell. recorded_at is not echoed: no record keeps it for a past sequence.
+            known_at = {"cell_id": CELL_ID, "record_seq": seq}
             try:
                 r = appl.evaluate(ctx.db, tenant_id=ctx.tenant, subject=s, odef=od, effective_at=valid_at,
                                   record_cutoff_seq=seq, trigger="RECONSTRUCTION", actor_id=ctx.actor.actor_id, persist=False)
-                sides[name] = {"known_seq": seq, **r}
+                sides[name] = {"known_seq": seq, "known_at": known_at, **r}
             except HTTPException as e:
-                sides[name] = {"known_seq": seq, "error": e.detail}
+                sides[name] = {"known_seq": seq, "known_at": known_at, "error": e.detail}
     diffs = []
     if "rule_version_id" in sides["left"] and "rule_version_id" in sides["right"]:
-        if sides["left"]["rule_version_id"] != sides["right"]["rule_version_id"]:
-            diffs.append({"type": "LEGAL_VERSION_CHANGED", "from": sides["left"]["rule_version_id"], "to": sides["right"]["rule_version_id"]})
-        lf = _fact_ids(sides["left"]["trace"])
-        rf = _fact_ids(sides["right"]["trace"])
-        for k in sorted(set(lf) | set(rf)):
-            if lf.get(k) != rf.get(k):
-                diffs.append({"type": "KNOWLEDGE_ADDED" if lf.get(k) in (None, "UNKNOWN") else "KNOWLEDGE_CORRECTED",
-                              "fact": k, "left": lf.get(k), "right": rf.get(k)})
+        # TIM §12: "A later record introduced ..." / "Later record corrected ..." / "Later ... rule release changed ...".
+        earlier, later = ("left", "right") if left_seq <= right_seq else ("right", "left")
+        if sides[earlier]["rule_version_id"] != sides[later]["rule_version_id"]:
+            diffs.append({"type": "LEGAL_VERSION_CHANGED", "from": sides[earlier]["rule_version_id"],
+                          "to": sides[later]["rule_version_id"]})
+        consulted = sorted(set(_fact_ids(sides["left"]["trace"])) | set(_fact_ids(sides["right"]["trace"])))
+        known = {name: _known_facts(ctx.db, ctx.tenant, s, consulted, valid_at, seq)
+                 for name, seq in (("left", left_seq), ("right", right_seq))}
+        for k in consulted:
+            (left_rev, left_content), (right_rev, right_content) = known["left"][k], known["right"][k]
+            if left_content != right_content:
+                diffs.append({"type": "KNOWLEDGE_ADDED" if known[earlier][k][0] == "UNKNOWN" else "KNOWLEDGE_CORRECTED",
+                              "fact": k, "left": left_rev, "right": right_rev})
         if not diffs:
             diffs.append({"type": "NO_SEMANTIC_CHANGE"})
-    return {"valid_at": valid_at, "left": sides["left"], "right": sides["right"], "differences": diffs}
+    return utc_instants({"valid_at": valid_at, "left": sides["left"], "right": sides["right"], "differences": diffs})
+
+
+def _known_facts(db, tenant_id: str, subject: Subject, keys: list[str], valid_at: datetime,
+                 known_seq: int) -> dict[str, tuple[str, tuple | None]]:
+    """Fact key -> (revision, content) known for it at ``known_seq`` for ``valid_at``: the assertion revision the
+    resolution an evaluation at that cutoff freezes (appl.evaluate fact_inputs / unknown_facts) chose, or "UNKNOWN" (any
+    reason, None content). Never records a conflict.
+
+    The content is what that revision asserts, and is what /history/compare compares: ZA-APP-001 §03 FactAssertion
+    "typed value/ref, source_ref, provenance" for the subject holding the fact (the typed value as the evaluation freezes
+    it, typed_value_hash). The revision ID is not part of it: ZA-TIM-001 §04 makes revision_id "New for every record-time
+    revision or valid-time split segment", so a future-dated change re-creates the unaffected slice before it as a new
+    revision with the same content, which is no change of knowledge at a date it does not reach (TIM-REQ-027). Valid and
+    record range, change kind, reason and actor are record metadata (TIM §12 NO_SEMANTIC_CHANGE)."""
+    fds = {f.key: f for f in db.execute(select(FactDefinition).where(FactDefinition.key.in_(keys or ["-"]))).scalars()}
+    resolved = {k: resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fds[k], effective_at=valid_at,
+                                known_seq=known_seq, create_conflicts=False) if k in fds else {"known": False}
+                for k in keys}
+    # resolve_fact's result carries no source reference (and is GET /subjects/{id}/facts' resolution as is), so it is read
+    # here, for the resolved revisions only: one primary-key lookup, no other fact history.
+    ids = sorted({r["revision_id"] for r in resolved.values() if r["known"]})
+    stored = {rid: (value_type, source_ref) for rid, value_type, source_ref in db.execute(
+        select(FactAssertion.revision_id, FactAssertion.value_type, FactAssertion.source_ref).where(
+            FactAssertion.tenant_id == tenant_id, FactAssertion.revision_id.in_(ids)))} if ids else {}
+    out = {}
+    for k, r in resolved.items():
+        if not r["known"]:
+            out[k] = ("UNKNOWN", None)
+            continue
+        value_type, source_ref = stored[r["revision_id"]]
+        out[k] = (r["revision_id"], (r["holder_subject_id"], value_type, digest({"v": r["value"]}),
+                                     r["provenance_class"], source_ref))
+    return out
 
 
 def _fact_ids(trace, out=None):

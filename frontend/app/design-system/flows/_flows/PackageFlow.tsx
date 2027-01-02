@@ -146,7 +146,7 @@ function Build() {
           </div>
           <div className="space-y-3">
             <Callout tone="info" title="Verification">
-              An auditor can verify the package offline with <code className="type-code">backend/verifier/verify_package.py</code> or the public upload check. The result is PASS,
+              An auditor can verify the package offline with the open verifier or the public upload check. The result is PASS,
               PASS_WITH_WARNINGS or FAIL; HISTORICAL_HMAC_NOT_EXTERNALLY_RECOMPUTED is always listed{payloads ? "" : ", and PAYLOAD_NOT_INCLUDED here"}.
             </Callout>
             <Callout tone="warning" title="What the package does not claim">Integrity/structural verification only; this package does not assert legal compliance.</Callout>

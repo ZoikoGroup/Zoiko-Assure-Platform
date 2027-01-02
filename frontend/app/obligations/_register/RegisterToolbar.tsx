@@ -9,7 +9,7 @@ import type { ObligationRecord } from "./types";
 
 const FILTER_TEXT: Record<FilterKey, { label: string; all: string }> = {
   lifecycle: { label: "Lifecycle", all: "All lifecycles" },
-  state: { label: "Latest assessment", all: "All states" },
+  state: { label: "Current assurance", all: "All states" },
   schedule: { label: "Schedule", all: "All schedules" },
   subject: { label: "Subject", all: "All subjects" },
 };

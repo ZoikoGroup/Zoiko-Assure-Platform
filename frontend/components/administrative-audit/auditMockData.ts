@@ -12,8 +12,9 @@ import type { AuditEventRecord, DemoActor, DemoOrganisation } from "./types";
      catalogue administration) and the organisation's ID otherwise. As in the real model, the Super Admin's changes TO
      an organisation (organisation.created, organisation.status_changed, ...) carry that organisation's tenant_id.
    - record_seq is cell-wide, so audit records have gaps: other record types take the numbers in between.
-   - correlation_id: the current audit writer never sets it, so it is null on almost every record. Two groups carry an
-     ILLUSTRATIVE value to show how one ID could link the records of one operation.
+   - correlation_id: the ID of the request that made the record. A record made outside a request, or before 28 December
+     2026, has none, as most here. Two groups carry an ILLUSTRATIVE value to show how one ID links the records of one
+     operation.
    - Identifiers carry "demo"; the one e-mail address is fictional, on the reserved .example domain. It is shown in full
      because the real writer records it in full (redaction is partial). */
 

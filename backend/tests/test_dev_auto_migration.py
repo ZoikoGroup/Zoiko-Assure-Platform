@@ -27,6 +27,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
+from test_installation_provisioning import _without_record
+
 BACKEND = Path(__file__).resolve().parent.parent
 FAKE_PW = "s3cret-" + secrets.token_hex(6)
 
@@ -254,11 +256,13 @@ def test_concurrent_startups_apply_the_revisions_once(pg, approved, schema):
     assert _state(schema) == (migrate.CURRENT, migrate.head_revision())
 
 
-def _child(env, schema=None):
+def _child(env, schema=None, real_record=False):
+    """`real_record`: the server's own, which says that this is a test database; otherwise there is none."""
     run_env = {k: v for k, v in os.environ.items() if not k.startswith(("ZA_", "DATABASE_"))}
     run_env.update(env, ZA_SKIP_DOTENV="1", ZA_DATA_DIR=os.environ.get("ZA_DATA_DIR") or tempfile.mkdtemp(),
                    PYTHONDONTWRITEBYTECODE="1")
-    args = [sys.executable, "-m", "app.devmigrate"] + (["--schema", schema] if schema else [])
+    start = [sys.executable, "-m", "app.devmigrate"] if real_record else _without_record("devmigrate")
+    args = start + (["--schema", schema] if schema else [])
     return subprocess.run(args, cwd=BACKEND, env=run_env, capture_output=True, text=True, timeout=600)
 
 

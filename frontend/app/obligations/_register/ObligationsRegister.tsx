@@ -7,8 +7,9 @@ import { Building2, Clock, Lock, RefreshCw, RotateCcw } from "lucide-react";
 import { errText, useApi } from "@/lib/api";
 import { personaOf, useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
-import { rolesText } from "@/lib/roles";
+import { roleLabels, rolesSubject, toYourRoles } from "@/lib/roles";
 import { canOpen } from "@/components/nav";
+import { tabCountsChanged } from "@/lib/tabCounts";
 import { Card, EmptyState, ErrorState, LoadingSkeleton, PageHeader } from "@/components/ui";
 import { ASSURANCE_MEANING, LIFECYCLE_MEANING, NO_FILTERS, figures, filtersFromQuery, isFiltered, matches, writeFiltersToQuery, type Filters } from "./model";
 import { RegisterSummary, type SummaryStatus } from "./RegisterSummary";
@@ -26,7 +27,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 export function ObligationsRegister() {
   const { me } = useAuth();
-  const { data, error, loading, reload } = useApi<ObligationRecord[]>("/obligations");
+  const { data, error, loading, reload } = useApi<ObligationRecord[]>("/obligations", [], { keepOnFailure: false });
   const params = useSearchParams();
   // The search and filters start from the address, so Back from a dossier, a refresh or a shared link reopens this view.
   const [filters, setFilters] = useState<Filters>(() => filtersFromQuery(params));
@@ -65,10 +66,10 @@ export function ObligationsRegister() {
   return (
     <>
       <PageHeader title="Obligations" spec="ZA-STA-001 · WF-STA-01"
-        subtitle="Your organisation's obligation inventory: each requirement it adopted for one of its subjects through a signed applicability attestation, with its validity and latest frozen assessment."
+        subtitle="Your organisation's obligation inventory: each requirement it adopted for one of its subjects through a signed applicability attestation, with its validity and current assurance."
         help={<RegisterHelp />}
         actions={!denied && (
-          <button type="button" className="btn-ghost" aria-busy={loading || undefined} onClick={() => { if (!loading) reload(); }}>
+          <button type="button" className="btn-ghost" aria-busy={loading || undefined} onClick={() => { if (!loading) { reload(); tabCountsChanged(); } }}>
             <RefreshCw size={14} aria-hidden className={loading ? "motion-safe:animate-spin" : ""} />Refresh
           </button>
         )} />
@@ -76,8 +77,8 @@ export function ObligationsRegister() {
 
       {denied ? (
         <div className="card">
-          <EmptyState icon={Lock} title="Your roles can't read this organisation's obligations"
-            description={<>{errText(error)} The server checked your roles ({rolesText(me) || "none"}) and refused the list, so nothing was loaded.
+          <EmptyState icon={Lock} title={`This organisation's obligations aren't available to ${rolesSubject(roleLabels(me))}`}
+            description={<>{errText(error)} Nothing was loaded, because the server refused the list for {toYourRoles(roleLabels(me))}.
               Ask an Organisation Admin if you need access.</>} />
         </div>
       ) : (
@@ -102,8 +103,8 @@ export function ObligationsRegister() {
             </div>
           </Card>
           <p className="mt-3 text-[11px] leading-4 text-slate-500">
-            Figures, search and filters cover the whole list the server returned for your organisation; the list is not paged.
-            Assessment periods are end-exclusive. An approved exception is shown beside an assessment and never changes it.
+            Figures, search and filters cover every obligation returned for your organisation (the list is not split into pages).
+            An assessment period runs up to, but not including, its end date. An approved exception is shown beside an assessment and never changes it.
           </p>
         </>
       )}
@@ -156,8 +157,11 @@ function RegisterHelp() {
     <>
       <p>An obligation is a requirement your organisation adopted for one subject by attesting its applicability determination.
         Open one to see why it applies, its controls and evidence, occurrences, exceptions and compensation, legal basis and revisions.</p>
-      <p>Latest assessment is the state of the most recently frozen period snapshot, computed by the backend for a named period and
-        record cutoff. States are evidential, never &lsquo;compliant&rsquo;. Freeze, explain or reproduce a snapshot from the
+      <p>Current assurance is the state of the period that contains today (UTC), from its newest snapshot made from current records,
+        computed by the backend for a named period and record cutoff. It reads Out of date once newer records have overtaken that
+        snapshot, until a new one is frozen, and Not assessed while that period has none: an earlier period&rsquo;s result is
+        history and is never shown in its place.
+        States are evidential, never &lsquo;compliant&rsquo;. Freeze, explain or reproduce a snapshot from the
         obligation&apos;s Period assurance tab.</p>
       <p>&ldquo;List retrieved&rdquo; is when this browser received the list. The register&apos;s response carries no as-of time
         of its own, so none is shown.</p>

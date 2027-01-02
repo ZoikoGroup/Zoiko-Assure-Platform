@@ -50,6 +50,61 @@ def limits() -> dict[str, int]:
             "json": _limit("ZA_VERIFY_MAX_JSON_BYTES", 16 * MiB)}        # one JSON member parsed into memory
 
 
+def _instant(text: str):
+    from datetime import datetime
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+# What a snapshot's dependency manifest names -> where the proof chain holds it, and by which ID.
+CHAIN = {"obligation_revisions": "revision_id", "expression_versions": "expression_version_id",
+         "control_implementations": "control_implementation_id", "test_runs": "test_run_id",
+         "occurrences": "occurrence_id", "exceptions": "exception_id", "compensations": "compensation_id"}
+
+
+def _chain_problems(snapshot: dict, chain: dict | None, evaluated: set) -> list[str]:
+    """Whether the package holds every record the snapshot rests on (ZA-EVD-001 §18 step 9): each dependency it names,
+    and for each obligation revision the attestation that adopted it, the determination, the evaluation and the rule
+    version behind it."""
+    sid = snapshot["snapshot_id"]
+    if chain is None:
+        return [f"snapshot {sid} has no proof chain"]
+    deps, held = snapshot["dependency_manifest"], lambda part, key: {r[key] for r in chain[part]}
+    problems = [f"{part} of snapshot {sid} are not all included" for part, key in CHAIN.items()
+                if set(deps.get(part, [])) != held(part, key)]
+    if set(deps.get("control_evaluation_digests", [])) != held("control_evaluations", "dependency_digest"):
+        problems.append(f"control_evaluations of snapshot {sid} are not all included")
+    revisions = chain["obligation_revisions"]
+    if not {o["attestation_id"] for o in revisions} <= held("attestations", "attestation_id") \
+            or not {o["determination_revision_id"] for o in revisions} <= held("determinations", "revision_id") \
+            or not {d["evaluation_id"] for d in chain["determinations"]} <= evaluated \
+            or not held("rule_versions", "rule_version_id"):
+        problems.append(f"the adoption behind snapshot {sid} is not all included")
+    return problems
+
+
+CURRENT_PERSPECTIVES = ("CURRENT", "RECONSTRUCTED_NOW")  # the ones that state what is known now (ZA-TIM-001 section 01)
+
+
+def _presentation_problems(snapshot: dict, stated: dict | None, package_cutoff: int) -> list[str]:
+    """Whether the signed manifest says of a snapshot what the snapshot itself says: the result, as of which record and
+    from which perspective. A look-back at an earlier record is never the obligation's current assurance."""
+    sid = snapshot["snapshot_id"]
+    if stated is None:
+        return [f"the manifest does not say what snapshot {sid} is"]
+    problems = [f"the manifest gives another {k} for snapshot {sid}" for k in (
+        "obligation_lineage_id", "perspective", "record_cutoff_seq", "state", "snapshot_hash") if stated[k] != snapshot[k]]
+    content = {"state": snapshot["state"], "segments": snapshot["segments"], "deps": snapshot["dependency_digest"],
+               "period": [snapshot["period_from"], snapshot["period_to"]], "cutoff": snapshot["record_cutoff_seq"]}
+    if hashlib.sha256(canonical(content)).hexdigest() != snapshot["snapshot_hash"]:
+        problems.append(f"snapshot {sid} is not the one its hash names")
+    if snapshot["record_cutoff_seq"] > package_cutoff:
+        problems.append(f"snapshot {sid} is later than the package")
+    if stated["presented_as"] not in ("CURRENT", "HISTORICAL") or (
+            stated["presented_as"] == "CURRENT" and snapshot["perspective"] not in CURRENT_PERSPECTIVES):
+        problems.append(f"historical snapshot {sid} is presented as current")
+    return problems
+
+
 class Rejected(Exception):
     """The package cannot be verified safely; `code` becomes its reason code."""
 
@@ -239,8 +294,13 @@ def _verify(archive: _Archive, trusted_key_pem: bytes | None, steps: list, warni
     cp_ok = _verify_sig(pem, canonical(ts["manifest"]), ts["cell_signature"]) and ts["manifest"]["merkle_root"] == mp["merkle_root"]
     step("7. Checkpoint signature", cp_ok, ts["manifest"]["checkpoint_id"])
 
+    # ZA-EVD-001 §18 step 8 passes only when the token's "imprint/root/nonce/signature/certificate/policy checks pass
+    # according to verifier trust bundle". This verifier has no token parser or trust bundle yet (EIP-07), so a token's
+    # presence proves nothing: it is a declared warning (EVD-REQ-030), never PASS (EIP-08).
     if ts.get("tsa_token"):
-        steps.append({"step": "8. RFC 3161", "result": "PASS", "detail": "token present"})
+        steps.append({"step": "8. RFC 3161", "result": "WARN", "detail": "token present, not validated"})
+        warnings.append("TIMESTAMP_TOKEN_NOT_VALIDATED: this verifier does not yet validate RFC 3161 tokens "
+                        "(imprint, signature, certificate, policy); the token was not checked")
     else:
         steps.append({"step": "8. RFC 3161", "result": "WARN", "detail": ts.get("tsa_status")})
         warnings.append(f"TIMESTAMP_NOT_AVAILABLE: checkpoint TSA status {ts.get('tsa_status')}")
@@ -248,8 +308,33 @@ def _verify(archive: _Archive, trusted_key_pem: bytes | None, steps: list, warni
     current[0] = "9. Assurance references"
     snaps = archive.json("assurance/snapshots.json")
     ref_ok = all(hashlib.sha256(canonical(s["dependency_manifest"])).hexdigest() == s["dependency_digest"] for s in snaps)
-    step("9. Assurance references", ref_ok and {s["snapshot_id"] for s in snaps} == set(manifest.get("snapshot_ids", [])),
-         f"{len(snaps)} snapshots")
+    ref_ok = ref_ok and {s["snapshot_id"] for s in snaps} == set(manifest.get("snapshot_ids", []))
+    problems = []
+    if "assurance/proof-chain.json" in names:  # packages built since generator 1.1.0
+        chains = {c["snapshot_id"]: c for c in archive.json("assurance/proof-chain.json")}
+        evaluated = {e["evaluation_id"] for e in archive.json("assurance/applicability-evaluations.json")}
+        for s in snaps:
+            problems += _chain_problems(s, chains.get(s["snapshot_id"]), evaluated)
+            if s["entity_id"] != manifest["entity_id"]:
+                problems.append(f"snapshot {s['snapshot_id']} is another legal entity's")
+            if [_instant(s["period_from"]), _instant(s["period_to"])] != [_instant(p) for p in manifest["assurance_period"]]:
+                problems.append(f"snapshot {s['snapshot_id']} is for another period")
+    else:
+        warnings.append("PROOF_CHAIN_NOT_INCLUDED: built before packages carried the records behind a snapshot")
+    historical = [s for s in snaps if s["perspective"] not in CURRENT_PERSPECTIVES]
+    if "snapshots" in manifest:  # packages built since generator 1.2.0
+        stated = {m["snapshot_id"]: m for m in manifest["snapshots"]}
+        if len(manifest["snapshots"]) != len(snaps) or set(stated) != {s["snapshot_id"] for s in snaps}:
+            problems.append("the manifest does not describe exactly the snapshots included")
+        for s in snaps:
+            problems += _presentation_problems(s, stated.get(s["snapshot_id"]), manifest["record_cutoff_seq"])
+        historical = [s for s in snaps if stated.get(s["snapshot_id"], {}).get("presented_as") != "CURRENT"]
+    elif snaps:
+        warnings.append("SNAPSHOT_CURRENCY_NOT_STATED: built before packages said whether a snapshot was the current "
+                        "assurance when they were signed")
+    warnings += [f"HISTORICAL_SNAPSHOT: {s['snapshot_id']}: {s['state']} is what was known at record "
+                 f"{s['record_cutoff_seq']} ({s['perspective']}), not the obligation's current assurance" for s in historical]
+    step("9. Assurance references", ref_ok and not problems, "; ".join(problems[:5]) or f"{len(snaps)} snapshots")
 
     current[0] = "10. Report"
     report = archive.json("verification-report.json")

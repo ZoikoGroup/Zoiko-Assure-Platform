@@ -26,7 +26,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 from test_rule_integrity import _tampered
 
@@ -226,7 +226,8 @@ def world(client):
     # Subjects decided under R1: one adopted (APPLIES), one only proposed, one in another organisation.
     S["adopted"] = _evaluated(client, "adopted")
     a = client.post(f"/api/applicability/determinations/{S['adopted']['lineage']}/attest", headers=H(CCO),
-                    json={"decision": "ADOPT", "authority_basis": "Board RPI"})
+                    json={"decision": "ADOPT", "authority_basis": "Board RPI",
+                          **attest_pins(client, H(CCO), S["adopted"]["lineage"])})
     assert a.status_code == 200, a.text
     S["adopted"]["obligation"] = a.json()["obligation"]
     S["proposed"] = _evaluated(client, "proposed")
@@ -403,7 +404,8 @@ def test_older_knowledge_evaluation_never_moves_the_determination_back(client, w
     [cur] = _current_det(x["lineage"])
     assert cur.evaluation_id == newest
     a = client.post(f"/api/applicability/determinations/{x['lineage']}/attest", headers=H(CCO),
-                    json={"decision": "ADOPT", "authority_basis": "Board RPI", "evaluation_id": newest})
+                    json={"decision": "ADOPT", "authority_basis": "Board RPI", "revision_id": cur.revision_id,
+                          "evaluation_id": newest})
     assert a.status_code == 200, a.text
 
 
@@ -454,7 +456,8 @@ def _publish_direct(did):
 def _attest_direct(lineage):
     from app.engines import applicability as appl
     with _session(TA, CCO) as db:
-        appl.attest(db, ctx=_ctx(db, CCO), determination_lineage_id=lineage, decision="ADOPT", authority_basis="Board RPI")
+        appl.attest(db, ctx=_ctx(db, CCO), determination_lineage_id=lineage, decision="ADOPT", authority_basis="Board RPI",
+                    **attest_pins_db(db, TA, lineage))
         db.commit()
 
 

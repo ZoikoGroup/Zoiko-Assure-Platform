@@ -52,7 +52,7 @@ The consequences:
 | Revision 0009 | `0009_scoped_role_registry.py` | Scoped role registry (Stage 4b): `iam_role_assignment` (explicit TENANT / LEGAL_ENTITY / PLATFORM scope, validity window; only the closure columns can change) and append-only `iam_role_assignment_event`, both FORCE RLS. Backfills every `org_actor.roles` entry as an assignment valid from the migration (no invented history); `org_actor.roles` becomes a cache. Reversible (downgrade drops entity-scoped assignments; the cache keeps organisation-wide roles) |
 | Baseline fingerprint | `backend/migrations/baseline_schema.json` | Normalised description of the schema at 0002. Used only to validate databases created before Stage 1 |
 | Version record | table `alembic_version` | One row: the current revision. The runtime role has no privilege on it |
-| API start-up | `backend/app/main.py` | **Read-only.** Checks that both roles connect, the schema is at this build's head revision, and the runtime role is least-privilege. Otherwise it refuses to start |
+| API start-up | `backend/app/main.py` | **Read-only.** Checks that both roles connect, the server does not record the database as one of another environment ([Environment name](ci-cd.md#environment-name)), the schema is at this build's head revision, and the runtime role is least-privilege. Otherwise it refuses to start |
 
 Every `upgrade` runs as **one transaction** holding the same advisory lock (`724501`). That transaction covers provisioning the runtime role, validating the database, any stamp, and every pending revision. PostgreSQL DDL is transactional, so a failure anywhere rolls the whole run back.
 
@@ -86,14 +86,21 @@ SQLite exists only for isolated test runs (`ZA_ALLOW_SQLITE=1`). There, start-up
 
 ## Commands
 
-Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_ADMIN_URL` and `DATABASE_URL` from the environment or `backend/.env`. Output names `user@host:port/database` and never a password.
+Run from `backend/` with the virtualenv's Python. Every command reads `DATABASE_ADMIN_URL` and `DATABASE_URL` from the environment or `backend/.env`. Output names `user@host:port/database` and never a password. A refusal for the recorded environment (below) names neither.
+
+`upgrade` needs `ZA_ENVIRONMENT` (`development`, `test`, `staging` or `production`) and changes nothing without it. In staging and production it also refuses `ZA_DEMO_MODE=1`, and a missing `ZA_DB_CONTEXT_KEY` or key file: it never generates a key there. If the database already holds another context key, it refuses before anything is changed ([Database context key](ci-cd.md#database-context-key)).
+
+`upgrade` and `downgrade` also compare `ZA_ENVIRONMENT` with the environment that the PostgreSQL server records for the database (`zoiko_assure.environment`). If the record names another environment or none of the four, holds two different values, or cannot be read, they exit 2 before anything is changed, the runtime role and the version table included. A database without a record is migrated as before: whether each must have one is not decided. Neither command writes the record. The usual cause is another installation's `DATABASE_ADMIN_URL`: use that installation's settings, and do not change the record to get past the refusal.
 
 | Command | Changes the database? | Purpose |
 |---|---|---|
 | `python -m app.migrate status` | No | Report the state. Exit 0 current, 1 work due, 2 refused |
 | `python -m app.migrate upgrade` | Yes | Validate, then migrate to head (or `--to REV`), in one transaction |
 | `python -m app.migrate check` | No | At head; no drift between `app/models.py` and the database (an autogenerate comparison); row-level security and a policy on every table carrying `tenant_id` (except `org_actor`, by design) |
+| `python -m app.migrate check-context-key` | No | Before a deployment's backup. Exit 0: the database holds the context key given here, or none yet; 2: another one; 1: could not be checked |
 | `python -m app.migrate downgrade REV --confirm` | Yes | **Disposable databases and rehearsals only.** 0002 → 0001 turns tenant isolation off. 0001 cannot be downgraded |
+| `python -m app.migrate provision-evidence-key --operator NAME`, `provision-signing-key --operator NAME` | Yes (one audit record) | Once per installation: create its evidence master key and its signing key. They never replace a key ([Keys of an installation](ci-cd.md#keys-of-an-installation)), and refuse an installation that these settings do not belong to ([Commands on an installation](ci-cd.md#commands-on-an-installation)) |
+| the same two with `--check` | No | Report only. Exit 0: provisioned; 2: not, or refused; 1: could not be checked |
 | `python -m app.migrate fingerprint` | No | Print the normalised schema description (maintainers) |
 
 The plain `alembic` command remains available for authoring and read-only commands: `revision --autogenerate`, `check`, `history`, `heads`, `current`.
@@ -217,7 +224,7 @@ Never stamp the database, skip a revision or downgrade to get past a failure. A 
 
 ### A new, empty database
 
-Create the owner role and the database as in the README (step 2), then run `upgrade` and `check`. `upgrade` also creates the runtime role `assure_app` with the password in `DATABASE_URL`. Roles belong to the whole PostgreSQL server, so use the same `assure_app` password everywhere on one server.
+Create the owner role and the database as in the README (step 2), then run `upgrade` and `check`, and provision the two keys ([README](../README.md), step 4). `upgrade` also creates the runtime role `assure_app` with the password in `DATABASE_URL`. Roles belong to the whole PostgreSQL server, so use the same `assure_app` password everywhere on one server.
 
 ### Deployment
 
@@ -227,12 +234,15 @@ Create the owner role and the database as in the README (step 2), then run `upgr
 2. **Verify the release bundle** (checksums and commit).
 3. **Build the frontend.**
 4. **Prepare the migration tool** from the release bundle's own `backend-src.tar.gz` and dependency lock, never a fresh dependency resolution.
-5. **Back up the database before migrating.** Target-specific; fails closed until a hosting target exists (G-10). It must produce a restorable backup and record its identifier.
-6. **Apply approved database migrations.** Only this step receives the migration credential (`ZA_MIGRATION_DATABASE_URL` as `DATABASE_ADMIN_URL`). It also receives `ZA_DATABASE_URL`, so that it can provision and verify the runtime role. It runs:
+5. **Validate the environment and its key storage**, the CORS origins and the WebAuthn configuration, with the release's own checks.
+6. **Check the database context key**, read-only. If the database already holds another key, the deployment stops here.
+7. **Back up the database before migrating.** Target-specific; fails closed until a hosting target exists (G-10). It must produce a restorable backup and record its identifier.
+8. **Apply approved database migrations.** Only this step and the two key checks receive the migration credential (`ZA_MIGRATION_DATABASE_URL` as `DATABASE_ADMIN_URL`). It also receives `ZA_DATABASE_URL`, so that it can provision and verify the runtime role, and `ZA_DB_CONTEXT_KEY`, the API's own context key. It runs:
    - `status`: exit 2 stops the deployment, with nothing changed.
-   - `upgrade`: one transaction; a failure stops the deployment.
+   - `upgrade`: one transaction; a failure stops the deployment. It checks the context key again, under its lock.
    - `check`: read-only verification.
-7. **Deploy the backend**, then verify it. The API refuses to start unless the schema is at the release's head revision.
+9. **Check that the installation's keys are provisioned**, read-only. A missing key stops the deployment.
+10. **Deploy the backend**, then verify it. The API refuses to start unless the schema is at the release's head revision.
 
 There is no reset, `DROP`, test seed or Customer Zero seed anywhere in this path.
 
@@ -253,10 +263,10 @@ There is no reset, `DROP`, test seed or Customer Zero seed anywhere in this path
 ```powershell
 # as the owner role; prompts for its password
 & "C:\Program Files\PostgreSQL\17\bin\createdb.exe" -h 127.0.0.1 -p 5433 -U assure assure_restored
-& "C:\Program Files\PostgreSQL\17\bin\pg_restore.exe" -h 127.0.0.1 -p 5433 -U assure -d assure_restored --no-owner <backup>.dump
+& "C:\Program Files\PostgreSQL\17\bin\pg_restore.exe" -h 127.0.0.1 -p 5433 -U assure -d assure_restored --exit-on-error <backup>.dump
 ```
 
-Then set both URLs to `assure_restored`, restore the matching `backend/var` copy, and run `status` and `check`.
+Do not add `--no-owner`: it makes the sign-in role `assure` the owner of every table again, which `check` reports. Then set both URLs to `assure_restored`, restore the matching `backend/var` copy, and run `python -m app.recovery verify`. [Backup and recovery](backup-and-recovery.md) is the whole procedure, also for a new server.
 
 ---
 
@@ -322,7 +332,7 @@ These are tracked in [backend-architecture-audit.md](backend-architecture-audit.
 - **Done in Stage 2c (revision 0003):** completed results are immutable to the runtime role and, through triggers, to the owner role (I-02).
 - **Done (revision 0004):** the published catalogue (rule versions, content releases, set versions, released fact definitions) is immutable the same way (DAT-REQ-012). Catalogue rows whose lifecycle still changes in place (source records, provisions, requirement versions) are not covered yet (I-04).
 - **Still in place:** revision and governance rows are overwritten in place (I-04). They stay writable until Stage 3 replaces those writes with events.
-- **The API still receives the owner credential.** It uses it for the read-only start-up checks, the one-time account bootstrap and the demo seed. Serving with the runtime role only is still open (`docs/ci-cd.md`, deployment blockers).
+- **The API and the owner credential.** API start-up no longer runs the one-time account bootstrap or the demo seed: `python -m app.migrate upgrade` runs both, as the owner role, and the start-up checks run as the runtime role. The API skips `DATABASE_ADMIN_URL` in `backend/.env`, but one set in its process environment is still used for the start-up role check, so a deployment must give the API `DATABASE_URL` only (`docs/ci-cd.md`, deployment blockers).
 - **Deployment:** no hosting target is chosen (G-10), and the pre-migration backup step is target-specific.
 - **Governance:** G-01 (Python or Go runtime) is unresolved.
   - It does not block Stage 1: migrations are SQL schema history, and this tool can stay an operations tool whichever runtime is chosen.

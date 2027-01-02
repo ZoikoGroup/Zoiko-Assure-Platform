@@ -1,24 +1,13 @@
 "use client";
 
-import Link from "next/link";
-import { personaOf, useAuth } from "@/lib/actor";
+import { PlatformOnly } from "@/components/PlatformOnly";
 import { PlatformSourceIntegrity } from "@/components/source-integrity/SourceIntegrity";
-import { Notice, PageHeader } from "@/components/ui";
 
-/* Source Integrity: the Zoiko Super Admin's view of regulatory source authenticity, verification status, version
-   changes and integrity-check history (Platform Control Plane). The screen currently shows demonstration data only and
-   makes no request. It belongs to the platform control plane, so customer-organisation users and content staff see
-   this notice instead and none of the screen is rendered for them. */
+/* Source Integrity: the Zoiko Super Admin's view of the content releases the platform distributes, the regulatory
+   sources their signed manifests name, and their verification (Platform Control Plane, T20). It reads the release list
+   (GET /catalog/releases) and verifies a release (GET /catalog/releases/{id}/verify) only when the Super Admin clicks
+   Verify. It belongs to the platform control plane, so customer-organisation users and content staff see Access denied
+   instead (components/PlatformOnly.tsx): none of the screen is rendered for them, and it makes no request for them. */
 export default function SourceIntegrityPage() {
-  const { me } = useAuth();
-  if (!me) return null;
-  if (personaOf(me) !== "platform") {
-    return (
-      <>
-        <PageHeader title="Source Integrity" />
-        <Notice>Source Integrity is part of the Zoiko platform control plane and is available to the Zoiko Super Admin only. <Link href="/" className="font-semibold underline">Back to your dashboard</Link>.</Notice>
-      </>
-    );
-  }
-  return <PlatformSourceIntegrity />;
+  return <PlatformOnly><PlatformSourceIntegrity /></PlatformOnly>;
 }

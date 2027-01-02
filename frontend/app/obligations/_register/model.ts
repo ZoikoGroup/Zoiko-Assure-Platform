@@ -1,10 +1,11 @@
+import { NOT_ASSESSED, NOT_CURRENT, NO_SNAPSHOT, OUT_OF_DATE, PERIOD_AMBIGUOUS, PERIOD_UNCLEAR, assuranceStatus } from "@/lib/currentAssurance";
 import type { ObligationRecord } from "./types";
 
 /* The Obligations Register's search, filters, sort keys and summary figures, worked out in the browser over the full
    list GET /obligations returned (the endpoint has no server-side search, filtering or paging). Nothing here derives,
    re-evaluates or changes an assurance state or lifecycle: every value shown is the backend's own. */
 
-/** Filter value for a row with no value of its own: no snapshot yet, or no schedule because the definition is missing. */
+/** Filter value for a row with no value of its own: not assessed for the current period, or no schedule because the definition is missing. */
 export const NONE = "__none__";
 
 /** Assurance states in roll-up precedence, most severe first (ZA-STA-001 STA-ADR-04). */
@@ -34,15 +35,22 @@ export const titleOf = (o: ObligationRecord) => o.definition.title?.trim() || nu
 export const keyOf = (o: ObligationRecord) => o.definition.key?.trim() || null;
 export const subjectNameOf = (o: ObligationRecord) => o.subject.display_name?.trim() || null;
 const subjectKey = (o: ObligationRecord) => o.subject.subject_id ?? o.subject_id;
-const stateOf = (o: ObligationRecord) => o.latest_snapshot?.state ?? NONE;
+/** The current assurance as filtered, sorted and counted: a state, NOT_CURRENT (its snapshot is out of date),
+ *  PERIOD_AMBIGUOUS (several periods contain today) or NONE. */
+const stateOf = (o: ObligationRecord) => {
+  const status = assuranceStatus(o.current_assurance, !!o.latest_snapshot);
+  return status === NO_SNAPSHOT ? NONE : status;
+};
+/** Every value `stateOf` gives but NONE, in the order the filter and the sort use. */
+const STATE_ORDER: readonly string[] = [...ASSURANCE_STATES, NOT_CURRENT, PERIOD_AMBIGUOUS];
+const STATE_LABEL: Record<string, string> = { [NONE]: NOT_ASSESSED, [NOT_CURRENT]: OUT_OF_DATE, [PERIOD_AMBIGUOUS]: PERIOD_UNCLEAR };
 const scheduleOf = (o: ObligationRecord) => o.definition.schedule_kind ?? NONE;
 
-/** Sort rank of the latest assessment: most severe first, then any state this interface does not know, then none. */
+/** Sort rank of the current assurance: most severe first, then out of date and period unclear, then any state this
+ *  interface does not know, then none. */
 export function assessmentRank(o: ObligationRecord): number {
-  const s = o.latest_snapshot?.state;
-  if (!s) return ASSURANCE_STATES.length + 1;
-  const i = (ASSURANCE_STATES as readonly string[]).indexOf(s);
-  return i === -1 ? ASSURANCE_STATES.length : i;
+  const s = stateOf(o);
+  return s === NONE ? STATE_ORDER.length + 1 : rankIn(STATE_ORDER, s);
 }
 
 /** A timestamp as a number for sorting (0 when it cannot be read, so such rows sort first ascending). */
@@ -112,17 +120,17 @@ const noneLast = (a: FacetOption, b: FacetOption) => Number(a.value === NONE) - 
 export function facet(rows: ObligationRecord[], f: Filters, key: FilterKey): FacetOption[] {
   const scope = rows.filter((o) => matches(o, f, key));
   const values = new Set(rows.map(VALUE[key]));
-  if (key === "state") { ASSURANCE_STATES.forEach((s) => values.add(s)); values.add(NONE); }
+  if (key === "state") { STATE_ORDER.forEach((s) => values.add(s)); values.add(NONE); }
   if (f[key]) values.add(f[key]);
   const subjects = key === "subject" ? subjectLabels(rows) : null;
   const label = (v: string) =>
-    key === "state" ? (v === NONE ? "Not assessed" : v)
+    key === "state" ? STATE_LABEL[v] ?? v
     : key === "schedule" ? (v === NONE ? "Not recorded" : scheduleLabel(v))
     : key === "subject" ? subjects?.get(v) ?? "Subject not found"
     : v;
   const opts = [...values].map((value) => ({ value, label: label(value), count: scope.filter((o) => VALUE[key](o) === value).length }));
   if (key === "lifecycle") return opts.sort((a, b) => rankIn(LIFECYCLE_ORDER, a.value) - rankIn(LIFECYCLE_ORDER, b.value) || byLabel(a, b));
-  if (key === "state") return opts.sort((a, b) => noneLast(a, b) || rankIn(ASSURANCE_STATES, a.value) - rankIn(ASSURANCE_STATES, b.value) || byLabel(a, b));
+  if (key === "state") return opts.sort((a, b) => noneLast(a, b) || rankIn(STATE_ORDER, a.value) - rankIn(STATE_ORDER, b.value) || byLabel(a, b));
   return opts.sort((a, b) => noneLast(a, b) || byLabel(a, b));
 }
 
@@ -142,7 +150,7 @@ export function figures(rows: ObligationRecord[]): RegisterFigures {
   return {
     total: rows.length,
     adopted: rows.filter((o) => o.lifecycle === "ADOPTED").length,
-    requiresReview: rows.filter((o) => o.latest_snapshot?.state === "REQUIRES_REVIEW").length,
+    requiresReview: rows.filter((o) => stateOf(o) === "REQUIRES_REVIEW").length,
     approvedExceptions: counted ? rows.reduce((n, o) => n + o.open_exceptions, 0) : null,
     obligationsWithExceptions: rows.filter((o) => (o.open_exceptions ?? 0) > 0).length,
   };

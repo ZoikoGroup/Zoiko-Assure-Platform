@@ -25,9 +25,9 @@ export function RegisterSummary({ status }: { status: SummaryStatus }) {
       <MetricCard label="Adopted" code="ADOPTED" value={value(f?.adopted)}
         hint={hint("Lifecycle ADOPTED: attestation satisfied")} />
       <MetricCard label="Requiring review" code="REQUIRES_REVIEW" value={value(f?.requiresReview)}
-        hint={hint("Latest frozen snapshot is REQUIRES_REVIEW")} />
+        hint={hint("Current assurance is REQUIRES_REVIEW")} />
       <MetricCard label="Approved exceptions" tone="exception" value={value(f?.approvedExceptions)}
-        hint={hint(f ? (f.approvedExceptions == null ? "Not reported for every obligation" : `On ${plural(f.obligationsWithExceptions, "obligation")}; never change a state`) : "")} />
+        hint={hint(f ? (f.approvedExceptions == null ? "Not reported for every obligation" : `In force now, on ${plural(f.obligationsWithExceptions, "obligation")}; never change a state`) : "")} />
     </MetricGroup>
   );
 }

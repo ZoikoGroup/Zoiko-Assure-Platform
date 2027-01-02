@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Badge, ExceptionBadge } from "./ui";
+import { Fragment, useState, type ReactNode } from "react";
+import { Badge, ExceptionBadge, ReasonList } from "./ui";
 import { fmtDate } from "@/lib/format";
 
 /* In a trace, NOT_EVALUATED marks a node skipped by short-circuit: not needed for the result, so informational here
@@ -42,7 +42,7 @@ export function RuleTrace({ node, depth = 0, decisiveOnly = false }: { node: any
         {label}
         {node.fact_revision_id && <span className="mono text-[11px] text-slate-500">rev {String(node.fact_revision_id).slice(0, 8)}</span>}
         {node.children?.find?.((c: any) => c.fact_revision_id) && <span className="mono text-[11px] text-slate-500">rev {String(node.children.find((c: any) => c.fact_revision_id).fact_revision_id).slice(0, 8)}</span>}
-        {node.reason_code && <span className="mono text-[11px] text-amber-700">{node.reason_code}</span>}
+        {node.reason_code && <span className="text-[11px] text-amber-700"><ReasonList codes={[node.reason_code]} /></span>}
         {node.short_circuit_reason && <span className="text-[11px] italic text-slate-500">short-circuit</span>}
         {node.source_mappings?.length > 0 && <span className="text-[11px] text-brand-700" title={JSON.stringify(node.source_mappings)}>§ {node.source_mappings.map((s: any) => (typeof s === "string" ? s : s.source_mapping_id)).join(", ")}</span>}
         <span className="mono text-[11px] text-slate-500">#{node.node_id}</span>
@@ -53,6 +53,25 @@ export function RuleTrace({ node, depth = 0, decisiveOnly = false }: { node: any
         </ul>
       )}
     </li>
+  );
+}
+
+/** An applicability evaluation's material unknowns (`missing_facts`): each fact with the recorded reason it is unknown,
+ *  worded as ReasonList words it ("customer_count (Missing required fact)"). A plain string is a fact as recorded. */
+export function MissingFacts({ facts, empty = "—" }: { facts?: any[] | null; empty?: ReactNode }) {
+  if (!facts?.length) return <>{empty}</>;
+  return (
+    <>
+      {facts.map((m, i) => {
+        const reason = typeof m === "string" ? null : (m?.reason_code ?? m?.reason);
+        return (
+          <Fragment key={i}>
+            {i > 0 && ", "}
+            {typeof m === "string" ? m : <>{m?.fact_definition ?? m?.fact}{reason ? <> (<ReasonList codes={[reason]} />)</> : null}</>}
+          </Fragment>
+        );
+      })}
+    </>
   );
 }
 
@@ -67,12 +86,12 @@ export function ExprTrace({ node, depth = 0 }: { node: any; depth?: number }) {
         <span className="mono text-sm font-semibold text-navy-700">{node.node_type}{node.k ? `(${node.k})` : ""}</span>
         {node.control_key && <span className="mono text-sm text-navy-900">{node.control_key}</span>}
         {node.control_state && <Badge code={node.control_state} />}
-        {node.reason_codes?.map((r: string) => <span key={r} className="mono text-[11px] text-amber-700">{r}</span>)}
+        {node.reason_codes?.length > 0 && <span className="text-[11px] text-amber-700"><ReasonList codes={node.reason_codes} /></span>}
         {node.satisfied_via_compensation && <Badge tone="exception" label="satisfied via approved compensation" />}
-        {node.compensation && <span className="text-[11px] text-slate-500">compensation {node.compensation.valid ? "valid" : `invalid (${node.compensation.reason})`}</span>}
-        {node.compensation_invalid && <span className="text-[11px] text-red-700">compensation not applicable: {node.compensation_invalid.reason}</span>}
+        {node.compensation && <span className="text-[11px] text-slate-500">compensation {node.compensation.valid ? "valid" : <>invalid (<ReasonList codes={[node.compensation.reason]} />)</>}</span>}
+        {node.compensation_invalid && <span className="text-[11px] text-red-700">compensation not applicable: <ReasonList codes={[node.compensation_invalid.reason]} /></span>}
         {node.short_circuit_reason && <span className="text-[11px] italic text-slate-500">{node.short_circuit_reason}</span>}
-        {node.occurrences && node.occurrences.map((o: any) => <span key={o.occurrence_id} className="text-[11px] text-slate-600">occurrence due {fmtDate(o.due_at)} → {o.result}{o.reason ? ` (${o.reason})` : ""}</span>)}
+        {node.occurrences && node.occurrences.map((o: any) => <span key={o.occurrence_id} className="text-[11px] text-slate-600">occurrence due {fmtDate(o.due_at)} → {o.result}{o.reason ? <> (<ReasonList codes={[o.reason]} />)</> : ""}</span>)}
         {node.note && <span className="text-[11px] text-slate-500">{node.note}</span>}
       </div>
       {kids.length > 0 && (

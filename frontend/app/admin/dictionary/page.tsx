@@ -14,7 +14,7 @@ export default function ControlledDictionary() {
 }
 
 function Dictionary() {
-  const { data, error } = useApi<any>("/dictionary");
+  const { data, error } = useApi<any>("/dictionary", [], { keepOnFailure: false });
   if (!data) return <ErrorBox error={error} />;
   const dims = data.dimensions || {};
   return (

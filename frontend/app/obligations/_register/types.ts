@@ -1,3 +1,5 @@
+import type { CurrentAssurance } from "@/lib/currentAssurance";
+
 /* The Obligations Register's only read: GET /api/obligations (backend/app/routers/assurance.py `obligations`, guarded
    by DOSSIER_READ = read or audit_read). These types describe what that endpoint already returns; they are not a new
    contract. Fields the register does not show are left out. Dates are ISO 8601 UTC strings. */
@@ -22,7 +24,8 @@ export interface ObligationSubject {
   missing?: boolean;
 }
 
-/** The most recently frozen period snapshot, without its segments and dependency manifest. */
+/** The last snapshot frozen from current records (never a look-back), of whatever period, without its segments and
+ *  dependency manifest. A record: its `state` is what it said when it was frozen. The status is `current_assurance`'s. */
 export interface SnapshotSummary {
   snapshot_id: string;
   /** PROVEN, NOT_PROVEN, FAILING or REQUIRES_REVIEW (ZA-STA-001). */
@@ -50,6 +53,9 @@ export interface ObligationRecord {
   definition: ObligationDefinitionSummary;
   subject: ObligationSubject;
   latest_snapshot: SnapshotSummary | null;
-  /** Exceptions on this obligation recorded in state APPROVED (counted by the backend). */
+  /** The obligation's assurance now. The register shows, filters, sorts and counts this one. */
+  current_assurance: CurrentAssurance;
+  /** Exceptions on this obligation that are APPROVED and in force now (counted by the backend; expired, not yet started,
+   *  revoked and rejected ones are not counted, and requests awaiting approval are counted apart, T2). */
   open_exceptions: number;
 }

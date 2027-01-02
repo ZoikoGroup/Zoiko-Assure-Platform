@@ -1,0 +1,5 @@
+{
+ "schema": "evidox-manual-evidence/1",
+ "note": "Empty. A manual case counts only with a record: case_id, result PASS|FAIL, reviewer, reviewed_at_utc, evidence_ref, build_commit.",
+ "records": []
+}

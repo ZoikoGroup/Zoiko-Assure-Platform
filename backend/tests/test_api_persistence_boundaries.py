@@ -7,7 +7,10 @@ Controlling text:
     RECONSTRUCTED_NOW, CUSTOM_BITEMPORAL), TIM-REQ-019 (no answer for a record cutoff newer than the data watermark);
   * ZA-APP-001 §06 EvaluationRequest.trigger "Enum; required ONBOARDING, FACT_CHANGED, RULE_CHANGED, CORRECTION,
     RECLASSIFICATION, EXPLICIT_REQUEST, SCHEDULED_REVIEW, RECONSTRUCTION";
-  * ZA-RUL-001 §14 change classes and §15 / RUL-REQ-020 (publication fails closed when a required gate is missing).
+  * ZA-RUL-001 §14 change classes and §15 / RUL-REQ-020 (publication fails closed when a required gate is missing);
+  * RW-13 (Team Lead task): a TestDefinition's name is not blank and its cadence_days is at least 1. The specs require a
+    test definition to declare its cadence (ZA-GLS-001 §02 "Must declare source, cadence, validity and expected result
+    semantics"; ZA-STA-001 §03 TestDefinition) but state no numeric bound.
 
 Each test checks the exact boundary (accepted) and one value beyond it (422, nothing written, the record sequence
 unchanged). Column sizes are those of app/models.py (migrations 0001-0013).
@@ -223,6 +226,108 @@ def test_test_definitions_fit_their_columns(client, world):
         _refused(control("C_ICT_INCIDENT_PROCESS", **bad), before)
     r = control("C_ICT_INCIDENT_PROCESS", name="N" * 200, source_class="S" * 48, cadence_days=2 ** 31 - 1)
     assert r.status_code == 200, r.text
+
+
+# RW-13: a blank or whitespace-only test name and a cadence below one day are refused by the request schema (FastAPI's
+# standard 422 body, the error located at the field), before anything is written. Valid values are stored as sent.
+def _implement(client, sid: str, tests: list[dict], actor: str = OWNER):
+    return client.post("/api/controls", headers=H(actor), json={
+        "control_key": "C_ICT_INCIDENT_PROCESS", "subject_id": sid, "method": "probe",
+        "valid_from": "2026-01-01T00:00:00Z", "automation_requirement": "NONE", "tests": tests})
+
+
+def _test_def(**fields) -> dict:
+    return {"name": "probe", "source_class": "MANUAL", **fields}
+
+
+def _error_at(r, index: int, field: str) -> dict:
+    """The one validation error the 422 reports for tests[index].<field>."""
+    errors = [e for e in r.json()["detail"] if e["loc"] == ["body", "tests", index, field]]
+    assert len(errors) == 1, r.text
+    return errors[0]
+
+
+def _stored_tests(control_implementation_id: str) -> list[tuple[str, int]]:
+    from app.db import AdminSession
+    from app.models import ControlTestPolicy, TestDefinition
+    with AdminSession() as db:
+        pol = db.execute(select(ControlTestPolicy).where(
+            ControlTestPolicy.control_implementation_id == control_implementation_id)).scalars().one()
+        rows = db.execute(select(TestDefinition).where(TestDefinition.policy_version_id == pol.policy_version_id)).scalars()
+        return sorted((t.name, t.cadence_days) for t in rows)
+
+
+def test_an_empty_test_name_is_refused_before_anything_is_written(client, world):
+    sid = _subject(f"tn-empty-{secrets.token_hex(2)}")
+    before = db_fingerprint()
+    r = _implement(client, sid, [_test_def(name="")])
+    _refused(r, before)
+    _error_at(r, 0, "name")
+
+
+@pytest.mark.parametrize("name", [" ", "    ", "\t", "\n", " \t\r\n ", "\u00a0\u2003\u3000"],
+                         ids=["one-space", "spaces", "tab", "newline", "mixed", "unicode-spaces"])
+def test_a_whitespace_only_test_name_is_refused_before_anything_is_written(client, world, name):
+    sid = _subject(f"tn-ws-{secrets.token_hex(2)}")
+    before = db_fingerprint()
+    r = _implement(client, sid, [_test_def(name=name)])
+    _refused(r, before)
+    _error_at(r, 0, "name")
+
+
+def test_a_zero_day_cadence_is_refused_before_anything_is_written(client, world):
+    sid = _subject(f"cad-zero-{secrets.token_hex(2)}")
+    before = db_fingerprint()
+    r = _implement(client, sid, [_test_def(cadence_days=0)])
+    _refused(r, before)
+    _error_at(r, 0, "cadence_days")
+
+
+@pytest.mark.parametrize("cadence", [-1, -30, -(2 ** 31)], ids=["minus-one", "minus-thirty", "int32-min"])
+def test_a_negative_cadence_is_refused_before_anything_is_written(client, world, cadence):
+    sid = _subject(f"cad-neg-{secrets.token_hex(2)}")
+    before = db_fingerprint()
+    r = _implement(client, sid, [_test_def(cadence_days=cadence)])
+    _refused(r, before)
+    _error_at(r, 0, "cadence_days")
+
+
+def test_a_named_test_with_a_one_day_cadence_is_accepted_and_stored_as_sent(client, world):
+    sid = _subject(f"ok-one-{secrets.token_hex(2)}")
+    r = _implement(client, sid, [_test_def(name="Daily privileged access review", cadence_days=1)])
+    assert r.status_code == 200, r.text
+    assert _stored_tests(r.json()["control_implementation_id"]) == [("Daily privileged access review", 1)]
+
+
+def test_valid_names_are_stored_exactly_and_an_omitted_cadence_is_still_30_days(client, world):
+    # Behaviour before RW-13, kept: a name is stored as sent (not trimmed), one character is a name, the default is 30.
+    sid = _subject(f"ok-keep-{secrets.token_hex(2)}")
+    r = _implement(client, sid, [_test_def(name="  Weekly log review  ", cadence_days=7), _test_def(name="x")])
+    assert r.status_code == 200, r.text
+    assert _stored_tests(r.json()["control_implementation_id"]) == [("  Weekly log review  ", 7), ("x", 30)]
+
+
+def test_one_invalid_test_refuses_the_whole_control_and_leaves_the_subject_implementable(client, world):
+    sid = _subject(f"mixed-{secrets.token_hex(2)}")
+    before = db_fingerprint()
+    r = _implement(client, sid, [_test_def(name="Valid test"), _test_def(name="   "), _test_def(cadence_days=0)])
+    _refused(r, before)
+    _error_at(r, 1, "name")
+    _error_at(r, 2, "cadence_days")
+    # No implementation was half-created: the same subject and control are still free (no 409 duplicate).
+    ok = _implement(client, sid, [_test_def(name="Valid test")])
+    assert ok.status_code == 200, ok.text
+
+
+@pytest.mark.parametrize("bad", [{"name": "   "}, {"cadence_days": 0}, {"name": "N" * 201}],
+                         ids=["blank-name", "zero-cadence", "over-long-name"])
+def test_a_caller_without_manage_controls_is_refused_403_whatever_the_test_definition(client, world, bad):
+    from test_authorization import denials
+    sid = _subject(f"authz-{secrets.token_hex(2)}")
+    before, denied = db_fingerprint(), denials(APPROVER)
+    r = _implement(client, sid, [_test_def(**bad)], actor=APPROVER)  # RISK_APPROVER does not hold manage_controls
+    assert r.status_code == 403, r.text
+    assert db_fingerprint() == before and denials(APPROVER) == denied + 1
 
 
 def test_a_risk_acceptance_scope_fits_its_column(client, world):

@@ -2,12 +2,16 @@
 
 import { useParams } from "next/navigation";
 import { useId, useState } from "react";
-import { api, useApi } from "@/lib/api";
+import { api, describeDetail, isAccessDenied, isNotFound, useApi } from "@/lib/api";
+import { reevaluationMessage } from "@/lib/factImpact";
+import { AccessDenied } from "@/components/AccessDenied";
+import { NotFound } from "@/components/NotFound";
 import { fmtDate } from "@/lib/format";
 import { useActorNames } from "@/lib/people";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, Hash, KV, LiveRegion, Notice, PageHeader, PermissionNote, Table, TabPanel, Tabs, useAction } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, GuardedButton, Hash, KV, LiveRegion, Notice, PageHeader, PermissionNote, ReasonBadge, Table, TabPanel, Tabs, useAction } from "@/components/ui";
 import { AssertModal } from "@/components/AssertModal";
+import { countOf } from "@/lib/codes";
 
 export default function SubjectPage() {
   const { subjectId } = useParams<{ subjectId: string }>();
@@ -21,6 +25,7 @@ export default function SubjectPage() {
   const evals = useApi<any[]>(`/applicability/evaluations?subject_id=${subjectId}`);
   const [tab, setTab] = useState("Fact profile");
   const [assertFor, setAssertFor] = useState<any>(null);
+  const [recorded, setRecorded] = useState<string | null>(null);  // what the last recorded assertion re-evaluated
   const a = useAction();
   const p = prof.data;
   const reloadAll = () => { prof.reload(); hist.reload(); evals.reload(); };
@@ -29,18 +34,23 @@ export default function SubjectPage() {
   const tabsId = useId();
   const name = useActorNames();
 
+  // The server refused this record to this account (a 404 stays "not found", so a record outside its scope is not revealed).
+  if (isAccessDenied(prof.error)) return <AccessDenied />;
+  // No such record for this account: one that does not exist, or one outside its legal entities (the server answers both 404).
+  if (isNotFound(prof.error)) return <NotFound record />;
   return (
     <>
       <PageHeader kicker="Subject · facts and applicability" spec="WF-APP-01 · ZA-TIM-001" title={p?.subject.display_name ?? "Subject"}
         subtitle="Facts about this subject and the applicability decisions based on them."
         help="Valid time (when a fact was true) and record time (when Assure learned it) are kept separately."
-        actions={<button className="btn-primary" disabled={a.busy || !can("request_evaluation")} title={why("request_evaluation")} onClick={() => a.run(async () => { const r = await api(`/applicability/evaluate-all?subject_id=${subjectId}`, { method: "POST" }); evals.reload(); return r; })}>Evaluate all obligations</button>} />
+        actions={<GuardedButton className="btn-primary" disabled={a.busy} blocked={why("request_evaluation")} onClick={() => a.run(async () => { const r = await api(`/applicability/evaluate-all?subject_id=${subjectId}`, { method: "POST" }); evals.reload(); return r; })}>Evaluate all obligations</GuardedButton>} />
       <PermissionNote perms={["request_evaluation", "manage_facts"]} />
       <ErrorBox error={prof.error || a.error} />
       <LiveRegion>
         {Array.isArray(a.result) && (
           <div className="mb-4"><Notice tone="good">Evaluated: {a.result.map((r: any) => `${r.obligation} → ${r.outcome ?? "error"}`).join(" · ")}</Notice></div>
         )}
+        {recorded && <div className="mb-4"><Notice tone="good">{recorded}</Notice></div>}
       </LiveRegion>
       {p && (
         <Card className="mb-4">
@@ -59,17 +69,17 @@ export default function SubjectPage() {
       <TabPanel id={tabsId} value={tab}>
       {tab === "Fact profile" && p && (
         <Card>
-          {p.conflicts.length > 0 && <div className="mb-3"><Notice tone="warn">{p.conflicts.length} open fact conflict(s): {p.conflicts.map((c: any) => c.fact_definition_id?.slice(0, 8)).join(", ")}</Notice></div>}
+          {p.conflicts.length > 0 && <div className="mb-3"><Notice tone="warn">{countOf(p.conflicts.length, "open fact conflict")}: {p.conflicts.map((c: any) => c.fact_definition_id?.slice(0, 8)).join(", ")}</Notice></div>}
           <Table head={["Fact", "Value", "Status", "Provenance", "Valid", "Revision", ""]}>
             {p.facts.map((f: any) => (
               <tr key={f.fact_key}>
                 <td className="td"><div className="mono text-xs font-semibold">{f.fact_key}</div><div className="text-[11px] text-slate-500">{f.label} · {f.data_type}{f.sensitivity !== "CUSTOMER_INTERNAL" ? ` · ${f.sensitivity}` : ""}</div></td>
                 <td className="td mono text-sm">{f.resolution.known ? JSON.stringify(f.resolution.value) : "—"}</td>
-                <td className="td">{f.resolution.known ? <Badge code="KNOWN" tone="good" /> : <Badge code="UNKNOWN" label={f.resolution.reason ?? "UNKNOWN"} />}</td>
+                <td className="td">{f.resolution.known ? <Badge code="KNOWN" tone="good" /> : f.resolution.reason ? <ReasonBadge code="UNKNOWN" reason={f.resolution.reason} /> : <Badge code="UNKNOWN" />}</td>
                 <td className="td mono text-[11px]">{f.resolution.provenance_class ?? "—"}</td>
                 <td className="td text-xs">{f.resolution.valid_from ? `${fmtDate(f.resolution.valid_from)} → ${f.resolution.valid_to ? fmtDate(f.resolution.valid_to) : "open"}` : "—"}</td>
                 <td className="td"><Hash value={f.resolution.revision_id} n={8} /></td>
-                <td className="td"><button className="btn-ghost" disabled={!can("manage_facts")} title={why("manage_facts")} onClick={() => setAssertFor(f)}>Assert / correct</button></td>
+                <td className="td"><GuardedButton className="btn-ghost" blocked={why("manage_facts")} onClick={() => { setRecorded(null); setAssertFor(f); }}>Assert / correct</GuardedButton></td>
               </tr>
             ))}
           </Table>
@@ -109,7 +119,8 @@ export default function SubjectPage() {
         </Card>
       )}
       </TabPanel>
-      <AssertModal subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)} onDone={() => { setAssertFor(null); reloadAll(); }} />
+      {assertFor && <AssertModal key={assertFor.fact_key} subjectId={subjectId} fact={assertFor} onClose={() => setAssertFor(null)}
+        onDone={(r) => { setAssertFor(null); setRecorded(reevaluationMessage(r, describeDetail)); reloadAll(); }} />}
     </>
   );
 }

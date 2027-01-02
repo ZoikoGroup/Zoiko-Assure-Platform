@@ -157,7 +157,7 @@ function Body() {
           <Field label="Organisation Admin name" required error={err("admin")}><TextInput value={form.admin} onChange={set("admin")} /></Field>
           <Field label="Organisation Admin email" required error={err("email")}><TextInput type="email" value={form.email} onChange={set("email")} /></Field>
         </div>
-        <p className="mt-4 type-caption text-fg-muted">The server assigns the organisation ID, cell, contracting region and isolation tier. In the application it also shows the admin&apos;s temporary password once; this demonstration creates none.</p>
+        <p className="mt-4 type-caption text-fg-muted">The server assigns the organisation ID, cell, contracting region and isolation tier. In the application the admin is emailed a single-use enrolment link to choose their own password; this demonstration sends none.</p>
       </Modal>
       {confirmRegister && (
         <ConfirmDialog title={`Register ${form.name.trim()}?`} confirmLabel="Register organisation" busyLabel="Registering…" onClose={() => setConfirmRegister(false)} onConfirm={register}>

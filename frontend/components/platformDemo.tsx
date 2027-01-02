@@ -3,12 +3,43 @@
 import { useEffect, useId } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
+import { ServerOff } from "lucide-react";
 import { STATUS_TONE, type StatusKey } from "@/components/ds";
+import { RegistrySection } from "@/components/PlatformAdmin";
+import { BACKEND_DEPENDENCIES, type DemoScreen } from "@/lib/backendDependencies";
 
 /* Small pieces shared by the Super Admin screens that run on demonstration data (Source Integrity, JIT Access,
    Administrative Audit): a labelled status badge, the "Synthetic" marker, the muted "no value" text, UTC time
-   formatting, a titled drawer section and a hook that keeps a selected tab in view. Each status badge pairs its colour
-   with an icon and words, so no status depends on colour alone. */
+   formatting, a titled drawer section, a hook that keeps a selected tab in view, and the "Backend required" panel.
+   Each status badge pairs its colour with an icon and words, so no status depends on colour alone. */
+
+/** The backend capabilities a demonstration screen waits for (SA4 · FE-11), by their SA1 numbers, from
+ *  lib/backendDependencies.ts: what each screen needs and what the backend offers today. Gaps, not values: nothing in it
+ *  is read from this deployment. */
+export function BackendRequired({ screen }: { screen: DemoScreen }) {
+  const items = BACKEND_DEPENDENCIES[screen];
+  return (
+    <RegistrySection title="Backend required"
+      aside={<span className="inline-flex items-center gap-1 rounded-chip border border-line bg-fg/5 px-1.5 text-[10px] font-semibold uppercase leading-4 tracking-[0.06em] text-fg-muted">
+        <ServerOff size={11} aria-hidden />Not built</span>}
+      description="This screen shows demonstration data because the backend does not yet provide what it needs. Each item is numbered as in the Super Admin audit (SA1).">
+      <ul className={`grid gap-3 ${items.length > 1 ? "lg:grid-cols-2" : ""}`}>
+        {items.map((d) => (
+          <li key={d.id} className="flex gap-3 rounded-card border border-dashed border-line-strong p-4">
+            <ServerOff size={17} aria-hidden className="mt-0.5 shrink-0 text-fg-muted" />
+            <div className="min-w-0">
+              <p className="type-secondary font-semibold text-fg"><code className="type-code mr-1.5 text-fg-secondary">{d.id}</code>{d.title}</p>
+              <dl className="mt-2 space-y-1.5 type-caption">
+                <div><dt className="font-semibold text-fg-secondary">Needed</dt><dd className="text-fg-muted">{d.needs}</dd></div>
+                <div><dt className="font-semibold text-fg-secondary">Today</dt><dd className="text-fg-muted">{d.today}</dd></div>
+              </dl>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </RegistrySection>
+  );
+}
 
 /** One value of a status vocabulary: its words, visual family, icon and one-sentence meaning (the badge's tooltip). */
 export type BadgeMeta = { label: string; tone: StatusKey; icon: LucideIcon; meaning: string };

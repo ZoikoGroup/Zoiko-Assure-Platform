@@ -1,0 +1,132 @@
+{
+ "schema": "evidox-data-map/1",
+ "note": "Every table must appear here (a test enforces it). personal_data=true tables need a retention class in the schedule or an 'immutable' justification.",
+ "tables": [
+  {
+   "table": "evx_public_session",
+   "retention_class": "anonymous_session",
+   "personal_data": false,
+   "contents": "Opaque token HASH, origin, locale, counters. No identity.",
+   "deletion": "purge(): delete after ttl"
+  },
+  {
+   "table": "evx_request_ledger",
+   "retention_class": "request_ledger",
+   "personal_data": false,
+   "contents": "request_id + SHA-256 of the question (never the text) + the public answer envelope.",
+   "deletion": "purge(): delete after ttl"
+  },
+  {
+   "table": "evx_flag_state",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Kill-switch state.",
+   "deletion": "configuration; not personal data"
+  },
+  {
+   "table": "evx_audit_receipt",
+   "retention_class": "immutable_security_history",
+   "personal_data": false,
+   "contents": "O-02 operator action receipts (incident id, reason code, role). Required security history.",
+   "deletion": "never purged by retention; legal-hold rules apply"
+  },
+  {
+   "table": "evx_feedback",
+   "retention_class": "feedback",
+   "personal_data": false,
+   "contents": "Rating + allow-listed reason code per response. No text.",
+   "deletion": "purge(): delete after ttl"
+  },
+  {
+   "table": "evx_source",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Public source metadata.",
+   "deletion": "public content"
+  },
+  {
+   "table": "evx_source_revision",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Public source revisions (hashes, licence, dates).",
+   "deletion": "public content"
+  },
+  {
+   "table": "evx_span",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Approved public text spans.",
+   "deletion": "public content"
+  },
+  {
+   "table": "evx_revocation",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Revocation tombstones (must persist: stops resurrection).",
+   "deletion": "never purged"
+  },
+  {
+   "table": "evx_faq_revision",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Reviewed answer copy and approvals (staff names as approvers).",
+   "deletion": "public content; approver names are staff data, see editorial audit"
+  },
+  {
+   "table": "evx_corpus_release",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Signed release manifests.",
+   "deletion": "public content"
+  },
+  {
+   "table": "evx_active_release",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Active release pointer.",
+   "deletion": "configuration"
+  },
+  {
+   "table": "evx_release_activation",
+   "retention_class": null,
+   "personal_data": false,
+   "contents": "Release activation history (staff names).",
+   "deletion": "immutable history"
+  },
+  {
+   "table": "evx_event_log",
+   "retention_class": "operational_events",
+   "personal_data": false,
+   "contents": "Event envelopes: ids and reason codes only (tested: no question text or contact data).",
+   "deletion": "purge(): delete after ttl"
+  },
+  {
+   "table": "evx_consumed_event",
+   "retention_class": "operational_events",
+   "personal_data": false,
+   "contents": "Event dedupe ids.",
+   "deletion": "purge(): delete after ttl, but never earlier than the replay window D-06/D-07 sets"
+  },
+  {
+   "table": "evx_editorial_audit",
+   "retention_class": "immutable_security_history",
+   "personal_data": true,
+   "contents": "Staff actor names, roles, actions and reasons for editorial/operator changes.",
+   "deletion": "never purged by retention; subject to staff-data rules outside this service"
+  },
+  {
+   "table": "evx_handoff_case",
+   "retention_class": "handoff_case_contact_data",
+   "personal_data": true,
+   "contents": "Visitor email, name, message (ENCRYPTED), topic, notice version, state.",
+   "deletion": "purge(): erase_case after ttl; erase on request (handoff.erase_case)"
+  },
+  {
+   "table": "evx_outbox",
+   "retention_class": "outbox_terminal",
+   "personal_data": false,
+   "contents": "Delivery state keyed by case reference only.",
+   "deletion": "purge(): delete terminal rows after ttl"
+  }
+ ]
+}

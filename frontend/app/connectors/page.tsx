@@ -5,7 +5,7 @@ import { api, useApi } from "@/lib/api";
 import { useAuth } from "@/lib/actor";
 import { fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/roles";
-import { A, Badge, Card, ErrorBox, KV, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, TabPanel, Tabs, useAction } from "@/components/ui";
+import { A, Badge, Card, ErrorBox, GuardedButton, KV, LoadingSkeleton, Modal, Notice, PageHeader, PermissionNote, Table, TabPanel, Tabs, useAction } from "@/components/ui";
 
 export default function Connectors() {
   const [tab, setTab] = useState("Connector registry");
@@ -46,7 +46,7 @@ function Registry() {
         {data?.map((c) => (
           <Card key={c.connector_id} title={c.name} subtitle={`${c.provider} · ${c.source_class} · build ${c.build_version}`}
             actions={<><Badge code={c.release_availability} /><Badge code={c.certification} /><Badge code={c.runtime_health} />
-              <button className="btn-ghost" disabled={!can("certify_connectors")} title={why("certify_connectors")} onClick={() => setCert(c)}>Certification</button></>}>
+              <GuardedButton className="btn-ghost" blocked={why("certify_connectors")} onClick={() => setCert(c)}>Certification</GuardedButton></>}>
             <div className="grid gap-4 lg:grid-cols-3">
               <div>
                 <div className="label">Certification matrix</div>
@@ -67,7 +67,8 @@ function Registry() {
                     <div className="flex items-center justify-between"><span className="mono">{i.entity_id}</span><Badge code={i.freshness} /></div>
                     <div className="mt-1 text-slate-600">Last run {fmtDate(i.last_run_at, true)} · next expected {fmtDate(i.next_expected_run)}</div>
                     <div className="text-slate-600">Last IPE-verified run: {i.last_ipe_verified_run ? <A href={`/ipe/${i.last_ipe_verified_run.source_run_id}`}>{fmtDate(i.last_ipe_verified_run.started_at)}</A> : "none"}</div>
-                    {i.scope_shortfall.length > 0 && <div className="mt-1"><Badge code="FAIL" label={`missing scopes: ${i.scope_shortfall.join(", ")}`} /></div>}
+                    {i.scope_shortfall.length > 0 && <div className="mt-1"><Badge tone="bad" label={`missing scopes: ${i.scope_shortfall.join(", ")}`}
+                      explain="Scopes that this connector's extraction contracts require and that this installation has not been granted." /></div>}
                   </div>
                 ))}
                 {!(c.installations || []).length && <p className="text-xs text-slate-500">Not installed</p>}

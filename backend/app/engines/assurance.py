@@ -15,15 +15,15 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import literal_column, or_, select
 from sqlalchemy.orm import Session
 
 from .. import codes
 from ..models import (AssuranceSnapshot, Compensation, ControlDefinition, ControlEvaluation, ControlImplementation,
                       ControlTestPolicy, EvidenceArtifact, EvidenceConflict, ExceptionRecord, Issue,
                       ObligationDefinition, ObligationInstance, ObligationOccurrence, SatisfactionExpressionVersion,
-                      SourceRun, Subject, TestDefinition, TestRun)
-from ..platform import digest, emit, ensure_utc, next_record_seq
+                      SourceRun, Subject, TestDefinition, TestRun, new_id)
+from ..platform import caused_by, digest, emit, ensure_utc, next_record_seq
 from . import evidence as evd
 from . import ipe
 
@@ -168,19 +168,21 @@ def _overlap(f, t, a, b) -> bool:
 
 
 # ------------------------------------------------------------------ control evaluation
-def _ipe_overall(db: Session, source_run_id: str | None, cutoff_seq: int, ci: ControlImplementation) -> str | None:
+def _ipe_overall(db: Session, source_run_id: str | None, cutoff_seq: int, ci: ControlImplementation,
+                 known: _EvidenceKnowledge) -> str | None:
     """The run's bound IPE result (ipe.bound_evaluation), never the newest evaluation: a later re-evaluation, or one
     under a weaker policy, cannot turn a failed population proof into a verified one. A run recorded after the cutoff
     was not known then, so it supports nothing (None counts as IPE_INCONCLUSIVE below). Nor does a run of another
     organisation or legal entity: it is not population proof for this control (TEN-REQ-008, TEN §14; the same rule
     test_results._validate applies at ingestion), and it is treated as not found on every backend, not only where
-    row-level security hides it."""
+    row-level security hides it. The run and its evaluation are read through ``known`` (read here, or already read for
+    a list of controls: ControlReads)."""
     if not source_run_id:
         return None
-    run = db.get(SourceRun, source_run_id)
+    run = known.source_run(source_run_id)
     if run is None or run.record_seq > cutoff_seq or run.tenant_id != ci.tenant_id or run.entity_id != ci.entity_id:
         return None
-    ev = ipe.bound_evaluation(db, run)
+    ev = known.bound_evaluation(run)
     return ev.overall_result if ev else None
 
 
@@ -190,6 +192,10 @@ def _ipe_overall(db: Session, source_run_id: str | None, cutoff_seq: int, ci: Co
 LIFECYCLE_OUTBOX_EVENTS = {"SUPERSEDED": "evidence.superseded", "INVALIDATED": "evidence.invalidated",
                            "PAYLOAD_ERASED": "evidence.erased"}
 EVIDENCE_HISTORY_UNRESOLVED = "EVIDENCE_HISTORY_UNRESOLVED"
+# The event of an integrity check (engines/evidence.py verify_evidence), whatever it found. Not a lifecycle event: a check
+# does not change the artifact, it says whether the artifact is still what was captured (EVD-REQ-032).
+INTEGRITY_OUTBOX_EVENT = "evidence.verified"
+MANUAL_ORIGINS = ("HUMAN_UPLOAD", "ATTESTATION")
 
 
 class _EvidenceKnowledge:
@@ -207,28 +213,143 @@ class _EvidenceKnowledge:
     EVIDENCE_HISTORY_UNRESOLVED and the evidence cannot support the control: TIM §09 "Any unresolved temporal
     ambiguity/conflict that prevents deterministic roll-up REQUIRES_REVIEW". Current state is never substituted.
 
-    A cutoff at or after the current record watermark (a current evaluation) keeps the projection reads used before."""
+    An artifact's integrity (EVD-REQ-032: a dimension of its own, not part of the lifecycle) is the latest check recorded
+    by the cutoff, placed the same way.
+
+    A cutoff at or after the current record watermark (a current evaluation) keeps the projection reads used before.
+
+    Evidence items, their lifecycle events, their integrity checks and IPE source runs are read one at a time, or once
+    for a list of controls (prefetch, ControlReads); either way each item's answer is the same."""
 
     def __init__(self, db: Session, tenant_id: str, cutoff: int):
         from ..platform import current_watermark
         self.db, self.tenant_id, self.cutoff = db, tenant_id, cutoff
         self.historical = cutoff < current_watermark(db)["record_seq"]
         self._conflicts: tuple[set[str], set[str]] | None = None
+        # prefetch(): evidence ID -> artifact (None: not found), this organisation's evidence ID -> ledger event types
+        # in ledger order and -> (outbox event, record_seq) placements in record order, -> the results of its integrity
+        # checks in ledger order and -> their (record_seq, result) placements in record order, source run ID -> run
+        # (None: not found), and the bound IPE evaluations of the runs that can support a control at the cutoff.
+        self._artifacts: dict[str, EvidenceArtifact | None] = {}
+        self._ledger: dict[str, list[str]] = {}
+        self._outbox: dict[str, list[tuple[str, int]]] = {}
+        self._checks: dict[str, list[str]] = {}
+        self._check_events: dict[str, list[tuple[int, str | None]]] = {}
+        self._source_runs: dict[str, SourceRun | None] = {}
+        self._bound: dict[str, object] = {}
+        self._bound_read: set[str] = set()
+
+    def prefetch(self, runs: list[tuple[TestRun, TestDefinition]]) -> None:
+        """Read once, for these PASS runs (and their test definitions), every evidence item, lifecycle event, integrity
+        check and IPE source run that _evidence_admissible would otherwise read one at a time: by the same predicates, in the same
+        order per item (ControlReads, T4.4). Reads nothing when nothing is cited."""
+        from ..models import EvidenceLedgerEvent, OutboxEvent
+        ids = sorted({e for r, _ in runs for e in (r.evidence_ids or [])})
+        if not ids:
+            return
+        found = {x.evidence_id: x for x in self.db.execute(
+            select(EvidenceArtifact).where(EvidenceArtifact.evidence_id.in_(ids))).scalars()}
+        self._artifacts = {e: found.get(e) for e in ids}
+        own = sorted(e for e, x in self._artifacts.items() if x is not None and x.tenant_id == self.tenant_id)
+        self._ledger, self._checks = {e: [] for e in own}, {e: [] for e in own}
+        if own:
+            checked_as = EvidenceLedgerEvent.canonical_event_body["result"].as_string()  # what a VERIFIED event found
+            for e, t, result in self.db.execute(
+                    select(EvidenceLedgerEvent.evidence_id, EvidenceLedgerEvent.event_type, checked_as).where(
+                        EvidenceLedgerEvent.tenant_id == self.tenant_id, EvidenceLedgerEvent.evidence_id.in_(own))
+                    .order_by(EvidenceLedgerEvent.ledger_seq)):
+                self._ledger[e].append(t)
+                if t == "VERIFIED":
+                    self._checks[e].append(result)
+        material = sorted(e for e, types in self._ledger.items() if any(t in LIFECYCLE_OUTBOX_EVENTS for t in types))
+        self._outbox = {e: [] for e in material}
+        if material:
+            for e, name, seq in self.db.execute(
+                    select(OutboxEvent.aggregate_id, OutboxEvent.event_type, OutboxEvent.record_seq).where(
+                        OutboxEvent.tenant_id == self.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
+                        OutboxEvent.aggregate_id.in_(material),
+                        OutboxEvent.event_type.in_(list(LIFECYCLE_OUTBOX_EVENTS.values())))
+                    .order_by(OutboxEvent.record_seq)):
+                self._outbox[e].append((name, seq))
+        checked = sorted(e for e, results in self._checks.items() if results) if self.historical else []
+        self._check_events = {e: [] for e in checked}  # a current cutoff needs no placement (integrity())
+        if checked:
+            for e, seq, payload in self.db.execute(self._check_event_query(self.tenant_id, checked)):
+                self._check_events[e].append((seq, payload.get("result")))
+        source_ids = sorted({x.source_run_id or r.source_run_id for r, td in runs if td.ipe_required
+                             for x in (self._artifacts[e] for e in (r.evidence_ids or [])) if x is not None}
+                            - {None})
+        if source_ids:
+            found_runs = {x.source_run_id: x for x in self.db.execute(
+                select(SourceRun).where(SourceRun.source_run_id.in_(source_ids))).scalars()}
+            self._source_runs = {s: found_runs.get(s) for s in source_ids}
+            usable = [x for x in self._source_runs.values()
+                      if x is not None and x.tenant_id == self.tenant_id and x.record_seq <= self.cutoff]
+            self._bound = ipe.bound_evaluations(self.db, usable)
+            self._bound_read = {x.source_run_id for x in usable}
+
+    def artifact(self, evidence_id: str) -> EvidenceArtifact | None:
+        if evidence_id in self._artifacts:
+            return self._artifacts[evidence_id]
+        return self.db.get(EvidenceArtifact, evidence_id)
+
+    def source_run(self, source_run_id: str) -> SourceRun | None:
+        if source_run_id in self._source_runs:
+            return self._source_runs[source_run_id]
+        return self.db.get(SourceRun, source_run_id)
+
+    def bound_evaluation(self, run: SourceRun):
+        if run.source_run_id in self._bound_read:
+            return self._bound.get(run.source_run_id)
+        return ipe.bound_evaluation(self.db, run)
+
+    def _ledger_event_types(self, art: EvidenceArtifact):
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._ledger:
+            return self._ledger[art.evidence_id]
+        from ..models import EvidenceLedgerEvent
+        return self.db.execute(select(EvidenceLedgerEvent.event_type).where(
+            EvidenceLedgerEvent.tenant_id == art.tenant_id, EvidenceLedgerEvent.evidence_id == art.evidence_id)
+            .order_by(EvidenceLedgerEvent.ledger_seq)).scalars()
+
+    def _lifecycle_placements(self, art: EvidenceArtifact, names: list[str]):
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._outbox:
+            return self._outbox[art.evidence_id]
+        from ..models import OutboxEvent
+        return self.db.execute(select(OutboxEvent.event_type, OutboxEvent.record_seq).where(
+            OutboxEvent.tenant_id == art.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
+            OutboxEvent.aggregate_id == art.evidence_id, OutboxEvent.event_type.in_(names))
+            .order_by(OutboxEvent.record_seq))
+
+    @staticmethod
+    def _check_event_query(tenant_id: str, evidence_ids: list[str]):
+        from ..models import OutboxEvent
+        return select(OutboxEvent.aggregate_id, OutboxEvent.record_seq, OutboxEvent.payload).where(
+            OutboxEvent.tenant_id == tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
+            OutboxEvent.aggregate_id.in_(evidence_ids), OutboxEvent.event_type == INTEGRITY_OUTBOX_EVENT) \
+            .order_by(OutboxEvent.record_seq)
+
+    def _check_results(self, art: EvidenceArtifact) -> list[str]:
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._checks:
+            return self._checks[art.evidence_id]
+        from ..models import EvidenceLedgerEvent
+        return [body["result"] for body in self.db.execute(select(EvidenceLedgerEvent.canonical_event_body).where(
+            EvidenceLedgerEvent.tenant_id == art.tenant_id, EvidenceLedgerEvent.evidence_id == art.evidence_id,
+            EvidenceLedgerEvent.event_type == "VERIFIED").order_by(EvidenceLedgerEvent.ledger_seq)).scalars()]
+
+    def _check_placements(self, art: EvidenceArtifact) -> list[tuple[int, str | None]]:
+        if art.tenant_id == self.tenant_id and art.evidence_id in self._check_events:
+            return self._check_events[art.evidence_id]
+        return [(seq, payload.get("result")) for _, seq, payload in self.db.execute(
+            self._check_event_query(art.tenant_id, [art.evidence_id]))]
 
     def lifecycle(self, art: EvidenceArtifact) -> tuple[str | None, str | None]:
         """(lifecycle at the cutoff, problem). The lifecycle is None when the problem is set."""
-        from ..models import EvidenceLedgerEvent, OutboxEvent
-        material = [t for t in self.db.execute(select(EvidenceLedgerEvent.event_type).where(
-            EvidenceLedgerEvent.tenant_id == art.tenant_id, EvidenceLedgerEvent.evidence_id == art.evidence_id)
-            .order_by(EvidenceLedgerEvent.ledger_seq)).scalars() if t in LIFECYCLE_OUTBOX_EVENTS]
+        material = [t for t in self._ledger_event_types(art) if t in LIFECYCLE_OUTBOX_EVENTS]
         if not material:
             return evd._fold_lifecycle(()), None
         placed: dict[str, list[int]] = {t: [] for t in LIFECYCLE_OUTBOX_EVENTS}
         by_name = {v: k for k, v in LIFECYCLE_OUTBOX_EVENTS.items()}
-        for name, seq in self.db.execute(select(OutboxEvent.event_type, OutboxEvent.record_seq).where(
-                OutboxEvent.tenant_id == art.tenant_id, OutboxEvent.aggregate_type == "EvidenceArtifact",
-                OutboxEvent.aggregate_id == art.evidence_id, OutboxEvent.event_type.in_(list(by_name)))
-                .order_by(OutboxEvent.record_seq)):
+        for name, seq in self._lifecycle_placements(art, list(by_name)):
             placed[by_name[name]].append(seq)
         seqs = []
         if all(len(placed[t]) == material.count(t) for t in LIFECYCLE_OUTBOX_EVENTS):
@@ -238,6 +359,20 @@ class _EvidenceKnowledge:
         if not self.historical:  # every recorded event is known at a current cutoff
             return evd._fold_lifecycle(material), None
         return None, EVIDENCE_HISTORY_UNRESOLVED
+
+    def integrity(self, art: EvidenceArtifact) -> tuple[str | None, str | None]:
+        """(what the latest check at the cutoff found, problem). None without a problem: it cannot be placed in record
+        time, but none of its checks ever failed, so it was no failure at any cutoff."""
+        found = self._check_results(art)
+        if not found:
+            return evd.NOT_YET_CHECKED, None
+        if not self.historical:  # every recorded check is known at a current cutoff
+            return found[-1], None
+        events = self._check_placements(art)
+        if [result for _, result in events] == found:
+            return next((r for seq, r in reversed(events) if seq <= self.cutoff),
+                        evd.NOT_YET_CHECKED), None
+        return None, EVIDENCE_HISTORY_UNRESOLVED if evd.INTEGRITY_FAILED in found else None
 
     def conflicts(self) -> tuple[set[str], set[str]]:
         """(member evidence IDs of conflicts OPEN at the cutoff, member IDs whose conflict state there is unknown)."""
@@ -274,42 +409,51 @@ class _EvidenceKnowledge:
         return self._conflicts
 
 
-def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTestPolicy, a, b, cutoff_seq,
-                         ci: ControlImplementation, known: _EvidenceKnowledge):
-    """Returns (status, reasons, evidence_rows): status OK | CONFLICT | UNKNOWN. CONFLICT (control REQUIRES_REVIEW)
-    also covers evidence whose state at the cutoff cannot be established (_EvidenceKnowledge)."""
+def evidence_standing(db, evidence_ids, *, tenant_id: str, entity_id: str, at: datetime, cutoff_seq: int,
+                      known: _EvidenceKnowledge, by_integrity: bool = True,
+                      by_conflict: bool = True) -> tuple[str, list[str], list[dict], list]:
+    """Whether evidence is admissible as proof, one rule for a test run and for the fulfilment of an occurrence (STA §05,
+    §13; STA-REQ-006): (status, reasons, a row for each item, the items). ``at``: the instant from which it has to be
+    valid, the start of a control window or the moment an act was done. Status OK, UNKNOWN (it proves nothing, and why) or
+    CONFLICT (a governed ambiguity, REQUIRES_REVIEW: it is disputed, or its state at the cutoff cannot be established).
+    ``by_integrity``: False for the engines before 1.2, which did not read the integrity checks. ``by_conflict``: False
+    asks about the evidence itself, whatever dispute it is in: a dispute is answered in place of the item's own state, so
+    evidence that is disputed and withdrawn is CONFLICTING here and nothing says that it proves nothing."""
     reasons, rows = [], []
-    if not run.evidence_ids:
-        return UNK, ["MISSING_EVIDENCE"], rows
-    arts = [db.get(EvidenceArtifact, e) for e in run.evidence_ids]
+    if not evidence_ids:
+        return UNK, ["MISSING_EVIDENCE"], rows, []
+    arts = [known.artifact(e) for e in evidence_ids]
     # This organisation's and this legal entity's evidence only: proof is not reused across entities without a governed
     # shared-evidence reference (TEN-REQ-008, TEN §14; test_results._validate refuses it at ingestion). A reference
     # that is not, or was not yet at the cutoff, is treated as missing, as another organisation's always was.
-    arts = [x for x in arts if x is not None and x.tenant_id == run.tenant_id and x.entity_id == ci.entity_id
+    arts = [x for x in arts if x is not None and x.tenant_id == tenant_id and x.entity_id == entity_id
             and x.record_seq <= cutoff_seq]
     if not arts:
-        return UNK, ["MISSING_EVIDENCE"], rows
-    open_ids, unknown_ids = known.conflicts()
+        return UNK, ["MISSING_EVIDENCE"], rows, []
+    open_ids, unknown_ids = known.conflicts() if by_conflict else (set(), set())
     conflict = unresolved = False
-    manual_only = True
     for art in arts:
         lc, problem = known.lifecycle(art)
+        intact = None
+        if by_integrity and lc not in ("ERASED", "INVALIDATED"):
+            intact, unplaced = known.integrity(art)
+            problem = problem or unplaced
         cond = None if problem else "CURRENT"
         if lc == "ERASED":
             cond = "ERASED"
-        elif lc == "INVALIDATED":
+        elif lc == "INVALIDATED" or intact == evd.INTEGRITY_FAILED:
             cond = "INVALID"
-        elif cond and ensure_utc(art.valid_until) <= a:
+        elif cond and ensure_utc(art.valid_until) <= at:
             cond = "STALE"
         if art.evidence_id in open_ids:
             cond = "CONFLICTING"
             conflict = True
         problem = problem or (EVIDENCE_HISTORY_UNRESOLVED if art.evidence_id in unknown_ids else None)
-        if art.origin_class not in ("HUMAN_UPLOAD", "ATTESTATION"):
-            manual_only = False
-        ipe = _ipe_overall(db, art.source_run_id or run.source_run_id, cutoff_seq, ci) if td.ipe_required else None
         row = {"evidence_id": art.evidence_id, "condition": cond, "origin_class": art.origin_class,
-               "provenance_class": art.provenance_class, "ipe_result": ipe, "valid_until": art.valid_until}
+               "provenance_class": art.provenance_class, "valid_until": art.valid_until,
+               "coverage": [ensure_utc(art.coverage_from), ensure_utc(art.coverage_to)]}
+        if intact == evd.INTEGRITY_FAILED:  # why it is INVALID; a check that passed decides nothing and is not recorded
+            row["integrity"] = intact
         if problem:
             row["history_problem"] = problem
             reasons.append(problem)
@@ -317,13 +461,36 @@ def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTe
         rows.append(row)
         if cond in ("STALE", "INVALID", "ERASED"):
             reasons.append({"STALE": "STALE_EVIDENCE", "INVALID": "INVALID_EVIDENCE", "ERASED": "MISSING_EVIDENCE"}[cond])
+    if conflict:
+        reasons.append("SOURCE_CONFLICT")
+    status = "CONFLICT" if conflict or unresolved else "UNKNOWN" if reasons else "OK"
+    return status, sorted(set(reasons)), rows, arts
+
+
+def _evidence_admissible(db, run: TestRun, td: TestDefinition, policy: ControlTestPolicy, a, b, cutoff_seq,
+                         ci: ControlImplementation, known: _EvidenceKnowledge, by_integrity: bool = True):
+    """Returns (status, reasons, evidence_rows) of a test run's evidence: evidence_standing, and what a control test asks
+    of it besides, population proof (IPE) and, where automation is REQUIRED, some evidence that is not manual."""
+    status, reasons, rows, arts = evidence_standing(
+        db, run.evidence_ids, tenant_id=run.tenant_id, entity_id=ci.entity_id, at=a, cutoff_seq=cutoff_seq, known=known,
+        by_integrity=by_integrity)
+    if not arts:
+        return status, reasons, rows
+    more = []
+    for art, row in zip(arts, rows):
+        row["ipe_result"] = ipe = _ipe_overall(db, art.source_run_id or run.source_run_id, cutoff_seq, ci, known) \
+            if td.ipe_required else None
         if td.ipe_required and ipe != "IPE_VERIFIED":
-            reasons.append("IPE_FAILED" if ipe == "IPE_FAILED" else "IPE_INCONCLUSIVE")
-    if policy.automation_requirement == "REQUIRED" and manual_only:
-        reasons.append("MANUAL_EVIDENCE_INSUFFICIENT")
-    if conflict or unresolved:
-        return "CONFLICT", sorted(set(reasons + (["SOURCE_CONFLICT"] if conflict else []))), rows
-    return ("UNKNOWN" if reasons else "OK"), sorted(set(reasons)), rows
+            more.append("IPE_FAILED" if ipe == "IPE_FAILED" else "IPE_INCONCLUSIVE")
+    if not automated_rows(policy, rows):
+        more.append("MANUAL_EVIDENCE_INSUFFICIENT")
+    return "UNKNOWN" if more and status == "OK" else status, sorted({*reasons, *more}), rows
+
+
+def automated_rows(policy: ControlTestPolicy, rows: list[dict]) -> list[dict]:
+    """The evidence whose coverage can prove this policy's control: all of it, or where automation is REQUIRED what is not
+    manual (STA §05 "Manual upload may explain/remediate but cannot alone produce OPERATING"; STA-REQ-025)."""
+    return [r for r in rows if policy.automation_requirement != "REQUIRED" or r["origin_class"] not in MANUAL_ORIGINS]
 
 
 EMPTY_CONTROL_WINDOW = "The control window must be a non-empty half-open interval"
@@ -339,28 +506,109 @@ def require_control_window(a: datetime, b: datetime) -> None:
         raise HTTPException(422, EMPTY_CONTROL_WINDOW)
 
 
+class ControlReads:
+    """The records evaluate_control reads, read once for many controls of one organisation at one record cutoff and
+    valid-time window instead of once per control or per item (GET /controls, T4.4; assessment F1). Each read keeps
+    the predicates and the order of the per-control read it replaces, so every control's derivation, trace and
+    dependency digest are exactly what evaluate_control derives on its own:
+      * the policy: per control, the latest version recorded by the cutoff (version descending, then ID);
+      * its test definitions: per policy in stored order (no record order exists for them; roadmap §6, B1). The
+        per-policy read has no ORDER BY and returns them in physical order (SQLite: rowid order whichever index or
+        scan it uses; PostgreSQL: heap order, as an index scan returns equal keys and a bitmap or small sequential
+        scan returns rows). A read of many policies could be planned as a scan that returns rows in another order (a
+        synchronized or parallel sequential scan of a large table), so this read orders by that physical position
+        explicitly and groups by policy, which keeps each policy's own order;
+      * each test's runs recorded by the cutoff, in record order (record_seq, then ID);
+      * evidence items, their lifecycle events and integrity checks, and IPE source runs of the PASS runs inside the window, the record
+        watermark and the organisation's evidence conflicts: through one _EvidenceKnowledge for the list.
+    Only controls recorded by the cutoff and in force for the whole window are read for, as evaluate_control derives
+    nothing for the others. Holds one request's reads and writes nothing."""
+
+    def __init__(self, db: Session, tenant_id: str, cis: list[ControlImplementation], a: datetime, b: datetime,
+                 cutoff: int):
+        self.tenant_id = tenant_id
+        live = sorted({ci.control_implementation_id for ci in cis if ci.tenant_id == tenant_id
+                       and ci.record_seq <= cutoff and _in(ci.valid_from, ci.valid_to, a, b)})
+        self._policies: dict[str, ControlTestPolicy | None] = dict.fromkeys(live)
+        if live:
+            for p in db.execute(select(ControlTestPolicy).where(
+                    ControlTestPolicy.tenant_id == tenant_id, ControlTestPolicy.control_implementation_id.in_(live),
+                    ControlTestPolicy.record_seq <= cutoff)
+                    .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars():
+                if self._policies[p.control_implementation_id] is None:
+                    self._policies[p.control_implementation_id] = p
+        policies = sorted(p.policy_version_id for p in self._policies.values() if p is not None)
+        self._tests: dict[str, list[TestDefinition]] = {p: [] for p in policies}
+        if policies:
+            q = select(TestDefinition).where(TestDefinition.tenant_id == tenant_id,
+                                             TestDefinition.policy_version_id.in_(policies))
+            physical = {"postgresql": "ctid", "sqlite": "rowid"}.get(db.get_bind().dialect.name)
+            if physical:
+                q = q.order_by(literal_column(f"{TestDefinition.__tablename__}.{physical}"))
+            for td in db.execute(q).scalars():
+                self._tests[td.policy_version_id].append(td)
+        tests = sorted(td.test_definition_id for tds in self._tests.values() for td in tds)
+        self._runs: dict[str, list[TestRun]] = {t: [] for t in tests}
+        if tests:
+            for r in db.execute(select(TestRun).where(
+                    TestRun.tenant_id == tenant_id, TestRun.test_definition_id.in_(tests), TestRun.record_seq <= cutoff)
+                    .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars():
+                self._runs[r.test_definition_id].append(r)
+        # Read only when some control has a policy: evaluate_control reaches the evidence after the policy only.
+        self.known = _EvidenceKnowledge(db, tenant_id, cutoff) if policies else None
+        if self.known is not None:
+            self.known.prefetch([(r, td) for tds in self._tests.values() for td in tds
+                                 for r in self._runs[td.test_definition_id]
+                                 if r.result == "PASS" and _overlap(r.window_from, r.window_to, a, b)])
+
+    def policy(self, ci: ControlImplementation) -> ControlTestPolicy | None:
+        return self._policies[ci.control_implementation_id]
+
+    def test_definitions(self, policy: ControlTestPolicy) -> list[TestDefinition]:
+        return self._tests[policy.policy_version_id]
+
+    def runs(self, td: TestDefinition) -> list[TestRun]:
+        return self._runs[td.test_definition_id]
+
+
 def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: datetime, cutoff_seq: int,
-                     persist: bool = True, emit_event: bool = False) -> dict:
+                     persist: bool = True, emit_event: bool = False, evaluator: str | None = None,
+                     reads: ControlReads | None = None) -> dict:
     """``emit_event``: write the control.evaluated outbox event for a newly stored evaluation (ZA-EVT-001 §17
     "Immutable ControlEvaluation completed"), after its issue hook so the lock order stays issue-raising lock ->
     record sequence. Never written when no evaluation is stored (no state derived for the window, a preview, or an
-    identical stored evaluation reused)."""
+    identical stored evaluation reused). ``evaluator``: an earlier evaluator's rules, for a reproduction only
+    (codes.EARLIER_ROLLUP_ENGINES); it stores nothing.
+
+    ``reads``: the records already read for a list of controls that includes this one, at this cutoff and window
+    (ControlReads, control_states_at); None reads them here. The derivation is the same either way."""
+    evaluator = evaluator or codes.CONTROL_EVALUATOR_VERSION
+    by_coverage = evaluator != codes.CONTROL_EVAL_1_0  # since 1.1
+    by_proof = evaluator not in (codes.CONTROL_EVAL_1_0, codes.CONTROL_EVAL_1_1)  # since 1.2: integrity, automated days
+    if persist and evaluator != codes.CONTROL_EVALUATOR_VERSION:
+        raise ValueError("an earlier evaluator never stores an evaluation")
     a, b = ensure_utc(a), ensure_utc(b)
     require_control_window(a, b)
     if ci.record_seq > cutoff_seq or not _in(ci.valid_from, ci.valid_to, a, b):
         return {"state": "NOT_EVALUATED", "reason_codes": ["CONTROL_NOT_IMPLEMENTED"], "tests": [],
                 "precedence_rule": "3:NOT_EVALUATED", "evaluation_id": None}
-    policy = db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == ci.tenant_id,
-                                                        ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
-                                                        ControlTestPolicy.record_seq <= cutoff_seq)
-                        .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars().first()
+    if reads is not None:
+        policy = reads.policy(ci)
+    else:
+        policy = db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == ci.tenant_id,
+                                                            ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
+                                                            ControlTestPolicy.record_seq <= cutoff_seq)
+                            .order_by(ControlTestPolicy.version.desc(), ControlTestPolicy.policy_version_id)).scalars().first()
     if not policy:
         return {"state": "NOT_EVALUATED", "reason_codes": ["TEST_NOT_RUN"], "tests": [],
                 "precedence_rule": "3:NOT_EVALUATED", "evaluation_id": None}
     # Stored order, deliberately: test definitions have no record_seq, and any other order would change this digest for
     # multi-test policies, an engine change STA-REQ-032 reserves to an ADR (roadmap §6, B1).
-    tds = db.execute(select(TestDefinition).where(TestDefinition.tenant_id == ci.tenant_id,
-                                                  TestDefinition.policy_version_id == policy.policy_version_id)).scalars().all()
+    if reads is not None:
+        tds = reads.test_definitions(policy)
+    else:
+        tds = db.execute(select(TestDefinition).where(TestDefinition.tenant_id == ci.tenant_id,
+                                                      TestDefinition.policy_version_id == policy.policy_version_id)).scalars().all()
     problems = policy_problems(policy.aggregation_mode, policy.k_threshold, policy.automation_requirement,
                                [(td.required, td.primary) for td in tds])
     if problems:  # refused before any state is derived or an evaluation is stored (STA §16, STA-REQ-006/022)
@@ -368,16 +616,19 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
                                           control_implementation_id=ci.control_implementation_id,
                                           policy_version_id=policy.policy_version_id)
     test_rows = []
-    known = _EvidenceKnowledge(db, ci.tenant_id, cutoff_seq)
+    known = reads.known if reads is not None else _EvidenceKnowledge(db, ci.tenant_id, cutoff_seq)
     deps = {"control_implementation": ci.control_implementation_id, "policy": policy.policy_version_id, "runs": [], "evidence": []}
     for td in tds:
-        runs = db.execute(select(TestRun).where(TestRun.tenant_id == ci.tenant_id,
-                                                TestRun.test_definition_id == td.test_definition_id,
-                                                TestRun.record_seq <= cutoff_seq)
-                          .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars().all()
+        if reads is not None:
+            runs = reads.runs(td)
+        else:
+            runs = db.execute(select(TestRun).where(TestRun.tenant_id == ci.tenant_id,
+                                                    TestRun.test_definition_id == td.test_definition_id,
+                                                    TestRun.record_seq <= cutoff_seq)
+                              .order_by(TestRun.record_seq, TestRun.test_run_id)).scalars().all()
         runs = [r for r in runs if _overlap(r.window_from, r.window_to, a, b)]
         deps["runs"] += [r.test_run_id for r in runs]
-        status, reasons, ev_rows, covered = None, [], [], []
+        status, reasons, ev_rows, covered, claimed, manual = None, [], [], [], [], []
         fails = [r for r in runs if r.result == "FAIL"]
         if fails:
             status = "FAIL"
@@ -386,11 +637,33 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
             conflict = False
             for r in runs:
                 if r.result == "PASS":
-                    st, rs, rows = _evidence_admissible(db, r, td, policy, a, b, cutoff_seq, ci, known)
+                    st, rs, rows = _evidence_admissible(db, r, td, policy, a, b, cutoff_seq, ci, known, by_proof)
                     ev_rows += rows
                     deps["evidence"] += [x["evidence_id"] for x in rows]
                     if st == "OK":
-                        covered.append((ensure_utc(r.window_from), ensure_utc(r.window_to)))
+                        # STA §05 STALE: "No for current/period slice outside validity. NOT_EVALUATED for uncovered
+                        # slice" (STA-REQ-006). A run's evidence proves its window only up to the earliest valid_until
+                        # (exclusive) of that evidence; the days after it are uncovered. Snapshot segments already end
+                        # at every valid_until (TIM §09 expiry boundary), so no segment result changes; a window that
+                        # straddles an expiry is no longer OPERATING for days the evidence does not cover.
+                        start, stop = ensure_utc(r.window_from), ensure_utc(r.window_to)
+                        end = min([stop] + [ensure_utc(x["valid_until"]) for x in rows])
+                        # The window is what the run says it assessed; its evidence says what it demonstrates (TIM §08
+                        # coverage_range "Period/population the evidence demonstrates. Primary period-proof coverage";
+                        # "A recent October screenshot ... is not automatically Q3 proof"; STA §04 rule 3 "required
+                        # coverage has a gap"). So the run proves the parts of its window that at least one of its
+                        # items covers; items may cover it between them. Where automation is REQUIRED, manual items
+                        # cover nothing: one item from a system does not let an upload prove the days it is silent on.
+                        def within(items):
+                            spans = [(max(start, f), min(stop, t)) for f, t in (x["coverage"] for x in items)]
+                            return [(f, t) for f, t in spans if f < t]
+                        proving = automated_rows(policy, rows) if by_proof else rows
+                        manual += within([x for x in rows if x not in proving])
+                        parts = within(proving) if by_coverage else [(start, stop)]
+                        covered += [(f, min(t, end)) for f, t in parts if f < end]
+                        claimed += parts
+                        if not parts:
+                            reasons.append("COVERAGE_GAP")
                     elif st == "CONFLICT":
                         conflict = True
                         reasons += rs
@@ -411,6 +684,10 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
                     reasons.append("COVERAGE_GAP")
                 if not reasons:
                     reasons.append("COVERAGE_GAP")
+                if _covers(claimed, a, b):  # the PASS runs prove the whole window; their evidence expires inside it
+                    reasons.append("STALE_EVIDENCE")
+                if any(max(f, x) < min(t, y) for f, t in manual for x, y in _uncovered(covered, a, b)):
+                    reasons.append("MANUAL_EVIDENCE_INSUFFICIENT")  # only manual evidence covers some of the time
         test_rows.append({"test_definition_id": td.test_definition_id, "name": td.name, "required": td.required,
                           "primary": td.primary, "ipe_required": td.ipe_required, "status": status,
                           "reason_codes": sorted(set(reasons)), "runs": [{"test_run_id": r.test_run_id, "result": r.result,
@@ -422,7 +699,7 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
     out = {"state": state, "reason_codes": reasons, "tests": test_rows, "precedence_rule": rule,
            "policy_version_id": policy.policy_version_id, "aggregation_mode": policy.aggregation_mode,
            "automation_requirement": policy.automation_requirement}
-    dep_digest = digest({**deps, "window": [a, b], "cutoff": cutoff_seq, "v": codes.CONTROL_EVALUATOR_VERSION})
+    dep_digest = digest({**deps, "window": [a, b], "cutoff": cutoff_seq, "v": evaluator})
     out["dependency_digest"] = dep_digest
     if persist:
         # Concurrent requests can store twins (nothing makes the digest unique); always reuse the earliest. The digest
@@ -446,24 +723,46 @@ def evaluate_control(db: Session, ci: ControlImplementation, a: datetime, b: dat
             # the same transaction (committed together, rolled back together). A reused evaluation (same digest) is
             # not new, so retries raise nothing; previews (persist=False) store nothing and raise nothing.
             from . import governance
-            governance.raise_control_issue(db, ci=ci, evaluation=ce)
-            if emit_event:
-                record_control_evaluated(db, ci, ce)
+            if not emit_event:
+                governance.raise_control_issue(db, ci=ci, evaluation=ce)
+            else:
+                event = new_id()  # of control.evaluated below, which the issue comes from
+                with caused_by(db, event):
+                    governance.raise_control_issue(db, ci=ci, evaluation=ce)
+                record_control_evaluated(db, ci, ce, event)
     return out
 
 
-def record_control_evaluated(db: Session, ci: ControlImplementation, ce: ControlEvaluation) -> None:
+def record_control_evaluated(db: Session, ci: ControlImplementation, ce: ControlEvaluation,
+                             event_id: str | None = None) -> None:
     """The control.evaluated outbox event of one newly stored ControlEvaluation, in its transaction (DAT-REQ-014): the
     ZA-EVT-001 §20 IMMUTABLE_RESULT profile (result/evaluation ID, subject/scope, exact semantic versions, outcome,
     input digest) with the ZA-STA-001 §18 minimum payload (tenant/entity, subject/control revision, window, record
-    cutoff, evaluation ID, state, reason codes)."""
-    emit(db, event_type="control.evaluated", aggregate_type="ControlEvaluation", aggregate_id=ce.evaluation_id,
-         tenant_id=ci.tenant_id, entity_id=ci.entity_id,
-         payload={"evaluation_id": ce.evaluation_id, "control_implementation_id": ci.control_implementation_id,
-                  "subject_id": ci.subject_id, "policy_version_id": ce.policy_version_id,
-                  "window": [ce.window_from, ce.window_to], "record_cutoff_seq": ce.record_cutoff_seq,
-                  "state": ce.state, "reason_codes": list(ce.reason_codes or []),
-                  "evaluator_version": ce.evaluator_version, "dependency_digest": ce.dependency_digest})
+    cutoff, evaluation ID, state, reason codes). And control.state_changed, when it changes the control's state."""
+    evaluated = emit(db, event_type="control.evaluated", aggregate_type="ControlEvaluation", aggregate_id=ce.evaluation_id,
+                     tenant_id=ci.tenant_id, entity_id=ci.entity_id, event_id=event_id,
+                     payload={"evaluation_id": ce.evaluation_id, "control_implementation_id": ci.control_implementation_id,
+                              "subject_id": ci.subject_id, "policy_version_id": ce.policy_version_id,
+                              "window": [ce.window_from, ce.window_to], "record_cutoff_seq": ce.record_cutoff_seq,
+                              "state": ce.state, "reason_codes": list(ce.reason_codes or []),
+                              "evaluator_version": ce.evaluator_version, "dependency_digest": ce.dependency_digest})
+    # ZA-EVT-001 §17 control.state_changed: "New evaluation changes operating state for comparable scope/window". As for
+    # assurance.state_changed (compute_snapshot): comparable is the newest earlier evaluation of the same control and the
+    # same window, and one made with less knowledge than that (a look-back at an earlier record) changes no state.
+    prior = db.execute(select(ControlEvaluation).where(
+        ControlEvaluation.tenant_id == ci.tenant_id,
+        ControlEvaluation.control_implementation_id == ci.control_implementation_id,
+        ControlEvaluation.window_from == ce.window_from, ControlEvaluation.window_to == ce.window_to,
+        ControlEvaluation.evaluation_id != ce.evaluation_id)
+        .order_by(ControlEvaluation.record_cutoff_seq.desc(), ControlEvaluation.created_at.desc(),
+                  ControlEvaluation.evaluation_id.desc()).limit(1)).scalars().first()
+    if prior is not None and prior.state != ce.state and ce.record_cutoff_seq >= prior.record_cutoff_seq:
+        with caused_by(db, evaluated.event_id):
+            emit(db, event_type="control.state_changed", aggregate_type="ControlImplementation",
+                 aggregate_id=ci.control_implementation_id, tenant_id=ci.tenant_id, entity_id=ci.entity_id,
+                 payload={"resource_id": ci.control_implementation_id, "prior_state": prior.state, "new_state": ce.state,
+                          "prior_evaluation_id": prior.evaluation_id, "new_evaluation_id": ce.evaluation_id,
+                          "window": [ce.window_from, ce.window_to], "reason_codes": list(ce.reason_codes or [])})
 
 
 def authoritative_evaluation(db: Session, ci: ControlImplementation, policy: ControlTestPolicy, state, reasons, rule,
@@ -496,6 +795,55 @@ def control_state_at(db: Session, ci: ControlImplementation, a: datetime, b: dat
     return out
 
 
+def control_states_at(db: Session, cis: list[ControlImplementation], a: datetime, b: datetime,
+                      cutoff: int) -> list:
+    """control_state_at for every control of ``cis``, in that order, with each kind of record read once for the list
+    (ControlReads) and the stored evaluations of all derived states read in one query: the number of statements does
+    not depend on how many controls are listed (GET /controls, T4.4). Each item is exactly control_state_at's answer
+    for that control, or, where its policy cannot be evaluated, the AssuranceConfigurationError control_state_at
+    raises (returned, not raised, so the other controls are still derived). Any other error is raised, as it was
+    from the first control that met it.
+
+    All controls are derived from one read of their records, so within one list the record watermark (whether the
+    cutoff is historical), the organisation's evidence conflicts and the evidence lifecycle are read once and are the
+    same for every row; read per control, a write committed during the request could reach the later rows only."""
+    if not cis:
+        return []
+    a, b = ensure_utc(a), ensure_utc(b)
+    require_control_window(a, b)
+    out: list = [None] * len(cis)
+    groups: dict[str, list[int]] = {}
+    for i, ci in enumerate(cis):
+        groups.setdefault(ci.tenant_id, []).append(i)
+    for tenant_id, positions in groups.items():
+        reads = ControlReads(db, tenant_id, [cis[i] for i in positions], a, b, cutoff)
+        for i in positions:
+            try:
+                out[i] = evaluate_control(db, cis[i], a, b, cutoff, persist=False, reads=reads)
+            except AssuranceConfigurationError as e:
+                out[i] = e
+                continue
+            out[i]["evaluation_id"] = None
+        # The stored immutable evaluation of each derived state: authoritative_evaluation's rows (this organisation,
+        # this digest, earliest first) for all digests at once, the first that records this result named.
+        derived = [i for i in positions if isinstance(out[i], dict) and out[i].get("dependency_digest")]
+        stored: dict[str, list[ControlEvaluation]] = {}
+        if derived:
+            for e in db.execute(select(ControlEvaluation).where(
+                    ControlEvaluation.tenant_id == tenant_id,
+                    ControlEvaluation.dependency_digest.in_(sorted({out[i]["dependency_digest"] for i in derived})))
+                    .order_by(ControlEvaluation.created_at, ControlEvaluation.evaluation_id)).scalars():
+                stored.setdefault(e.dependency_digest, []).append(e)
+        for i in derived:
+            ci, res = cis[i], out[i]
+            policy = reads.policy(ci)
+            match = next((e for e in stored.get(res["dependency_digest"], ())
+                          if _records_result(e, ci, policy, res["state"], res["reason_codes"], res["precedence_rule"],
+                                             a, b, cutoff)), None)
+            res["evaluation_id"] = match.evaluation_id if match else None
+    return out
+
+
 def _records_result(e: ControlEvaluation, ci, policy, state, reasons, rule, a, b, cutoff) -> bool:
     """Whether a stored evaluation is the one just derived: same control implementation, policy version, window, record
     cutoff and evaluator, and the same state, reason codes and precedence rule."""
@@ -520,6 +868,20 @@ def _covers(intervals, a, b) -> bool:
         if cur >= b:
             return True
     return cur >= b
+
+
+def _uncovered(intervals, a, b) -> list[tuple]:
+    """The parts of [a, b) that none of the intervals covers."""
+    out, cur = [], a
+    for f, t in sorted(intervals):
+        if f > cur:
+            out.append((cur, min(f, b)))
+        cur = max(cur, t)
+        if cur >= b:
+            break
+    else:
+        out.append((cur, b))
+    return [(f, t) for f, t in out if f < t]
 
 
 def _aggregate(policy: ControlTestPolicy, tests: list[dict]) -> tuple[str, str, list[str]]:
@@ -665,10 +1027,9 @@ def eval_expression(node: dict, leaf_fn, comp_fn, occ_fn) -> dict:
 
 
 # ------------------------------------------------------------------ period roll-up
-def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
-    cd = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
-    if not cd:
-        return None
+def _leaf_subject_ids(db, tenant_id, subject: Subject) -> list[str]:
+    """The subjects whose control implementations a selector CONTROL leaf of ``subject``'s obligation may evaluate, in
+    preference order: the subject itself, then its legal entity's LEGAL_ENTITY subject."""
     subj_ids = [subject.subject_id]
     if subject.entity_id:
         ent = db.execute(select(Subject).where(Subject.tenant_id == tenant_id, Subject.entity_id == subject.entity_id,
@@ -676,6 +1037,28 @@ def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff):
                          .order_by(Subject.subject_id)).scalars().first()
         if ent:
             subj_ids.append(ent.subject_id)
+    return subj_ids
+
+
+_READ_HERE = object()  # _resolve_impl's definition when the caller did not pass one: read by key
+
+
+def _resolve_impl(db, tenant_id, control_key, subject: Subject, a, b, cutoff, *, definition=_READ_HERE,
+                  scope: list[str] | None = None):
+    """The implementation a selector CONTROL leaf of ``control_key`` resolves to for ``subject``: of the implementations
+    recorded by ``cutoff`` and held by _leaf_subject_ids(subject), in that preference order, the first valid in [a, b),
+    else the first; None if there is none. A caller resolving several keys for one subject may pass what is otherwise
+    read here for each key: ``definition``, the key's ControlDefinition or None if it has none (keys are unique), and
+    ``scope``, _leaf_subject_ids(subject). The selection is the same either way."""
+    if definition is _READ_HERE:
+        definition = db.execute(select(ControlDefinition).where(ControlDefinition.key == control_key)).scalars().first()
+    cd = definition
+    if not cd:
+        return None
+    if scope is None:
+        subj_ids = _leaf_subject_ids(db, tenant_id, subject)
+    else:
+        subj_ids = list(scope)
     impls = db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == tenant_id,
                                                            ControlImplementation.control_definition_id == cd.control_definition_id,
                                                            ControlImplementation.subject_id.in_(subj_ids),
@@ -713,26 +1096,88 @@ def _comp_ids(node) -> set[str]:
     return out
 
 
+def _exact_impl_ids(node) -> set[str]:
+    """The control implementations CONTROL leaves bind exactly (control_implementation_id; engines/satisfaction.py)."""
+    out = set()
+    if not isinstance(node, dict):
+        return out
+    if node.get("node_type") == "CONTROL" and isinstance(node.get("control_implementation_id"), str):
+        out.add(node["control_implementation_id"])
+    for c in node.get("children", []) or []:
+        out |= _exact_impl_ids(c)
+    for k in ("primary", "compensating"):
+        out |= _exact_impl_ids(node.get(k))
+    return out
+
+
+def _leaf_implementation_candidates(db, tenant_id, subject: Subject, exprs, cutoff) -> set[str]:
+    """Every control implementation a CONTROL leaf of this obligation can evaluate at ``cutoff``: for a selector leaf,
+    an implementation of its control key held by the subject or its legal entity (_resolve_impl's candidates); for an
+    exact leaf, the implementation it names. An exception targeting any other implementation of the same control
+    (another subject's) is outside this obligation's scope (GLS §07 APPROVED "active for its exact scope"; STA §19
+    ExceptionTreatmentRef "Exact exception revision(s) applicable to period/segment")."""
+    keys = set().union(*(_control_keys(e.ast) for e in exprs)) if exprs else set()
+    out = set().union(*(_exact_impl_ids(e.ast) for e in exprs)) if exprs else set()
+    if keys:
+        out |= set(db.execute(select(ControlImplementation.control_implementation_id).join(
+            ControlDefinition, ControlDefinition.control_definition_id == ControlImplementation.control_definition_id)
+            .where(ControlImplementation.tenant_id == tenant_id, ControlDefinition.key.in_(sorted(keys)),
+                   ControlImplementation.subject_id.in_(_leaf_subject_ids(db, tenant_id, subject)),
+                   ControlImplementation.record_seq <= cutoff)).scalars())
+    return out
+
+
+def applicable_ranges(history: list[ObligationInstance], cutoff: int) -> tuple[list, list[ObligationInstance]]:
+    """When an obligation applied, as known at ``cutoff``: ([from, to) ranges, the revisions they come from).
+
+    ``history``: every revision of the lineage recorded by the cutoff, in record order. A closure ends the duty; it does
+    not say that the duty never was (DOM §6.3 CLOSED "Duty ended and no future occurrence remains; history retained";
+    TIM-REQ-009 "Prospective supersession MUST be distinguished from correction and MUST NOT imply prior error";
+    STA-REQ-015). So the obligation applied over the range of
+      * each current ADOPTED or CLOSED revision, and
+      * each CLOSED revision that a re-adoption followed, which is no longer current but was not corrected: the next
+        revision starts at or after its end. Where the next one reaches back into it, that one replaced it.
+    A CLOSED revision without an end states no range: none is assumed."""
+    def current(r) -> bool:
+        return r.record_to_seq is None or r.record_to_seq > cutoff
+    used = []
+    for i, r in enumerate(history):
+        if r.lifecycle not in ("ADOPTED", "CLOSED") or (r.lifecycle == "CLOSED" and r.valid_to is None):
+            continue
+        after = next((n for n in history[i + 1:] if n.record_from_seq == r.record_to_seq), None)
+        if current(r) or (r.lifecycle == "CLOSED" and after is not None
+                          and ensure_utc(after.valid_from) >= ensure_utc(r.valid_to)):
+            used.append(r)
+    return [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in used], used
+
+
 def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str, period_from: datetime,
                      period_to: datetime, record_cutoff_seq: int | None, perspective: str, actor_id: str,
-                     persist: bool = True, evaluated_at: datetime | None = None) -> dict:
+                     persist: bool = True, evaluated_at: datetime | None = None, engine: str | None = None) -> dict:
     """``evaluated_at``: the instant that decides whether an unfulfilled occurrence's due time has passed (MISSED) or
     not yet (PENDING). A reproduction passes the stored snapshot's ``created_at``, which a persisted snapshot sets to
     exactly this instant, so rebuilding it later gives the same result. Without it the request instant is used
     (``evaluation_instant_source`` REQUEST_TIME; a persisted snapshot stores it as created_at). No other wall-clock time
-    is read."""
+    is read.
+
+    ``engine``: the roll-up engine whose rules apply, for a reproduction only; None: the one that is running. An earlier
+    one (codes.EARLIER_ROLLUP_ENGINES) stores nothing."""
     from ..platform import current_watermark
+    engine = engine or codes.ROLLUP_ENGINE_VERSION
+    if engine != codes.ROLLUP_ENGINE_VERSION and (persist or engine not in codes.EARLIER_ROLLUP_ENGINES):
+        raise ValueError("an earlier roll-up engine only reproduces")
+    by_applicability = engine != codes.ROLLUP_1_0  # since 1.1: when it applied, and evidence coverage as a boundary
+    by_proof = engine not in (codes.ROLLUP_1_0, codes.ROLLUP_1_1)  # since 1.2: the evidence of an occurrence is checked
     now = ensure_utc(evaluated_at) if evaluated_at is not None else datetime.now(timezone.utc)
     period_from, period_to = ensure_utc(period_from), ensure_utc(period_to)
     if period_to <= period_from:
         raise HTTPException(422, "Assurance period must be a non-empty half-open interval")
     cutoff = record_cutoff_seq if record_cutoff_seq is not None else current_watermark(db)["record_seq"]
-    revs = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
-                                                       ObligationInstance.lineage_id == obligation_lineage_id,
-                                                       ObligationInstance.record_from_seq <= cutoff,
-                                                       or_(ObligationInstance.record_to_seq.is_(None),
-                                                           ObligationInstance.record_to_seq > cutoff))
-                       .order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
+    history = db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == tenant_id,
+                                                          ObligationInstance.lineage_id == obligation_lineage_id,
+                                                          ObligationInstance.record_from_seq <= cutoff)
+                         .order_by(ObligationInstance.record_from_seq, ObligationInstance.revision_id)).scalars().all()
+    revs = [r for r in history if r.record_to_seq is None or r.record_to_seq > cutoff]
     if not revs:
         raise HTTPException(404, "Obligation not known at this record cutoff")
     obl = revs[-1]  # the most recently recorded revision known at the cutoff
@@ -783,7 +1228,11 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                                                   expression_version_id=e.expression_version_id, version=e.version)
             checked.add(e.expression_version_id)
         return e
-    active_ranges = [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in revs if r.lifecycle == "ADOPTED"]
+    if by_applicability:
+        active_ranges, used = applicable_ranges(history, cutoff)
+        revs = [r for r in history if r in revs or r in used]  # what this snapshot rests on, in record order
+    else:
+        active_ranges = [(ensure_utc(r.valid_from), ensure_utc(r.valid_to)) for r in revs if r.lifecycle == "ADOPTED"]
 
     # ---- boundary collection (ZA-TIM-001 §9)
     bounds = {period_from, period_to}
@@ -796,7 +1245,7 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
         add(r.valid_from, r.valid_to)
     for e in exprs:
         add(e.valid_from, e.valid_to)
-    impl_ids, keys_all = set(), set()
+    keys_all = set()
     for e in exprs:
         keys_all |= _control_keys(e.ast)
     # Boundary candidates are the dependencies known at the cutoff only (TIM §11 "Correction join: Historical
@@ -809,7 +1258,6 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
         for ci in db.execute(select(ControlImplementation).where(ControlImplementation.tenant_id == tenant_id,
                                                                  ControlImplementation.control_definition_id == cd.control_definition_id,
                                                                  ControlImplementation.record_seq <= cutoff)).scalars():
-            impl_ids.add(ci.control_implementation_id)
             add(ci.valid_from, ci.valid_to)
             for pol in db.execute(select(ControlTestPolicy).where(ControlTestPolicy.tenant_id == tenant_id,
                                                                   ControlTestPolicy.control_implementation_id == ci.control_implementation_id,
@@ -824,6 +1272,8 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                             art = db.get(EvidenceArtifact, eid)
                             if art and art.tenant_id == tenant_id and art.record_seq <= cutoff:
                                 add(art.valid_until)
+                                if by_applicability:  # TIM §09: "Evidence coverage start/end" is a boundary too
+                                    add(art.coverage_from, art.coverage_to)
     comps = db.execute(select(Compensation).where(Compensation.tenant_id == tenant_id,
                                                   Compensation.obligation_lineage_id == obligation_lineage_id,
                                                   Compensation.record_seq <= cutoff)
@@ -831,10 +1281,15 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     for c in comps:
         add(c.valid_from, c.valid_to)
     comp_status = _compensation_status_at(db, tenant_id, comps, cutoff)
+    # Exceptions within this obligation's scope (GLS §07 APPROVED "active for its exact scope and time interval"): those
+    # targeting the obligation itself or a control implementation one of its CONTROL leaves can evaluate. Another
+    # subject's implementation of the same control is not this obligation's: its exception is never a candidate here,
+    # neither as a treatment, a dependency, a segment boundary nor a history problem (STA-REQ-021, STA §19).
+    leaf_impls = sorted(_leaf_implementation_candidates(db, tenant_id, subject, exprs, cutoff)) or ["-"]
     exceptions = db.execute(select(ExceptionRecord).where(ExceptionRecord.tenant_id == tenant_id,
                                                           ExceptionRecord.record_seq <= cutoff,
                                                           or_(ExceptionRecord.target_id == obligation_lineage_id,
-                                                              ExceptionRecord.target_id.in_(list(impl_ids) or ["-"])))
+                                                              ExceptionRecord.target_id.in_(leaf_impls)))
                             .order_by(ExceptionRecord.record_seq, ExceptionRecord.exception_id)).scalars().all()
     for x in exceptions:
         add(x.valid_from, x.valid_to)
@@ -854,12 +1309,13 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
             "compensations": sorted(c.compensation_id for c in comps), "exceptions": sorted(x.exception_id for x in exceptions),
             "occurrences": sorted(o.occurrence_id for o in occs)}
     segments, excluded = [], []
+    known, standing = _EvidenceKnowledge(db, tenant_id, cutoff), {}  # occurrence -> what its evidence proves
     for a, b in raw:
         if not any(f <= a and (t is None or t >= b) for f, t in active_ranges):
             excluded.append({"segment_range": [a, b], "reason": "OBLIGATION_NOT_APPLICABLE"})
             continue
         expr = in_force(a, b)
-        leaves = []
+        leaves, unproven = [], []
 
         def leaf_fn(key, impl_id=None, a=a, b=b, leaves=leaves):
             exact = {}
@@ -880,9 +1336,14 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                 info = {"control_state": "NOT_EVALUATED", "reason_codes": ["CONTROL_NOT_IMPLEMENTED"], **exact}
                 leaves.append({"control_key": key, **info})
                 return UNK, info
-            ce = evaluate_control(db, ci, a, b, cutoff, persist=persist)
+            ce = evaluate_control(db, ci, a, b, cutoff, persist=persist,
+                                  evaluator=codes.EARLIER_ROLLUP_ENGINES.get(engine))
             deps["control_implementations"].add(ci.control_implementation_id)
-            deps["control_evaluation_digests"].add(ce["dependency_digest"])
+            # Where the implementation is not in force for the segment (or has no test policy at the cutoff),
+            # evaluate_control derives no state: NOT_EVALUATED, no stored evaluation, no digest. The leaf is then
+            # UNKNOWN, as for a segment with no implementation at all, with no digest to pin (this used to KeyError).
+            if ce.get("dependency_digest") is not None:
+                deps["control_evaluation_digests"].add(ce["dependency_digest"])
             for t in ce["tests"]:
                 deps["test_runs"] |= {r["test_run_id"] for r in t["runs"]}
                 deps["evidence"] |= {e["evidence_id"] for e in t["evidence"]}
@@ -901,7 +1362,7 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
             return ok, {"compensation_id": cid, "valid": ok, "status": status, "status_source": source,
                         "reason": None if ok else "COMPENSATION_EXPIRED", "rationale": c.equivalence_rationale}
 
-        def occ_fn(a=a, b=b):
+        def occ_fn(a=a, b=b, unproven=unproven):
             due = [o for o in occs if ensure_utc(o.due_at) <= b and ensure_utc(o.due_at) > period_from and ensure_utc(o.window_from) < b]
             if not due:
                 return SAT, {"occurrences": [], "note": "No occurrence due in segment"}
@@ -910,12 +1371,29 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                 h = occ_hist[o.occurrence_id]  # as known at the cutoff, never today's projection
                 fulfilled_at = h["fulfilled_at"]
                 on_time = fulfilled_at is not None and ensure_utc(fulfilled_at) <= ensure_utc(o.due_at)
+                if by_proof and on_time and ensure_utc(fulfilled_at) > now:
+                    on_time = False  # an act dated after this evaluation is not done yet, whoever recorded it
+                proof, why, rows = "OK", [], []
+                if by_proof and on_time and h["evidence_ids"]:
+                    # STA §13 "completed within window with required evidence: PROVEN". Its evidence is held to what a
+                    # test's is, and has to be valid when the act was done. An act whose evidence proves nothing is
+                    # "evidence incomplete", NOT_PROVEN: whether it was done is not known, so it was not missed.
+                    if o.occurrence_id not in standing:
+                        standing[o.occurrence_id] = evidence_standing(
+                            db, h["evidence_ids"], tenant_id=tenant_id, entity_id=obl.entity_id,
+                            at=ensure_utc(fulfilled_at), cutoff_seq=cutoff, known=known)
+                    proof, why, rows, _ = standing[o.occurrence_id]
+                    deps["evidence"] |= {x["evidence_id"] for x in rows}
                 if h["problem"]:
                     # Unresolved history prevents a deterministic result: REQUIRES_REVIEW (ZA-TIM-001 §9), never a
                     # substitute read of the current row.
                     v, r = REV, h["problem"]
                 elif h["disputed"]:
                     v, r = REV, "SOURCE_CONFLICT"
+                elif proof == "CONFLICT":
+                    v, r = REV, "SOURCE_CONFLICT" if "SOURCE_CONFLICT" in why else EVIDENCE_HISTORY_UNRESOLVED
+                elif proof != "OK":
+                    v, r = UNK, why[0]
                 elif on_time and h["evidence_ids"]:
                     v, r = SAT, None
                 elif ensure_utc(o.due_at) <= min(b, now) and not on_time:
@@ -924,15 +1402,24 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
                     v, r = UNK, "OCCURRENCE_PENDING"
                 vals.append(v)
                 info.append({"occurrence_id": o.occurrence_id, "due_at": o.due_at, "result": v, "reason": r})
+                if by_proof:
+                    info[-1] |= {"reason_codes": why or ([r] if r else []), "evidence": rows}
+                    if v != SAT:
+                        unproven.append(info[-1])
             return combine_all(vals), {"occurrences": info}
 
         trace = eval_expression(expr.ast, leaf_fn, comp_fn, occ_fn)
         state = SEGMENT_STATE[trace["result"]]
+        # A segment's treatments (STA §11 "Exact exception version, reported separately"): approved exceptions on the
+        # obligation, or on a control implementation this segment evaluated (its leaves), overlapping the segment.
+        seg_impls = {l["control_implementation_id"] for l in leaves if l.get("control_implementation_id")}
         treat = [{"exception_id": x.exception_id, "state": "APPROVED", "target_type": x.target_type, "valid": [x.valid_from, x.valid_to]}
                  for x in exceptions
-                 if exc_hist[x.exception_id]["state"] == "APPROVED" and _overlap(x.valid_from, x.valid_to, a, b)]
-        reasons = sorted({r for l in leaves for r in l.get("reason_codes", [])})
-        segments.append({"segment_range": [a, b], "expression_version_id": expr.expression_version_id,
+                 if (x.target_id == obligation_lineage_id or x.target_id in seg_impls)
+                 and exc_hist[x.exception_id]["state"] == "APPROVED" and _overlap(x.valid_from, x.valid_to, a, b)]
+        reasons = sorted({r for l in (*leaves, *unproven) for r in l.get("reason_codes", [])})
+        segments.append({"_unproven": tuple((x["occurrence_id"], x["result"], *x["reason_codes"]) for x in unproven),
+                         "segment_range": [a, b], "expression_version_id": expr.expression_version_id,
                          "expression_result": trace["result"], "assurance_state": state, "leaf_evaluations": leaves,
                          "expression_trace": trace, "exception_treatments": treat, "reason_codes": reasons,
                          "dependency_digest": digest({"leaves": [{k: v for k, v in l.items() if k != "control_evaluation_id"} for l in leaves], "expr": expr.expression_version_id, "range": [a, b]})})
@@ -942,6 +1429,14 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     states = {s["assurance_state"] for s in segments}
     period_state = next(s for s in PERIOD_ORDER if s in states)
     coalesced = _coalesce(segments)
+    # The exceptions this snapshot depends on and reports (STA-REQ-021 exact dependencies; STA §19
+    # ExceptionTreatmentRef "Exact exception revision(s) applicable to period/segment"): those on the obligation, or on
+    # a control implementation one of its segments evaluated. An exception on an implementation the obligation could
+    # evaluate but did not (e.g. its legal entity's, where the subject's own implementation was used) is not one.
+    evaluated_impls = deps["control_implementations"]
+    exceptions = [x for x in exceptions if x.target_id == obligation_lineage_id or x.target_id in evaluated_impls]
+    exc_hist = {x.exception_id: exc_hist[x.exception_id] for x in exceptions}
+    deps["exceptions"] = sorted(x.exception_id for x in exceptions)
     deps_json = _jsonable({k: sorted(v) if isinstance(v, set) else v for k, v in deps.items()})
     dep_digest = digest(deps_json)
     period_reasons = sorted({r for s in segments for r in s["reason_codes"]})
@@ -969,7 +1464,7 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
               "period": [period_from, period_to], "record_cutoff_seq": cutoff, "perspective": perspective, "state": period_state,
               "segment_count": len(segments), "segments": _jsonable(coalesced), "excluded_segments": _jsonable(excluded),
               "dependency_manifest": deps_json, "dependency_digest": dep_digest, "reason_codes": period_reasons,
-              "exception_treatments": _jsonable(treatments), "rollup_engine_version": codes.ROLLUP_ENGINE_VERSION,
+              "exception_treatments": _jsonable(treatments), "rollup_engine_version": engine,
               "precedence_explanation": _explain(period_state, segments),
               "legal_date_policy": "Assurance periods are UTC instants; legal dates convert at UTC start-of-day (explicit policy).",
               "evaluation_instant_source": "SNAPSHOT_CREATED_AT" if evaluated_at is not None else "REQUEST_TIME",
@@ -992,30 +1487,101 @@ def compute_snapshot(db: Session, *, tenant_id: str, obligation_lineage_id: str,
     snap = AssuranceSnapshot(tenant_id=tenant_id, entity_id=obl.entity_id, obligation_lineage_id=obligation_lineage_id,
                              obligation_revision_id=obl.revision_id, period_from=period_from, period_to=period_to,
                              record_cutoff_seq=cutoff, perspective=perspective, expression_version_id=segments[-1]["expression_version_id"],
-                             rollup_engine_version=codes.ROLLUP_ENGINE_VERSION, state=period_state,
+                             rollup_engine_version=engine, state=period_state,
                              segments=result["segments"], dependency_manifest=deps_json, dependency_digest=dep_digest,
-                             snapshot_hash=digest({"state": period_state, "segments": result["segments"], "deps": dep_digest,
-                                                   "period": [period_from, period_to], "cutoff": cutoff}),
+                             snapshot_hash=_snapshot_hash(period_state, result["segments"], dep_digest, period_from,
+                                                          period_to, cutoff),
                              exception_treatments=result["exception_treatments"], reason_codes=period_reasons, created_by=actor_id,
                              created_at=now)  # the evaluation instant, stored so /reproduce rebuilds with the same one
     db.add(snap)
     db.flush()
-    prior = db.execute(select(AssuranceSnapshot).where(AssuranceSnapshot.tenant_id == tenant_id,
-                                                       AssuranceSnapshot.obligation_lineage_id == obligation_lineage_id,
-                                                       AssuranceSnapshot.snapshot_id != snap.snapshot_id)
-                       .order_by(AssuranceSnapshot.created_at.desc(), AssuranceSnapshot.snapshot_id.desc())).scalars().first()
-    emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot", aggregate_id=snap.snapshot_id,
-         tenant_id=tenant_id, entity_id=obl.entity_id, record_seq=seq,
-         payload={"obligation_lineage_id": obligation_lineage_id, "state": period_state, "period": [period_from, period_to],
-                  "dependency_digest": dep_digest})
-    if prior and prior.state != period_state:
-        emit(db, event_type="assurance.state_changed", aggregate_type="AssuranceSnapshot", aggregate_id=snap.snapshot_id,
-             tenant_id=tenant_id, payload={"prior_snapshot": prior.snapshot_id, "old": prior.state, "new": period_state})
-    _issue_hooks(db, tenant_id, snap, odef)
+    # ZA-EVT-001 §17 assurance.state_changed: "New comparable snapshot changes assurance state", of one assurance_period.
+    # Comparable: the newest earlier snapshot of the same period that also states what Assure knows now. A look-back at an
+    # earlier record changes no state, and another period's state is not this one's earlier state (STA-REQ-030).
+    prior = db.execute(select(AssuranceSnapshot).where(
+        AssuranceSnapshot.tenant_id == tenant_id, AssuranceSnapshot.obligation_lineage_id == obligation_lineage_id,
+        AssuranceSnapshot.period_from == period_from, AssuranceSnapshot.period_to == period_to,
+        AssuranceSnapshot.lifecycle == "FROZEN", AssuranceSnapshot.perspective.in_(CURRENT_PERSPECTIVES),
+        AssuranceSnapshot.snapshot_id != snap.snapshot_id)
+        .order_by(AssuranceSnapshot.record_cutoff_seq.desc(), AssuranceSnapshot.created_at.desc(),
+                  AssuranceSnapshot.snapshot_id.desc())).scalars().first() if perspective in CURRENT_PERSPECTIVES else None
+    created = emit(db, event_type="assurance.snapshot_created", aggregate_type="AssuranceSnapshot",
+                   aggregate_id=snap.snapshot_id, tenant_id=tenant_id, entity_id=obl.entity_id, record_seq=seq,
+                   payload={"obligation_lineage_id": obligation_lineage_id, "state": period_state,
+                            "period": [period_from, period_to], "record_cutoff_seq": cutoff, "dependency_digest": dep_digest})
+    with caused_by(db, created.event_id):
+        if prior and prior.state != period_state:
+            emit(db, event_type="assurance.state_changed", aggregate_type="AssuranceSnapshot",  # ZA-EVT-001 §30
+                 aggregate_id=snap.snapshot_id, tenant_id=tenant_id, entity_id=obl.entity_id,
+                 payload={"obligation_lineage_id": obligation_lineage_id, "period": [period_from, period_to],
+                          "prior_snapshot_id": prior.snapshot_id, "new_snapshot_id": snap.snapshot_id,
+                          "prior_state": prior.state, "new_state": period_state, "rollup_engine_version": engine,
+                          "reason_codes": period_reasons, "dependency_digest": dep_digest})
+        _issue_hooks(db, tenant_id, snap, odef)
     result["snapshot_id"] = snap.snapshot_id
     result["snapshot_hash"] = snap.snapshot_hash
     result["created_at"] = snap.created_at
     return result
+
+
+def _snapshot_hash(state: str, segments: list, dep_digest: str, period_from: datetime, period_to: datetime,
+                   cutoff: int) -> str:
+    return digest({"state": state, "segments": segments, "deps": dep_digest,
+                   "period": [ensure_utc(period_from), ensure_utc(period_to)], "cutoff": cutoff})
+
+
+# ---- whether a stored snapshot is the obligation's current assurance
+# The perspectives that answer what Assure knows now about a period (ZA-TIM-001 §01). The other two, AS_KNOWN_THEN and
+# CUSTOM_BITEMPORAL, answer what it knew at another moment.
+CURRENT_PERSPECTIVES = ("CURRENT", "RECONSTRUCTED_NOW")
+
+
+def snapshot_intact(s: AssuranceSnapshot) -> bool:
+    """Whether the stored snapshot is still what was frozen (TIM §10 "snapshot_hash: Integrity proof")."""
+    return s.dependency_digest == digest(s.dependency_manifest) and s.snapshot_hash == _snapshot_hash(
+        s.state, s.segments, s.dependency_digest, s.period_from, s.period_to, s.record_cutoff_seq)
+
+
+def not_current_because(db: Session, s: AssuranceSnapshot, actor_id: str, evaluated_at: datetime | None = None) -> str | None:
+    """Why a stored snapshot is not the obligation's current assurance for its period, or None when it is: a snapshot
+    keeps its answer for ever, and newer knowledge supersedes it for the current view (TIM §10, STA §15
+    SUPERSEDED_FOR_CURRENT_VIEW; TIM §10 stale_indicator "Derived ... MUST NOT mutate historical snapshot").
+
+    Derived, never stored: the period is computed again from everything recorded now, and the snapshot is current when
+    the answer is the same one from the same records. Its record cutoff alone says nothing, since most records are about
+    something else. A computation that fails leaves the snapshot unconfirmed, so not current. Callers who act on the
+    answer hold the record sequence (platform.lock_record_seq), so nothing is recorded in between. ``evaluated_at``: the
+    instant to compute it at (None: now), which decides only whether an occurrence is due yet.
+
+    It says nothing about which of an obligation's periods is the current one (engines/current_assurance.py)."""
+    if s.perspective not in CURRENT_PERSPECTIVES:
+        return f"it states what was known at record {s.record_cutoff_seq} ({s.perspective})"
+    if s.lifecycle != "FROZEN":
+        return f"it is {s.lifecycle}"
+    if s.rollup_engine_version != codes.ROLLUP_ENGINE_VERSION:
+        return f"it was computed by an earlier engine ({s.rollup_engine_version})"
+    try:
+        now = compute_snapshot(db, tenant_id=s.tenant_id, obligation_lineage_id=s.obligation_lineage_id,
+                               period_from=s.period_from, period_to=s.period_to, record_cutoff_seq=None,
+                               perspective=s.perspective, actor_id=actor_id, persist=False, evaluated_at=evaluated_at)
+    except HTTPException:  # e.g. the obligation no longer applies in the period, or its configuration is invalid
+        return "its result cannot be computed from the records as they are now"
+    if now["state"] != s.state:
+        return f"the obligation is {now['state']} now, not {s.state}"
+    recorded = {"obligation_revision_id": s.obligation_revision_id, "reason_codes": s.reason_codes, "segments": s.segments,
+                "dependency_manifest": s.dependency_manifest, "exception_treatments": s.exception_treatments}
+    if any(_without_cutoff(now[k]) != _without_cutoff(v) for k, v in recorded.items()):
+        return "records it rests on have changed since"
+    return None
+
+
+def _without_cutoff(o):
+    """A snapshot part without the two values that name the record cutoff it was computed at, and so differ between any
+    two cutoffs: the ID and the input digests of its control evaluations (evaluate_control). The implementations, test
+    runs and evidence behind them are compared by their own IDs."""
+    if isinstance(o, dict):
+        return {k: _without_cutoff(v) for k, v in o.items() if k not in ("control_evaluation_id", "control_evaluation_digests")}
+    return [_without_cutoff(v) for v in o] if isinstance(o, list) else o
 
 
 def _compensation_status_at(db, tenant_id: str, comps, cutoff: int) -> dict:
@@ -1227,7 +1793,7 @@ def _coalesce(segments):
     for s in segments:
         sig = (s["assurance_state"], tuple((l["control_key"], l.get("control_state"), tuple(l.get("reason_codes", [])))
                                            for l in s["leaf_evaluations"]), s["expression_version_id"],
-               tuple(t["exception_id"] for t in s["exception_treatments"]))
+               tuple(t["exception_id"] for t in s["exception_treatments"]), s.pop("_unproven"))
         if out and out[-1]["_sig"] == sig and out[-1]["segment_range"][1] == s["segment_range"][0]:
             out[-1]["segment_range"] = [out[-1]["segment_range"][0], s["segment_range"][1]]
             out[-1]["coalesced_from"] += 1
@@ -1265,7 +1831,15 @@ def _issue_hooks(db, tenant_id, snap: AssuranceSnapshot, odef: ObligationDefinit
     # The reason names this rule's own condition (OBLIGATION_ISSUE_RULES: "Obligation FAILING", "Proof gap", "Assurance
     # requires review") with the snapshot state. It was "Proof gap: <state>" for every rule, which described a FAILING or
     # REQUIRES_REVIEW obligation as a proof gap; a proof gap keeps exactly the reason it had.
-    governance.record_issue_created(db, issue=iss, actor_id="system", reason=f"{title}: {snap.state}")
+    ev = governance.record_issue_created(db, issue=iss, actor_id="system", reason=f"{title}: {snap.state}")
+    # ZA-EVT-001 §17 issue.created "created from control/assurance condition", as when a person raises the same issue
+    # (governance.raise_obligation_issue).
+    emit(db, event_type="issue.created", aggregate_type="Issue", aggregate_id=iss.issue_id, tenant_id=tenant_id,
+         entity_id=snap.entity_id, record_seq=ev.record_seq,
+         payload={"issue_id": iss.issue_id, "issue_type": itype, "obligation_lineage_id": snap.obligation_lineage_id,
+                  "obligation_revision_id": snap.obligation_revision_id, "assurance_snapshot_id": snap.snapshot_id})
     if snap.state == "NOT_PROVEN":
         emit(db, event_type="assurance.proof_gap_detected", aggregate_type="AssuranceSnapshot",
-             aggregate_id=snap.snapshot_id, tenant_id=tenant_id, payload={"reason_codes": snap.reason_codes})
+             aggregate_id=snap.snapshot_id, tenant_id=tenant_id, entity_id=snap.entity_id,
+             payload={"obligation_lineage_id": snap.obligation_lineage_id, "period": [snap.period_from, snap.period_to],
+                      "reason_codes": list(snap.reason_codes or [])})

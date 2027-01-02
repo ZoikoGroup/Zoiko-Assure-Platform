@@ -4,9 +4,9 @@ import Link from "next/link";
 import { AlertCircle, History, Lock } from "lucide-react";
 import { fmtDate, short } from "@/lib/format";
 import { EmptyState, LoadingSkeleton } from "@/components/ui";
-import { LINK, PANEL, PANEL_TITLE, describeAggregate, describeEvent, stateOf, type Dashboard, type Read, type RecentEvent } from "./types";
+import { LINK, PANEL, PANEL_TITLE, describeAggregate, describeEvent, stateOf, type Read, type RecentEvent, type Summary } from "./types";
 
-/* D. Recent activity: the organisation's latest recorded events (GET /dashboard `recent_events`, the eight newest
+/* D. Recent activity: the organisation's latest recorded events (GET /dashboard/summary `recent_events`, the eight newest
    outbox events), newest first. Each is described from its recorded event type and names the record it concerns;
    events carry no actor, so none is shown or implied. */
 
@@ -19,9 +19,9 @@ const DETAIL: Record<string, (id: string) => string> = {
 };
 
 /** `className` places the panel in the page's layout (e.g. growing to end level with the column beside it). */
-export function RecentActivity({ dash, opens, className = "" }: { dash: Read<Dashboard>; opens: (href: string) => boolean; className?: string }) {
-  const s = stateOf(dash);
-  const events = dash.data?.recent_events ?? [];
+export function RecentActivity({ summary, opens, className = "" }: { summary: Read<Summary>; opens: (href: string) => boolean; className?: string }) {
+  const s = stateOf(summary);
+  const events = summary.data?.recent_events ?? [];
   return (
     <section aria-labelledby="activity-h" className={`${PANEL} px-5 pb-4 pt-5 sm:px-6 ${className}`}>
       <h2 id="activity-h" className={PANEL_TITLE}>Recent activity</h2>
@@ -51,17 +51,15 @@ function EventRow({ e, opens }: { e: RecentEvent; opens: (href: string) => boole
   return (
     <li className="flex flex-col gap-1 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
       <div className="min-w-0">
-        <p className="text-[14px] font-semibold text-slate-900">{describeEvent(e.event_type)}</p>
+        <p className="text-[14px] font-semibold text-slate-900" title={`Recorded as ${e.event_type}`}>{describeEvent(e.event_type)}</p>
         <p className="mt-0.5 break-words text-[12px] text-slate-500">
-          <span className="mono break-all">{e.event_type}</span>{" · "}
           {href && opens(href)
             ? <Link href={href} title={`${describeAggregate(e.aggregate_type)} ${e.aggregate_id}`} className={`${LINK} font-medium`}>{item}</Link>
             : <span title={`${describeAggregate(e.aggregate_type)} ${e.aggregate_id}`}>{item}</span>}
         </p>
       </div>
       <div className="flex shrink-0 flex-wrap gap-x-2 text-[12px] text-slate-500 sm:flex-col sm:items-end">
-        <time dateTime={e.at}>{fmtDate(e.at, true)}</time>
-        <span className="mono" title="Record sequence: the order in which the record was written">record #{e.record_seq}</span>
+        <time dateTime={e.at} title={`Record ${e.record_seq}: the order in which it was written`}>{fmtDate(e.at, true)}</time>
       </div>
     </li>
   );

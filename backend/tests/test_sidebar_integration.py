@@ -311,7 +311,8 @@ def world(client):
             _credential(db, aid)
         if db.execute(select(ObligationInstance).where(ObligationInstance.tenant_id == TA)).first() is None:
             odef = db.execute(select(ObligationDefinition).limit(1)).scalars().first()
-            for lineage, lifecycle in (("sb-lineage-adopted", "ADOPTED"), ("sb-lineage-other", "WITHDRAWN")):
+            # "not ADOPTED": CLOSED, a ZA-GLS-001 obligation_lifecycle code (GLS-REQ-001; WITHDRAWN is not one).
+            for lineage, lifecycle in (("sb-lineage-adopted", "ADOPTED"), ("sb-lineage-other", "CLOSED")):
                 db.add(ObligationInstance(lineage_id=lineage, tenant_id=TA, entity_id=f"entity-{TA}",
                                           subject_id=f"subj-{TA}", obligation_definition_id=odef.obligation_definition_id,
                                           determination_revision_id="sb-det", attestation_id="sb-att",
@@ -369,10 +370,13 @@ def test_each_visible_screen_loads_and_each_hidden_screen_is_refused(client, wor
 
 
 def test_hidden_screens_cover_the_role_administrators_and_platform_staff(client, world):
-    """A security administrator sees the directory but no business screen; the Super Admin sees no organisation screen."""
-    for actor in (SB_TSA, SB_SUPER):
+    """A security administrator sees the directory but no business screen. The Super Admin's permission opens no
+    organisation screen except Content Releases, whose one read (GET /catalog/releases) it may make since T14 (security
+    owner decision D2); the frontend offers that screen to organisation users and content staff only (components/nav.ts
+    `for: CONTENT`), so the Super Admin's own sidebar does not list it."""
+    for actor, reachable in ((SB_TSA, set()), (SB_SUPER, {"/admin/releases"})):
         perms = set(client.get("/api/me", headers=H(actor)).json()["permissions"])
-        assert not any(perms & set(s["perms"]) for s in _access().values()), actor
+        assert {href for href, s in _access().items() if perms & set(s["perms"])} == reachable, actor
     assert client.get("/api/actors", headers=H(SB_TSA)).status_code == 200
 
 
@@ -424,21 +428,29 @@ def test_super_admin_endpoints_are_platform_only(client, world):
 
 
 def test_super_admin_registry_filters(client, world):
+    import platform_helpers as helpers
     tag = secrets.token_hex(4)
-    created = client.post("/api/platform/organisations", headers=H(SB_SUPER), json={
+    # Writes need a Super Admin signed in with its key and a confirmation of each (security review D2), which the
+    # development header cannot carry; the reads below stay with the header principal.
+    root = helpers.super_admin(client)
+    created = helpers.post(client, root, "/api/platform/organisations", json={
         "legal_name": f"Filter Probe {tag} Holdings", "entity": {"legal_name": f"Filter Probe {tag} Ltd", "country": "GB"},
         "admin": {"display_name": "Filter Admin", "email": f"filter-{tag}@sidebar.example"}})
     assert created.status_code == 201, created.text
     tid = created.json()["tenant_id"]
-    assert client.post(f"/api/platform/organisations/{tid}/status", headers=H(SB_SUPER),
-                       json={"status": "SUSPENDED", "reason": "filter probe"}).status_code == 200
+    assert helpers.post(client, root, f"/api/platform/organisations/{tid}/status",
+                        json={"status": "SUSPENDED", "reason": "filter probe"}).status_code == 200
 
     everything = client.get("/api/platform/organisations", headers=H(SB_SUPER)).json()
-    suspended = client.get("/api/platform/organisations", params={"status": "SUSPENDED"}, headers=H(SB_SUPER)).json()
-    active = client.get("/api/platform/organisations", params={"status": "ACTIVE"}, headers=H(SB_SUPER)).json()
-    assert {o["tenant_id"] for o in suspended} | {o["tenant_id"] for o in active} == {o["tenant_id"] for o in everything}
-    assert tid in {o["tenant_id"] for o in suspended} and all(o["status"] == "SUSPENDED" for o in suspended)
-    assert all(o["status"] == "ACTIVE" for o in active)
+    # Every organisation is in exactly one status; self-registered ones start PENDING_REVIEW and may end REJECTED
+    # (migration 0019), so the four filters together partition the unfiltered registry.
+    by_status = {s: client.get("/api/platform/organisations", params={"status": s}, headers=H(SB_SUPER)).json()
+                 for s in ("PENDING_REVIEW", "ACTIVE", "SUSPENDED", "REJECTED")}
+    for s, rows in by_status.items():
+        assert all(o["status"] == s for o in rows), s
+    listed = [o["tenant_id"] for rows in by_status.values() for o in rows]
+    assert len(listed) == len(set(listed)) and set(listed) == {o["tenant_id"] for o in everything}
+    assert tid in {o["tenant_id"] for o in by_status["SUSPENDED"]}
     found = client.get("/api/platform/organisations", params={"q": f"PROBE {tag.upper()}"}, headers=H(SB_SUPER)).json()
     assert [o["tenant_id"] for o in found] == [tid]
     assert found[0]["entities"] and found[0]["admins"]  # the same record shape as the unfiltered list

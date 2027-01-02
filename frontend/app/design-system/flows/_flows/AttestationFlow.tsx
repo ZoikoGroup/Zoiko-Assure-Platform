@@ -71,7 +71,7 @@ function AttestationSteps() {
         </div>
         <DescriptionList items={[
           ["Determination", `${DET.id} · ${DET.title}`], ["Decision", <code key="d" className="type-code">{signed.decision}</code>],
-          ["Signed by", `${you.name} (${you.roles})`], ["Authority basis", signed.basis],
+          ["Signed by", `${you.name} (${you.rolesInText})`], ["Authority basis", signed.basis],
           ["Reason", signed.reason || "None given (optional when adopting)"], ["Signed at", fmtDate(signed.at, true)],
           ...(adopted ? [["Obligations created", OBLIGATIONS.map((o) => o.key).join(", ")] as [string, string]] : []),
         ]} />

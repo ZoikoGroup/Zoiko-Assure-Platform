@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import { Boxes, CircleOff, Database, Globe2, History, Layers, Network, Plug, RefreshCw, Server, Timer, Workflow } from "lucide-react";
+import { Archive, Boxes, CircleOff, Database, Globe2, History, Layers, Network, Plug, RefreshCw, Server, Timer, Workflow } from "lucide-react";
 import { ApiError, api, errText } from "@/lib/api";
+import { BUILD_ENV, readBuildStamp } from "@/lib/buildStamp";
 import { Button, Callout, DescriptionList, EmptyState, PLANES, PlaneBadge, Skeleton, StatusMark } from "./ds";
 import { STATUS_ICON, STATUS_TEXT, STATUS_TONE, type StatusKey } from "./ds/Status";
 import { fmtUtcSeconds } from "./platformQueue";
@@ -15,7 +16,8 @@ import { usePageTitle } from "./ui";
    One source only: the public health check GET /api/health (backend/app/routers/core.py `health`). It runs a live
    PostgreSQL query and a live Redis PING on every call and answers
      { status: "ok" | "degraded" | "unavailable", cell_id, dictionary_version,
-       components: { application: {state}, postgresql: {state, reason?}, redis: {state, required, tls?, reason?} } }
+       components: { application: {state}, postgresql: {state, reason?}, evidence_storage: {state, reason?},
+                     redis: {state, required, tls?, reason?} } }
    with HTTP 503 when the status is "unavailable". A 503 is still a health report (the API answered), so it is read
    from the error the API client raises; it is never treated as a connection failure. Everything is shown as the API
    reported it: nothing here is sample data, and nothing the endpoint does not report (uptime, history, workers,
@@ -37,7 +39,7 @@ type Dependency = { key: string; state: string; reason?: string; required?: bool
 /** `dependencies` is null when the answer has no `components` object. */
 type Report = { status: string; cellId?: string; dictionaryVersion?: string; dependencies: Dependency[] | null };
 
-const ORDER = ["application", "postgresql", "redis"];
+const ORDER = ["application", "postgresql", "evidence_storage", "redis"];
 const rank = (k: string) => (ORDER.includes(k) ? ORDER.indexOf(k) : ORDER.length);
 
 /** The health report in an API answer, or null when the answer is not one (a gateway page, an unrelated error). */
@@ -92,9 +94,12 @@ function useHealthCheck() {
       next = report ? { kind: "report", report, http503: false, ...stamp(t0) } : { kind: "bad-response", error: null, ...stamp(t0) };
     } catch (e) {
       // The API client raises on any non-2xx answer. A 503 carrying a health report is the API saying "unavailable".
+      // Status 0 is no usable answer (lib/errors.ts): an answer that is not JSON is still an answer without a report;
+      // a failed connection (or the abort above) is no answer.
       const report = e instanceof ApiError && e.status === 503 ? parseReport(e.detail) : null;
       next = report ? { kind: "report", report, http503: true, ...stamp(t0) }
-        : e instanceof ApiError ? { kind: "bad-response", httpStatus: e.status, error: e, ...stamp(t0) }
+        : e instanceof ApiError && e.status !== 0 ? { kind: "bad-response", httpStatus: e.status, error: e, ...stamp(t0) }
+        : e instanceof ApiError && e.noAnswer === "malformed" ? { kind: "bad-response", error: e, ...stamp(t0) }
         : { kind: "no-response", error: e, timedOut, ...stamp(t0) };
     } finally {
       clearTimeout(timer);
@@ -142,6 +147,7 @@ const isProblem = (d: Dependency) => ["warning", "critical"].includes(dependency
 const KNOWN: Record<string, { name: string; icon: LucideIcon; role: string }> = {
   application: { name: "API application", icon: Server, role: "The Zoiko Assure API process that answered this check." },
   postgresql: { name: "PostgreSQL database", icon: Database, role: "The authoritative record store. Checked with a live query on every health check." },
+  evidence_storage: { name: "Evidence storage", icon: Archive, role: "The keys that protect and sign evidence, and the folders it is stored in. Checked on every health check." },
   redis: { name: "Redis cache", icon: Layers, role: "A cache in front of PostgreSQL, which stays authoritative: nothing in Redis is treated as a record. Checked with a live PING when configured." },
 };
 const nameOf = (key: string) => KNOWN[key]?.name ?? key;
@@ -159,6 +165,13 @@ function explain(d: Dependency): string {
     if (d.state === "healthy") return "A live query succeeded.";
     if (d.state === "unavailable") return "A live query failed. PostgreSQL holds the platform's records, so the API reports the platform Unavailable (HTTP 503) until it can be reached again.";
     return unknown;
+  }
+  if (d.key === "evidence_storage") {
+    if (d.state === "healthy") return "Both keys can be used, and the evidence folders can be written and have room.";
+    if (d.state !== "unavailable") return unknown;
+    const why = d.reason === "KEY_UNAVAILABLE" ? "A key is missing or can't be used."
+      : d.reason === "STORAGE_FULL" ? "The evidence storage is full." : "The evidence folders can't be read or written.";
+    return `${why} New evidence can't be stored or signed until an operator fixes this; everything else keeps working.`;
   }
   if (d.key === "redis") {
     const required = d.required === true;
@@ -227,6 +240,8 @@ export function PlatformServiceHealth() {
       <div aria-busy={busy || undefined} className="space-y-6">
         {!check ? <Loading /> : check.kind === "report" ? <Result check={check} /> : <Failure check={check} busy={busy} onRetry={() => void run()} />}
       </div>
+
+      <FrontendBuild />
 
       <NotCovered />
 
@@ -414,6 +429,43 @@ function Failure({ check, busy, onRetry }: { check: Exclude<Check, Answered>; bu
       </p>
       <Button variant="secondary" size="sm" icon={RefreshCw} loading={busy} onClick={onRetry} className="mt-4">{busy ? "Checking…" : "Try again"}</Button>
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------ frontend build */
+/** The build of this web application (SA4 · FE-08): what next.config.ts recorded when `next build` ran, read and checked
+ *  by lib/buildStamp.ts. No request: it is part of the build itself. The API reports no build or version of its own,
+ *  only its cell and dictionary version (above). */
+function FrontendBuild() {
+  const headingId = useId();
+  const stamp = readBuildStamp(BUILD_ENV);
+  const notRecorded = <span className="text-fg-muted">Not recorded</span>;
+  return (
+    <section aria-labelledby={headingId} className={PANEL}>
+      <h2 id={headingId} className={H2}>Frontend build</h2>
+      <p className="mt-1 max-w-3xl type-caption text-fg-muted">
+        The build of this web application, as recorded when it was built. It says nothing about the API, which reports no build of its own.
+      </p>
+      <div className="mt-4">
+        {stamp.kind === "development" ? (
+          <p className="type-secondary text-fg-secondary">
+            Development server: this page is served by <code className="type-code">next dev</code>, which is not a build, so there is no build stamp.
+            {stamp.version && <> Package version <code className="type-code">{stamp.version}</code>.</>}
+          </p>
+        ) : stamp.kind === "unknown" ? (
+          <p className="type-secondary text-fg-secondary">This build carries no build stamp.</p>
+        ) : (
+          <DescriptionList columns={2} items={[
+            ["Built", stamp.builtAt ? <time key="t" dateTime={stamp.builtAt} className="tabular-nums">{fmtUtcSeconds(stamp.builtAt)}</time> : notRecorded],
+            ["Source commit", stamp.commit ? <code key="c" className="type-code break-all">{stamp.commit}</code>
+              : <span key="c" className="text-fg-muted">Not recorded (no git information at build time)</span>],
+            ["Uncommitted changes at build time", stamp.uncommitted === null ? notRecorded
+              : stamp.uncommitted ? "Yes: the build includes changes not in that commit" : "None"],
+            ["Package version", stamp.version ? <code key="v" className="type-code">{stamp.version}</code> : notRecorded],
+          ]} />
+        )}
+      </div>
+    </section>
   );
 }
 

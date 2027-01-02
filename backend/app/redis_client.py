@@ -188,6 +188,7 @@ class RedisManager:
         self.state = DISABLED
         self.detail: str | None = None
         self._checked_at = 0.0
+        self._probing = threading.Lock()
 
     # ---------------------------------------------------------------- lifecycle
     def start(self) -> str:
@@ -301,11 +302,25 @@ class RedisManager:
             self.state, self.detail = (HEALTHY, None) if ok else (UNAVAILABLE, "PING returned false")
         except Exception as e:  # noqa: BLE001 - any client error is an outage, reported without the URL
             self.state, self.detail = UNAVAILABLE, type(e).__name__
+        self._checked_at = time.monotonic()  # again: a server that does not answer takes seconds
         return self.state
+
+    def _current(self) -> str:
+        """`check`, by one caller at a time and during an outage at most every RECHECK_SECONDS; the others get the last
+        known state. Anybody may ask /api/health, and each PING to a server that does not answer holds one of the API's
+        few worker threads for seconds: a handful of callers would stop the API."""
+        if self.state == UNAVAILABLE and time.monotonic() - self._checked_at < self.RECHECK_SECONDS:
+            return self.state
+        if not self._probing.acquire(blocking=False):
+            return self.state
+        try:
+            return self.check()
+        finally:
+            self._probing.release()
 
     def status(self) -> dict:
         """For /api/health: state, TLS and a reason. Never the URL, host or credentials."""
-        out = {"state": self.check() if self._client is not None else self.state,
+        out = {"state": self._current() if self._client is not None else self.state,
                "required": bool(self.settings.required) if self.settings else _flag_safe("REDIS_REQUIRED")}
         if self.settings is not None:
             out["tls"] = self.settings.tls

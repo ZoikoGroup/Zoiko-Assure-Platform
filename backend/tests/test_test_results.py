@@ -47,7 +47,7 @@ def org(client):
     return True
 
 
-def _control(client, entity=E1, actor=OWNER, tenant=TA):
+def _control(client, entity=E1, actor=OWNER, tenant=TA, valid_from="2026-01-01T00:00:00Z"):
     """A fresh control implementation (one required manual test) on a new system of ``entity``; returns (ci, td)."""
     from app.db import AdminSession
     from app.models import ControlTestPolicy, Subject, TestDefinition
@@ -56,7 +56,7 @@ def _control(client, entity=E1, actor=OWNER, tenant=TA):
         db.add(Subject(subject_id=sid, tenant_id=tenant, entity_id=entity, subject_type="AI_ASSET", display_name=sid))
         db.commit()
     r = client.post("/api/controls", headers=H(actor), json={
-        "control_key": KEY, "subject_id": sid, "method": "probe", "valid_from": "2026-01-01T00:00:00Z",
+        "control_key": KEY, "subject_id": sid, "method": "probe", "valid_from": valid_from,
         "automation_requirement": "NONE", "tests": [{"name": "access review test", "source_class": "MANUAL"}]})
     assert r.status_code == 200, r.text
     ci = r.json()["control_implementation_id"]
@@ -71,10 +71,10 @@ def target(client, org):
     return _control(client)
 
 
-def _evidence(client, entity=E1, actor=OWNER, validity_days=120):
+def _evidence(client, entity=E1, actor=OWNER, validity_days=120, coverage_to="2026-11-01T00:00:00Z"):
     r = client.post("/api/evidence/upload", headers=H(actor), files={"file": ("e.txt", secrets.token_bytes(16), "text/plain")},
                     data={"entity_id": entity, "title": "Test evidence", "coverage_from": "2026-09-01T00:00:00Z",
-                          "coverage_to": "2026-11-01T00:00:00Z", "validity_days": str(validity_days)})
+                          "coverage_to": coverage_to, "validity_days": str(validity_days)})
     assert r.status_code == 200, r.text
     return r.json()["evidence_id"]
 
@@ -309,6 +309,28 @@ def test_only_an_evidenced_pass_can_prove_a_control(client, org):
     assert _evaluate(client, ci)["state"] == "FAILING"  # decisive failure wins
 
 
+@pytest.mark.parametrize("ahead, accepted", [
+    ({"window_to": 3600}, False), ({"occurred_at": 3600}, False), ({"window_to": 30 * 86400}, False),
+    ({}, True), ({"window_to": 60}, True), ({"occurred_at": 60}, True)])  # a clock a minute ahead is not a claim
+def test_a_result_covers_only_what_has_already_happened(client, org, ahead, accepted):
+    """TIM §08: evaluation_window is the "Period the test result assesses". A PASS for next month used to be stored, and
+    next month's control was then OPERATING."""
+    from datetime import datetime, timedelta, timezone
+    from app.models import TestRun
+    ci, td = _control(client)
+    now = datetime.now(timezone.utc)
+    body = {**_body(td, "PASS", evidence_ids=[_evidence(client)]), "window_from": (now - timedelta(days=30)).isoformat(),
+            "window_to": (now - timedelta(hours=1)).isoformat(), "occurred_at": (now - timedelta(hours=1)).isoformat(),
+            **{field: (now + timedelta(seconds=s)).isoformat() for field, s in ahead.items()}}
+    r = _post(client, body)
+    assert _count(TestRun, test_definition_id=td) == int(accepted)
+    if accepted:
+        assert r.status_code == 200, r.text
+    else:
+        assert r.status_code == 422 and "TEST_RUN_IN_FUTURE" in r.text and next(iter(ahead)) in r.text
+        assert _evaluate(client, ci)["state"] == "NOT_EVALUATED"
+
+
 def test_conflicting_or_stale_evidence_never_proves_a_control(client, org):
     ci, td = _control(client)
     e1, e2 = _evidence(client), _evidence(client)
@@ -317,9 +339,11 @@ def test_conflicting_or_stale_evidence_never_proves_a_control(client, org):
     _post(client, _body(td, "PASS", evidence_ids=[e1]))
     assert _evaluate(client, ci)["state"] == "REQUIRES_REVIEW"
     ci2, td2 = _control(client)
-    stale = _evidence(client, validity_days=1)  # expires long before the window below starts
-    _post(client, _body(td2, "PASS", "2027-06-01", "2027-07-01", evidence_ids=[stale]))
-    ev = _evaluate(client, ci2, "2027-06-01", "2027-07-01")
+    # covers September and expires on 2 October, before the window below starts. (The window used to lie in 2027; a result
+    # for a period that has not happened is refused now, TIM §08.)
+    stale = _evidence(client, validity_days=1, coverage_to="2026-10-01T00:00:00Z")
+    assert _post(client, _body(td2, "PASS", "2026-10-05", "2026-11-05", evidence_ids=[stale])).status_code == 200
+    ev = _evaluate(client, ci2, "2026-10-05", "2026-11-05")
     assert ev["state"] == "NOT_EVALUATED" and "STALE_EVIDENCE" in ev["reason_codes"]
 
 
@@ -389,6 +413,122 @@ def test_a_failure_mid_write_leaves_nothing_and_the_key_reusable(client, org, mo
     assert _count(TestRun, test_definition_id=td) == 0 and _count(IdempotencyRecord, idempotency_key=key) == 0
     assert _post(client, _body(td), key=key).status_code == 200
     assert _count(TestRun, test_definition_id=td) == 1
+
+
+# ------------------------------------------------------------------------------------------------ newly created controls
+# RW-11 ("Record result" missing on new controls). The control page draws its "Record result" rows from the window
+# preview, and the preview of a control whose valid period does not yet cover the window is NOT_EVALUATED /
+# CONTROL_NOT_IMPLEMENTED with no tests (engines/assurance.py evaluate_control). The backend still lists the control's
+# own test definitions (ZA-STA-001 §21 WF-STA-02 "Test table: Required/optional tests") and records results for them
+# with the usual checks. These tests keep that so for a control created now, and for one created before the window.
+def _iso(dt) -> str:
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _new_control(client, **kw):
+    """A control implementation valid from two hours ago: no control-page window (days >= 1) is inside its valid period
+    yet. Returns (ci, td, now)."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    ci, td = _control(client, valid_from=_iso(now - timedelta(hours=2)), **kw)
+    return ci, td, now
+
+
+def _recent_body(td, now, result="PASS", **extra):
+    """A result for the last hour, inside the new control's valid period."""
+    from datetime import timedelta
+    return {"test_definition_id": td, "occurred_at": _iso(now - timedelta(minutes=30)),
+            "window_from": _iso(now - timedelta(hours=1)), "window_to": _iso(now - timedelta(minutes=1)),
+            "result": result, "source_system": "probe", **extra}
+
+
+def _current_evidence(client, entity=E1):
+    """Evidence of ``entity`` whose coverage includes now."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    r = client.post("/api/evidence/upload", headers=H(OWNER), files={"file": ("e.txt", secrets.token_bytes(16), "text/plain")},
+                    data={"entity_id": entity, "title": "Current evidence", "coverage_from": _iso(now - timedelta(days=1)),
+                          "coverage_to": _iso(now + timedelta(days=1)), "validity_days": "120"})
+    assert r.status_code == 200, r.text
+    return r.json()["evidence_id"]
+
+
+def test_a_new_controls_tests_are_listed_although_its_window_preview_has_none(client, org):
+    ci, td, _ = _new_control(client)
+    for days in (1, 30):  # 30 is the control page's default window
+        r = client.get(f"/api/controls/{ci}?days={days}", headers=H(OWNER))
+        assert r.status_code == 200, r.text
+        d = r.json()
+        preview = d["evaluation_preview"]  # the condition RW-11 reported: no rows to draw "Record result" from
+        assert (preview["state"], preview["reason_codes"], preview["tests"]) == ("NOT_EVALUATED", ["CONTROL_NOT_IMPLEMENTED"], [])
+        [t] = d["tests"]  # the control's own test definitions are listed regardless
+        assert (t["test_definition_id"], t["name"], t["source_class"], t["required"], t["runs"]) == (
+            td, "access review test", "MANUAL", True, [])
+
+
+def test_a_result_is_recorded_for_a_new_control_with_provenance_audit_and_outbox(client, org):
+    from app.db import AdminSession
+    from app.models import AuditEvent, OutboxEvent
+    ci, td, now = _new_control(client)
+    e = _evidence(client)
+    before = _writes()
+    r = _post(client, _recent_body(td, now, evidence_ids=[e]))
+    assert r.status_code == 200, r.text
+    run = r.json()
+    assert (run["test_definition_id"], run["result"], run["source_system"], run["tenant_id"], run["evidence_ids"]) == (
+        td, "PASS", "probe", TA, [e])
+    after = _writes()
+    assert (after["runs"], after["audit"], after["outbox"]) == (before["runs"] + 1, before["audit"] + 1, before["outbox"] + 1)
+    assert after["record_seq"] > before["record_seq"]
+    with AdminSession() as db:
+        [a] = db.execute(select(AuditEvent).where(AuditEvent.action == "test_run.record",
+                                                  AuditEvent.object_id == run["test_run_id"])).scalars().all()
+        assert (a.tenant_id, a.actor_id) == (TA, OWNER) and ci in a.reason and td in a.reason
+        [o] = db.execute(select(OutboxEvent).where(OutboxEvent.aggregate_id == run["test_run_id"])).scalars().all()
+        assert (o.event_type, o.tenant_id, o.record_seq) == ("test.run_recorded", TA, run["record_seq"])
+    runs = client.get(f"/api/controls/{ci}", headers=H(OWNER)).json()["tests"][0]["runs"]
+    assert [(x["test_run_id"], x["evidence_ids"]) for x in runs] == [(run["test_run_id"], [e])]
+
+
+def test_recording_for_a_new_control_keeps_its_authority_and_scope_checks(client, org):
+    ci, td, now = _new_control(client)
+    other_entity = _evidence(client, entity=E2)
+    before = _writes()
+    assert client.post("/api/test-runs", json=_recent_body(td, now)).status_code == 401
+    for actor in ("actor-ext-auditor", "actor-audit", CCO):  # read-only or no submit_evidence permission
+        assert _post(client, _recent_body(td, now), actor=actor).status_code == 403, actor
+    r = _post(client, _recent_body(td, now), actor=B_OWNER)  # another organisation: not found, nothing revealed
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "TEST_DEFINITION_NOT_FOUND", r.text
+    r = _post(client, _recent_body(td, now, evidence_ids=[other_entity]))  # TEN §14: no cross-entity proof
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "EVIDENCE_SCOPE_MISMATCH", r.text
+    after = _writes()
+    assert (after["runs"], after["audit"], after["outbox"]) == (before["runs"], before["audit"], before["outbox"])
+    assert client.get(f"/api/controls/{ci}", headers=H(B_OWNER)).status_code == 404
+    assert client.get(f"/api/controls/{ci}", headers=H(CCO)).status_code == 200  # may read, may not record
+
+
+def test_a_new_controls_result_is_evaluated_once_the_window_is_inside_its_valid_period(client, org):
+    from app.db import AdminSession
+    from app.models import ControlEvaluation
+    ci, td, now = _new_control(client)
+    body = _recent_body(td, now, evidence_ids=[_current_evidence(client)])
+    run = _post(client, body).json()
+    r = client.post(f"/api/controls/{ci}/evaluate", headers=H(OWNER),
+                    json={"window_from": body["window_from"], "window_to": body["window_to"]})
+    assert r.status_code == 200, r.text
+    ev = r.json()
+    assert (ev["state"], "CONTROL_NOT_IMPLEMENTED" in ev["reason_codes"]) == ("OPERATING", False), ev  # evidenced PASS
+    assert [t["test_definition_id"] for t in ev["tests"]] == [td]
+    with AdminSession() as db:
+        assert db.get(ControlEvaluation, ev["evaluation_id"]).inputs["deps"]["runs"] == [run["test_run_id"]]
+
+
+def test_a_control_valid_before_the_window_still_lists_its_tests_in_the_window_preview(client, org):
+    ci, td = _control(client)  # valid from 2026-01-01: the default 30-day window is inside its valid period
+    d = client.get(f"/api/controls/{ci}", headers=H(OWNER)).json()
+    assert "CONTROL_NOT_IMPLEMENTED" not in d["evaluation_preview"]["reason_codes"]
+    assert [t["test_definition_id"] for t in d["evaluation_preview"]["tests"]] == [td]
+    assert [t["test_definition_id"] for t in d["tests"]] == [td]
 
 
 @pytest.fixture(scope="module")

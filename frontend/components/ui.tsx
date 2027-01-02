@@ -1,19 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   ButtonHTMLAttributes, DependencyList, HTMLAttributes, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject, SelectHTMLAttributes,
 } from "react";
 import type { LucideIcon } from "lucide-react";
 import {
-  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Building2, CheckCircle2, ChevronRight, CircleDashed, Flag, HelpCircle, Inbox, Info, Loader2,
-  Lock, MinusCircle, Search, ShieldAlert, X, XCircle,
+  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Building2, CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, Flag, HelpCircle, Inbox, Info, Loader2,
+  Lock, MinusCircle, RefreshCw, Search, ShieldAlert, X, XCircle,
 } from "lucide-react";
 import { useAuth } from "@/lib/actor";
 import { ApiError, errText } from "@/lib/api";
-import { short } from "@/lib/format";
-import { heldByText, permissionText, rolesText } from "@/lib/roles";
+import { codeLabel, isDictionaryReason, reasonLabel, reasonTitle } from "@/lib/codes";
+import { fmtDate, short } from "@/lib/format";
+import { heldByText, permissionText, roleLabels, rolesShown, rolesSubject } from "@/lib/roles";
+import type { TabCount } from "@/lib/tabCounts";
+import { summaryText } from "@/lib/pagedList";
+import type { PagerView } from "@/lib/usePagedList";
 
 /* ================================================================ controlled status
    State semantics are conveyed by icon + text + colour — never colour alone (ZA-GLS-001 §11). */
@@ -64,25 +68,132 @@ export function toneIcon(code?: string | null, tone?: Tone) {
   return { Icon: t.icon, iconCls: t.iconCls };
 }
 
-export function StatusPill({ code, tone, label, title }: { code?: string | null; tone?: Tone; label?: string; title?: string }) {
+/** A value with a short explanation of what it means (frontend UX audit, round 6), for a pill or a reason whose meaning
+ *  a mouse tooltip alone would hide. The value is a button, so the explanation is reachable without a mouse: it is the
+ *  button's accessible description, and it shows in a bubble on hover, on keyboard focus, and when the value is pressed
+ *  (click, tap, Enter or Space), which keeps it open until it is pressed again. Escape, moving focus away or pressing
+ *  elsewhere hides it; the pointer can move onto it, since it sits inside the button. Pressing runs nothing and is not
+ *  stopped, so a selectable table row around it still selects. The bubble is fixed to the viewport, so a table's scroll
+ *  container cannot clip it, and follows the value when the page scrolls. Display only. */
+function Explained({ explain, className, attrs, children }:
+  { explain: string; className: string; attrs?: Record<`data-${string}`, string | undefined>; children: ReactNode }) {
+  const [open, setOpen] = useState<"" | "hover" | "focus" | "pinned">("");
+  const [pos, setPos] = useState<{ top: number; left?: number; right?: number; above: boolean } | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const tipId = useId();
+  // Below the value, or above it near the bottom edge; aligned to its right edge where its left edge would run past
+  // the viewport (scrollbar excluded). False when the value is out of view, so the bubble closes instead of floating.
+  const place = useCallback(() => {
+    const r = btn.current?.getBoundingClientRect();
+    if (!r || r.bottom < 0 || r.top > window.innerHeight) return false;
+    const above = r.bottom + 96 > window.innerHeight;
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const top = above ? r.top - 6 : r.bottom + 6;
+    setPos(r.left + 320 > vw - 8 ? { top, right: Math.max(8, vw - r.right), above } : { top, left: Math.max(8, r.left), above });
+    return true;
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    const follow = () => { if (!place()) setOpen(""); };
+    const outside = (e: PointerEvent) => { if (!btn.current?.contains(e.target as Node)) setOpen(""); };
+    window.addEventListener("scroll", follow, true);
+    window.addEventListener("resize", follow);
+    document.addEventListener("pointerdown", outside, true);
+    return () => {
+      window.removeEventListener("scroll", follow, true);
+      window.removeEventListener("resize", follow);
+      document.removeEventListener("pointerdown", outside, true);
+    };
+  }, [open, place]);
+  const show = (how: "hover" | "focus" | "pinned") => { if (place()) setOpen(how); };
+  // Keyboard focus shows it; focus that comes with a click or tap does not, as the press itself decides then.
+  const keyboardFocus = (el: HTMLElement) => { try { return el.matches(":focus-visible"); } catch { return true; } };
+  return (
+    <button ref={btn} type="button" {...attrs} aria-describedby={tipId} className={className}
+      onClick={() => { if (open === "pinned") setOpen(""); else show("pinned"); }}
+      onMouseEnter={() => { if (!open) show("hover"); }} onMouseLeave={() => { if (open === "hover") setOpen(""); }}
+      onFocus={(e) => { if (!open && keyboardFocus(e.currentTarget)) show("focus"); }}
+      onBlur={() => setOpen("")}
+      // Escape closes only the bubble when it is open: a dialog around it (which listens on the document, where React
+      // listens too) stays open until the next Escape.
+      onKeyDown={(e) => { if (e.key === "Escape" && open) { e.stopPropagation(); e.nativeEvent.stopImmediatePropagation(); setOpen(""); } }}>
+      {children}
+      <span id={tipId} hidden>{explain}</span>
+      {open && pos && (
+        <span aria-hidden className="za-fade-in fixed z-[75] w-max max-w-[min(320px,calc(100vw-16px))] cursor-default whitespace-normal rounded-md bg-slate-900 px-2.5 py-1.5 text-left font-sans text-[12px] font-medium normal-case leading-4 tracking-normal text-white no-underline shadow-md"
+          style={{ top: pos.top, left: pos.left, right: pos.right, transform: pos.above ? "translateY(-100%)" : undefined }}>
+          {explain}
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** A recognised code reads as words (lib/codes.ts codeLabel: "NOT_EVALUATED" → "Not evaluated"), with the recorded code
+ *  in its tooltip so it can still be matched to policies and audit records. An unrecognised code is shown exactly as
+ *  received and marked, since this interface has no meaning for it. `label` replaces the words. `explain` says what the
+ *  shown value means where its words and colour alone could mislead: the pill then explains itself on hover, keyboard
+ *  focus and press (Explained) in place of the mouse-only tooltip. */
+export function StatusPill({ code, tone, label, title, explain }: { code?: string | null; tone?: Tone; label?: string; title?: string; explain?: string }) {
   const resolved = tone ?? toneOf(code);
   const t = TONE[resolved];
   const Icon = t.icon;
   const unknown = resolved === "unknown";
-  return (
-    <span title={title ?? (unknown ? `Unrecognised code “${code}”: shown as received, because this version of the interface has no meaning for it.` : code ?? "")}
-      className={`inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-semibold leading-4 tracking-[0.02em] ring-1 ring-inset ${t.cls}`}>
+  const text = label ?? (code ? (unknown ? code : codeLabel(code)) : "—");
+  const cls = `inline-flex h-5 items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-semibold leading-4 tracking-[0.01em] ring-1 ring-inset ${t.cls}`;
+  const body = (
+    <>
       <Icon size={12} aria-hidden className={`shrink-0 ${t.iconCls}`} />
-      <span>{label ?? code ?? "—"}</span>
+      <span>{text}</span>
       {unknown && <span className="sr-only"> (unrecognised code)</span>}
+    </>
+  );
+  if (explain) return <Explained explain={explain} attrs={{ "data-code": code ?? undefined }} className={`${cls} cursor-help`}>{body}</Explained>;
+  return (
+    <span data-code={code ?? undefined}
+      title={title ?? (unknown ? `Unrecognised code “${code}”: shown as received, because this version of the interface has no meaning for it.` : code && code !== text ? `Recorded as ${code}` : code ?? "")}
+      className={cls}>
+      {body}
     </span>
   );
 }
 /** Back-compatible name used across pages. */
 export const Badge = StatusPill;
 
+/** Recorded reason codes as a list, for a table cell or a sentence: each in words where the backend dictionary defines
+ *  it (lib/codes.ts reasonLabel), with the recorded code as its explanation, shown on hover, keyboard focus and press
+ *  (Explained); the dotted underline marks that it has one. A code outside the dictionary is shown exactly as recorded,
+ *  in code type, and never given a label. `empty` stands in when there are none. */
+export function ReasonList({ codes, empty = "—" }: { codes?: readonly (string | null | undefined)[] | null; empty?: ReactNode }) {
+  const list = (codes ?? []).filter((c): c is string => typeof c === "string" && c !== "");
+  if (!list.length) return <>{empty}</>;
+  return (
+    <>
+      {list.map((c, i) => (
+        <Fragment key={`${i}:${c}`}>
+          {i > 0 && " "}
+          {/* Each reason keeps its words and the comma after it on one line: a button is an inline block, so a line
+              could otherwise start with the comma in a narrow table cell. */}
+          <span className="whitespace-nowrap">
+            <Explained explain={reasonTitle(c)} attrs={{ "data-reason": c }} className={`${isDictionaryReason(c) ? "" : "mono "}${REASON_TRIGGER}`}>{reasonLabel(c)}</Explained>{i < list.length - 1 && ","}
+          </span>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+const REASON_TRIGGER = "cursor-help text-left underline decoration-dotted decoration-1 underline-offset-2";
+
+/** One recorded reason code as a pill, worded and explained as ReasonList words it. `code` sets the pill's tone. */
+export function ReasonBadge({ reason, code = "WARN" }: { reason: string; code?: string }) {
+  return <StatusPill code={code} label={reasonLabel(reason)} explain={reasonTitle(reason)} />;
+}
+
+/** `state`: an exception's effective state (the backend's `effective_state`: EXPIRED once its approved interval has ended), or
+ *  the state a frozen snapshot recorded for it, with `until`, the end of that interval: "ended" once it has passed. */
 export function ExceptionBadge({ state, until }: { state: string; until?: string }) {
-  return <StatusPill tone="exception" label={`EXCEPTION ${state}${until ? " · until " + until.slice(0, 10) : ""}`} />;
+  const end = until && ` · ${new Date(until).getTime() <= Date.now() ? "ended" : "until"} ${until.slice(0, 10)}`;
+  return <StatusPill tone="exception" title={`Exception ${state}`} label={`Exception ${codeLabel(state).toLowerCase()}${end || ""}`} />;
 }
 
 /* Content coverage mode (ZA-GLS-001 coverage_mode; meanings from the backend dictionary). Binding applicability needs
@@ -199,7 +310,7 @@ export function EntitySelector({ entities, value, onChange, allLabel = "All lega
 }
 
 /** Half-open period [from, to): the end date is exclusive, matching the assurance period model. */
-export function PeriodSelector({ from, to, onChange, fromLabel = "Period from", toLabel = "Period to (exclusive)", required = false }:
+export function PeriodSelector({ from, to, onChange, fromLabel = "Period from", toLabel = "Period to (day not included)", required = false }:
   { from: string; to: string; onChange: (from: string, to: string) => void; fromLabel?: string; toLabel?: string; required?: boolean }) {
   const id = useId();
   const invalid = !!from && !!to && to <= from;
@@ -216,17 +327,19 @@ export function PeriodSelector({ from, to, onChange, fromLabel = "Period from", 
 }
 
 /* ================================================================ layout primitives */
-export function Card({ title, actions, children, className = "", subtitle, footer, bodyClassName = "p-4" }:
-  { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; subtitle?: ReactNode; footer?: ReactNode; bodyClassName?: string }) {
+export function Card({ title, actions, toolbar, children, className = "", subtitle, footer, bodyClassName = "p-4" }:
+  { title?: ReactNode; actions?: ReactNode; toolbar?: ReactNode; children: ReactNode; className?: string; subtitle?: ReactNode; footer?: ReactNode; bodyClassName?: string }) {
   // The default body is marked so that a table it holds can run from edge to edge of the card (app/globals.css).
+  // `toolbar`: a list's search, filters and refresh (ListCard), on a row of their own across the card on phones.
   return (
     <section className={`card ${className}`}>
-      {(title || actions) && (
+      {(title || actions || toolbar) && (
         <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-200 px-4 py-3.5">
           <div className="min-w-0">
             {title && <h2 className="text-[14px] font-semibold leading-5 text-slate-900">{title}</h2>}
             {subtitle && <p className="mt-0.5 text-[13px] leading-5 text-slate-500">{subtitle}</p>}
           </div>
+          {toolbar && <div className="flex w-full flex-wrap items-center gap-2 text-[13px] sm:w-auto">{toolbar}</div>}
           {actions && <div className="flex flex-wrap items-center gap-2 text-[13px]">{actions}</div>}
         </header>
       )}
@@ -234,6 +347,145 @@ export function Card({ title, actions, children, className = "", subtitle, foote
       {footer && <footer className="border-t border-slate-200 px-4 py-2.5 text-[12px] leading-5 text-slate-500">{footer}</footer>}
     </section>
   );
+}
+
+/* ================================================================ list screens
+   The organisation workspace's list screens share one layout (frontend UX audit, T9), from the top:
+     1-3  PageHeader: the title, a one-line description and the screen's primary action (the longer help one click away).
+     4    Tabs: a consolidated page's (components/WorkspaceHub.tsx) or the screen's own (Tabs).
+          The role chip (PermissionNote), errors and notices come next, then the ListCard:
+     5-7  its header: the title with the record count, then the toolbar: search, filters, and Refresh with the time the
+          list was retrieved;
+     8    the list itself (Table or DataTable, with their loading, empty and error states).
+   A screen whose work has another shape (a record, a form, a feed, a server-side search) keeps it. Each part is
+   presentation only: the reads, their deduplication and the permission checks are the screen's own, as before. */
+
+/** A list's title with its record count: "Controls · 3", or "Controls · 2 of 3" while a search or filter hides some.
+ *  The count is left out until the list has loaded, so a list still loading is never shown as empty. */
+export function ListTitle({ label, shown, total }: { label: ReactNode; shown?: number; total?: number }) {
+  if (total === undefined) return <span>{label}</span>;
+  const count = shown !== undefined && shown !== total ? `${shown} of ${total}` : `${total}`;
+  return <span>{label}<span className="font-normal text-slate-500"><span aria-hidden="true"> · </span><span className="sr-only">, </span>{count}</span></span>;
+}
+
+/** The search box of a list's toolbar: across the card on phones, a fixed width beside the filters from `sm`. */
+export function ToolbarSearch({ label, className = "", ...rest }: Omit<InputHTMLAttributes<HTMLInputElement>, "aria-label"> & { label: string }) {
+  return <SearchInput aria-label={label} className={`w-full sm:w-56 ${className}`} inputClassName="py-1 text-xs" {...rest} />;
+}
+
+/** A filter of a list's toolbar: a native select (every option reachable by keyboard and screen reader), across the card
+ *  on phones and `className`'s width from `sm` (default 12rem). */
+export function ToolbarSelect({ label, className = "sm:w-48", children, ...rest }:
+  Omit<SelectHTMLAttributes<HTMLSelectElement>, "aria-label"> & { label: string }) {
+  return <select aria-label={label} className={`input w-full py-1 text-xs ${className}`} {...rest}>{children}</select>;
+}
+
+/** Reads a list again. Busy while a read is in flight (a second press is ignored rather than queued). */
+export function RefreshButton({ loading, onRefresh }: { loading: boolean; onRefresh: () => void }) {
+  return (
+    <button type="button" className="btn-ghost" aria-busy={loading || undefined} onClick={() => { if (!loading) onRefresh(); }}>
+      <RefreshCw size={14} aria-hidden className={loading ? "motion-safe:animate-spin" : ""} />Refresh
+    </button>
+  );
+}
+
+/** "22 Dec, 10:42 UTC": a retrieval time short enough for a toolbar (UTC, as the app shows every time). */
+const retrievedText = (iso: string) =>
+  `${new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" })} UTC`;
+
+/** Refresh, with the time this browser last retrieved the list. The lists carry no as-of time of their own, so the time
+ *  claimed is only when the answer arrived here. */
+export function ListRefresh({ loading, onRefresh, at }: { loading: boolean; onRefresh: () => void; at: string | null }) {
+  return (
+    <div className="flex items-center gap-2 max-sm:w-full max-sm:justify-between">
+      {at && (
+        <span data-za="retrieved-at" className="whitespace-nowrap text-[12px] leading-4 text-slate-500" title={`Retrieved from the server at ${fmtDate(at, true)}. Refresh reads it again.`}>
+          Retrieved <time dateTime={at}>{retrievedText(at)}</time>
+        </span>
+      )}
+      <RefreshButton loading={loading} onRefresh={onRefresh} />
+    </div>
+  );
+}
+
+type ReadStatus = { loading: boolean; error?: unknown; data?: unknown };
+
+/** When this browser last finished reading `reads` successfully (an ISO time): set each time they have all settled with
+ *  data and no error, so on the first load and after each refresh. A refresh that fails keeps the earlier time, so it
+ *  always names the last good read; a local update (useApi setData) is not a read and leaves it alone. */
+export function useRetrievedAt(...reads: ReadStatus[]): string | null {
+  const [at, setAt] = useState<string | null>(null);
+  const settled = reads.every((r) => !r.loading);
+  const ok = reads.every((r) => !r.error && r.data != null);
+  useEffect(() => { if (settled && ok) setAt(new Date().toISOString()); }, [settled, ok]);
+  return at;
+}
+
+/** A list screen's card (items 5 to 8 above): the title with its count, the toolbar (`toolbar`: search and filters; then
+ *  `refresh`), and the list. The card's default body lets a Table or DataTable run from edge to edge with rounded
+ *  corners (app/globals.css [data-card-body]), while anything else in it keeps the card's padding. */
+export function ListCard({ title, subtitle, shown, total, toolbar, refresh, footer, children }: {
+  title: ReactNode; subtitle?: ReactNode; shown?: number; total?: number; toolbar?: ReactNode;
+  refresh?: { loading: boolean; onRefresh: () => void; at: string | null }; footer?: ReactNode; children: ReactNode;
+}) {
+  return (
+    <Card footer={footer} subtitle={subtitle} title={<ListTitle label={title} shown={shown} total={total} />}
+      toolbar={toolbar || refresh ? <>{toolbar}{refresh && <ListRefresh {...refresh} />}</> : undefined}>
+      {children}
+    </Card>
+  );
+}
+
+/* ================================================================ server-paged lists (T3)
+   A list read one page at a time (lib/usePagedList.ts) has a pager in its card's footer: Previous and Next, and where the
+   rows shown sit in the whole list. The server counts the list's total under the same filters as the rows, so no list
+   is downloaded whole to number its pages. Pages are walked in order (each cursor leads to the next page only). */
+
+/** Previous and next pages of a server-paged list, with "Page 2 of 5 · Showing 26–50 of 112" (a polite status, so the
+ *  page reached is announced). The buttons stay focusable while a page loads and at either end (aria-disabled, not
+ *  disabled), so keyboard focus is never lost from under the person; a press then does nothing. When the new page arrives
+ *  with the top of the list scrolled out of view, the list is brought back into view below the shell's header.
+ *  `notice`: why the list started again from the first page (an expired place in it), said beside the pager. */
+export function ListPager({ pager, label, notice }: { pager: PagerView; label: string; notice?: string | null }) {
+  const nav = useRef<HTMLDivElement>(null);
+  const moved = useRef(false);
+  const page = pager.summary?.page;
+  useEffect(() => {
+    if (!moved.current || pager.busy) return;
+    moved.current = false;
+    const list = nav.current?.closest<HTMLElement>("[data-za-paged], section");
+    if (!list || list.getBoundingClientRect().top >= 64) return;
+    list.style.scrollMarginTop = "80px";  // below the sticky header (h-16) of the organisation shell
+    list.scrollIntoView({ block: "start", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }, [pager.busy, page]);
+  const go = (step: () => void, allowed: boolean) => () => { if (allowed) { moved.current = true; step(); } };
+  const button = "btn-ghost aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:border-slate-300 aria-disabled:hover:bg-white";
+  return (
+    <div ref={nav} className="space-y-2">
+      {notice && <Notice>{notice}</Notice>}
+      {pager.visible && (
+        <nav aria-label={`${label} pages`} className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-[12px] leading-5 tabular-nums text-slate-500">
+            {pager.busy ? `Loading page ${pager.loadingPage}…` : pager.summary ? summaryText(pager.summary) : `Page ${pager.loadingPage} could not be read`}
+          </p>
+          <div className="flex items-center gap-2">
+            <button type="button" className={button} aria-disabled={!pager.canPrevious || undefined} onClick={go(pager.previous, pager.canPrevious)}>
+              <ChevronLeft size={14} aria-hidden />Previous<span className="sr-only"> page</span>
+            </button>
+            <button type="button" className={button} aria-disabled={!pager.canNext || undefined} onClick={go(pager.next, pager.canNext)}>
+              Next<span className="sr-only"> page</span><ChevronRight size={14} aria-hidden />
+            </button>
+          </div>
+        </nav>
+      )}
+    </div>
+  );
+}
+
+/** A paged list's card footer (Card or ListCard `footer`): its pager, and the notice when it started again from the first
+ *  page. Nothing while the list has one page and nothing to say, so a short list keeps its card as it was. */
+export function pagerFooter(list: { pager: PagerView; notice: string | null }, label: string): ReactNode | undefined {
+  return list.pager.visible || list.notice ? <ListPager pager={list.pager} label={label} notice={list.notice} /> : undefined;
 }
 
 /* Summary figures shown together sit in one strip divided by hairlines (MetricGroup) instead of a row of separate cards.
@@ -360,8 +612,13 @@ export function PageHeader({ title, subtitle, actions, spec, kicker, help, docum
   );
 }
 
-/** "About this page": contextual explanation kept one click away instead of in front of the working area. */
+/** "About this page": contextual explanation kept one click away instead of in front of the working area. The internal
+ *  specification reference is shown to Zoiko staff only (no organisation): customers read the explanation, not our
+ *  document numbers. */
 export function PageHelp({ children, spec, label = "About this page" }: { children?: ReactNode; spec?: string; label?: string }) {
+  const { me } = useAuth();
+  const showSpec = !!spec && !!me && !me.tenant_id;
+  if (!children && !showSpec) return null;
   return (
     <details className="group mt-2 max-w-3xl text-[13px]">
       <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded text-[13px] font-medium text-navy-700 transition-colors hover:text-navy-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400 [&::-webkit-details-marker]:hidden">
@@ -370,7 +627,7 @@ export function PageHelp({ children, spec, label = "About this page" }: { childr
       </summary>
       <div className="za-pop-in mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-white px-4 py-3 leading-5 text-slate-600 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         {children}
-        {spec && <p className="text-[11px] text-slate-500">Specification: <span className="mono">{spec}</span></p>}
+        {showSpec && <p className="text-[11px] text-slate-500">Specification: <span className="mono">{spec}</span></p>}
       </div>
     </details>
   );
@@ -401,7 +658,29 @@ export const TAB_CLASS = (on: boolean, overlap = true) =>
   `${overlap ? "-mb-px " : ""}inline-flex h-10 items-center whitespace-nowrap border-b-2 text-[14px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-navy-400 ${
     on ? "border-navy-700 text-navy-800" : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-800"}`;
 
-export function Tabs({ id, tabs, value, onChange }: { id?: string; tabs: string[]; value: string; onChange: (t: string) => void }) {
+/** A tab's count (T2 tab counts, lib/tabCounts.ts): a small pill after the tab's name, and its meaning in the tab's
+ *  accessible name ("Exceptions, 2 awaiting approval"). Nothing while the count is unknown or zero. `tone` "secondary": a
+ *  second count kept apart from the first (People's open invitations), with its words visible. */
+export function TabCountPill({ count, on, tone = "primary" }: { count?: TabCount; on?: boolean; tone?: "primary" | "secondary" }) {
+  if (!count || count.n <= 0) return null;
+  const look = tone === "secondary" ? "border border-slate-300 text-slate-600"
+    : on ? "bg-navy-50 text-navy-700" : "bg-slate-100 text-slate-600";
+  return (
+    <>
+      <span aria-hidden="true" title={count.text}
+        className={`ml-1.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none ${look}`}>
+        {tone === "secondary" ? count.text : count.n}
+      </span>
+      <span className="sr-only">, {count.text}</span>
+    </>
+  );
+}
+
+/** `counts`: each tab's count by its name (TabCountPill); a tab without one shows none. `secondaryCounts`: a second count
+ *  shown apart, after the first (People's open invitations). */
+export function Tabs({ id, tabs, value, onChange, counts, secondaryCounts }:
+  { id?: string; tabs: string[]; value: string; onChange: (t: string) => void; counts?: Record<string, TabCount | undefined>;
+    secondaryCounts?: Record<string, TabCount | undefined> }) {
   const { refs, onKeyDown } = useRovingTabs(tabs, onChange);
   return (
     <div role="tablist" className="mb-5 flex flex-wrap gap-x-6 border-b border-slate-200">
@@ -411,7 +690,7 @@ export function Tabs({ id, tabs, value, onChange }: { id?: string; tabs: string[
           onClick={() => onChange(t)}
           onKeyDown={onKeyDown(i)}
           className={TAB_CLASS(value === t)}>
-          {t}
+          {t}<TabCountPill count={counts?.[t]} on={value === t} /><TabCountPill count={secondaryCounts?.[t]} tone="secondary" />
         </button>
       ))}
     </div>
@@ -440,14 +719,23 @@ export function TabPanel({ id, value, children }: { id: string; value: string; c
 }
 
 /* ================================================================ tables */
+/** A column header: its text, or its text and classes (a column shown only from some width, `hidden sm:table-cell`, whose
+ *  cells carry the same classes). */
+export type TableHead = string | { label: string; className?: string };
+
 /** `loading` shows placeholder rows until the first response arrives, so a list that is still loading is never shown
- *  as an empty one ("Nothing here yet") or as a bare header. */
-export function Table({ head, children, empty, loading, emptyTitle = "Nothing here yet", emptyDescription, emptyAction }:
-  { head: string[]; children: ReactNode; empty?: boolean; loading?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
+ *  as an empty one or as a bare header. Pass an `emptyTitle` that names the records ("No exceptions recorded").
+ *  `busy`: the rows shown belong to a page being replaced (a server-paged list moving to another page, T3); they stay,
+ *  dimmed and marked busy, until the new page arrives. */
+export function Table({ head, children, empty, loading, busy, emptyTitle = "No records to show", emptyDescription, emptyAction }:
+  { head: TableHead[]; children: ReactNode; empty?: boolean; loading?: boolean; busy?: boolean; emptyTitle?: string; emptyDescription?: ReactNode; emptyAction?: ReactNode }) {
   return (
-    <div data-za-table className="scroll-thin overflow-x-auto">
+    <div data-za-table aria-busy={busy || undefined} className={`scroll-thin overflow-x-auto transition-opacity duration-150 ${busy ? "opacity-60" : ""}`.trimEnd()}>
       <table className="min-w-full border-separate border-spacing-0">
-        <thead><tr>{head.map((h, i) => <th key={`${h}-${i}`} className="th border-b border-slate-200">{h}</th>)}</tr></thead>
+        <thead><tr>{head.map((x, i) => {
+          const h = typeof x === "string" ? { label: x, className: "" } : x;
+          return <th key={`${h.label}-${i}`} className={`th border-b border-slate-200 ${h.className ?? ""}`.trimEnd()}>{h.label}</th>;
+        })}</tr></thead>
         <tbody className="[&>tr]:transition-colors [&>tr]:duration-150 [&>tr:hover]:bg-slate-50/70 [&>tr>td]:border-b [&>tr>td]:border-slate-100">{children}</tbody>
       </table>
       {loading ? <LoadingSkeleton rows={4} /> : empty && <EmptyState title={emptyTitle} description={emptyDescription} action={emptyAction} compact />}
@@ -509,7 +797,7 @@ export function DataTable<T>({ columns, rows, rowKey, empty, defaultSort }:
           ))}
         </tbody>
       </table>
-      {rows.length === 0 && (empty ?? <EmptyState title="Nothing here yet" compact />)}
+      {rows.length === 0 && (empty ?? <EmptyState title="No records to show" compact />)}
     </div>
   );
 }
@@ -567,34 +855,101 @@ export function LiveRegion({ children }: { children?: ReactNode }) {
   return <div role="status">{children}</div>;
 }
 
-/** Visible reason for buttons disabled by role, so it does not rely on a `title` tooltip that keyboard and touch users
- *  cannot open. Each entry is a permission, or a list of which any one is enough; `actions` names, per entry (keyed by
- *  its permissions joined with "|"), what it blocks on this page. Each line says which roles can do it, so the person
- *  knows whom to ask. Display only; the backend decides. */
-export function PermissionNote({ perms, actions, className = "mb-4" }:
+/** What the person's roles cannot do on this page, as a compact chip under the page heading ("View only · Why?", or
+ *  "Some actions unavailable · Why?") instead of a banner above the working area (frontend UX audit, finding 5). The chip
+ *  is a disclosure: it opens the full explanation, keyboard and touch alike, without relying on a `title` tooltip. Each
+ *  entry is a permission, or a list of which any one is enough; `actions` names, per entry (keyed by its permissions
+ *  joined with "|"), what it blocks on this page. Each line says which roles can do it, so the person knows whom to ask.
+ *  The buttons it explains say the same when pressed (GuardedButton). Display only; the backend decides. */
+export function PermissionNote({ perms, actions, className = "-mt-2 mb-4" }:
   { perms: (string | string[])[]; actions?: Record<string, string>; className?: string }) {
   const { me } = useAuth();
   const missing = perms.map((p) => (Array.isArray(p) ? p : [p])).filter((any) => !any.some((p) => me?.permissions?.includes(p)));
   if (!me || !missing.length) return null;
+  const viewOnly = missing.length === perms.length;
+  // Someone without an organisation-wide role may still hold entity-scoped roles: never "none". The roles follow a colon,
+  // with no brackets inside brackets (lib/roleWording.ts).
+  const labels = roleLabels(me);
+  const yourRole = rolesSubject(labels);
   return (
-    <div role="note" className={`${className} flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-[13px] leading-5 text-slate-700`}>
-      <Lock size={15} aria-hidden className="mt-0.5 shrink-0 text-slate-500" />
-      <div className="min-w-0">
-        <span className="font-medium text-slate-800">Some actions here aren&apos;t available to your role</span> ({rolesText(me) || "none"}).
+    <details data-za="permission-note" className={`${className} group max-w-3xl text-[13px]`}>
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[12px] font-medium leading-4 text-slate-700 transition-colors duration-150 hover:border-slate-300 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400 [&::-webkit-details-marker]:hidden">
+        <Lock size={12} aria-hidden className="shrink-0 text-slate-500" />
+        <span>{viewOnly ? "View only" : "Some actions unavailable"}<span className="sr-only"> for {yourRole}</span></span>
+        <span aria-hidden className="text-slate-400">·</span>
+        <span className="text-navy-700 group-open:hidden">Why?</span>
+        <span className="hidden text-navy-700 group-open:inline">Hide</span>
+      </summary>
+      <div role="note" className="za-pop-in mt-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 leading-5 text-slate-700">
+        <span className="font-medium text-slate-800">{viewOnly ? `This page is view only for ${yourRole}:` : `Some actions here aren't available to ${yourRole}:`}</span> {rolesShown(labels)}.
         <ul className="mt-0.5 space-y-0.5">
           {missing.map((any) => {
             const key = any.join("|");
             const held = heldByText(any);
             return (
               <li key={key}>
-                {actions?.[key] ? <span className="font-medium">{actions[key]}: </span> : null}
-                needs “{any.map(permissionText).join("” or “")}”{held ? <> — ask a {held}</> : <> — done by Zoiko&apos;s platform and content teams, not by an organisation role</>}.
+                {actions?.[key] ? <><span className="font-medium">{actions[key]}: </span>needs</> : "Needs"} “{any.map(permissionText).join("” or “")}”{held ? <> — ask {/^[AEIOU]/i.test(held) ? "an" : "a"} {held}</> : <> — done by Zoiko&apos;s platform and content teams, not by an organisation role</>}.
               </li>
             );
           })}
         </ul>
       </div>
-    </div>
+    </details>
+  );
+}
+
+/** An action button the person's roles may not allow (frontend UX audit, finding 6). `blocked`: why it is unavailable
+ *  (useCan().why or whyAny), undefined when it is allowed. A blocked button is aria-disabled, not disabled: it stays in
+ *  the tab order, its reason is its accessible description, and pressing it (click, tap, Enter or Space) shows the
+ *  reason instead of running the action; hovering shows it too, and Escape or moving away hides it. `disabled` keeps its
+ *  native meaning for everything else (a request running, a form not complete). The action never runs while blocked.
+ *  Display only: the backend refuses the request either way. */
+export function GuardedButton({ blocked, disabled, onClick, className = "", children, type, ...rest }:
+  ButtonHTMLAttributes<HTMLButtonElement> & { blocked?: string }) {
+  const [open, setOpen] = useState<"" | "hover" | "pinned">("");
+  const [pos, setPos] = useState<{ top: number; left?: number; right?: number; above: boolean } | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const tipId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const hide = () => setOpen("");
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => { window.removeEventListener("scroll", hide, true); window.removeEventListener("resize", hide); };
+  }, [open]);
+  if (!blocked) {
+    return <button type={type ?? "button"} {...rest} disabled={disabled} onClick={onClick} className={className}>{children}</button>;
+  }
+  // Placed in the viewport (fixed), so a table's scroll container cannot clip it; above the button near the bottom edge,
+  // and aligned to the button's right edge where its left edge would run past the viewport (scrollbar excluded).
+  const show = (how: "hover" | "pinned") => {
+    const r = btn.current?.getBoundingClientRect();
+    if (!r) return;
+    const above = r.bottom + 96 > window.innerHeight;
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const top = above ? r.top - 6 : r.bottom + 6;
+    setPos(r.left + 320 > vw - 8 ? { top, right: Math.max(8, vw - r.right), above } : { top, left: Math.max(8, r.left), above });
+    setOpen(how);
+  };
+  return (
+    <>
+      <button ref={btn} type="button" {...rest} aria-disabled="true"
+        aria-describedby={[rest["aria-describedby"], tipId].filter(Boolean).join(" ")}
+        className={`${className} cursor-not-allowed opacity-50`}
+        onClick={(e) => { e.preventDefault(); if (open === "pinned") setOpen(""); else show("pinned"); }}
+        onMouseEnter={() => { if (!open) show("hover"); }} onMouseLeave={() => { if (open === "hover") setOpen(""); }}
+        onBlur={() => setOpen("")}
+        onKeyDown={(e) => { if (e.key === "Escape" && open) { e.stopPropagation(); setOpen(""); } }}>
+        {children}
+      </button>
+      <span id={tipId} className="sr-only">{blocked}</span>
+      {open && pos && (
+        <span aria-hidden className="za-fade-in fixed z-[75] w-max max-w-[min(320px,calc(100vw-16px))] rounded-md bg-slate-900 px-2.5 py-1.5 text-left text-[12px] font-medium leading-4 text-white shadow-md"
+          style={{ top: pos.top, left: pos.left, right: pos.right, transform: pos.above ? "translateY(-100%)" : undefined }}>
+          {blocked}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -686,8 +1041,12 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), selec
 const openDialogs: object[] = [];
 
 /** Dialog behaviour shared by every modal surface here and in components/ds: initial focus in the body, a Tab trap,
- *  Escape for the topmost overlay only, and focus returned to where it was. The panel needs tabIndex={-1}. */
+ *  Escape for the topmost overlay only, and focus returned to where it was. The panel needs tabIndex={-1}.
+ *  Escape calls the dialog's current `onClose` (H15). It used to keep the one given when the dialog opened, so a close
+ *  that checks state (for example "not while saving") was bypassed by Escape; refs that dialogs use for this still work. */
 export function useDialog(open: boolean, onClose: () => void, panel: RefObject<HTMLDivElement | null>) {
+  const close = useRef(onClose);
+  useLayoutEffect(() => { close.current = onClose; });
   useEffect(() => {
     if (!open) return;
     const token = {};
@@ -699,7 +1058,7 @@ export function useDialog(open: boolean, onClose: () => void, panel: RefObject<H
     (first ?? panel.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (openDialogs[openDialogs.length - 1] !== token) return;
-      if (e.key === "Escape") { e.stopPropagation(); onClose(); return; }
+      if (e.key === "Escape") { e.stopPropagation(); close.current(); return; }
       if (e.key !== "Tab" || !panel.current) return;
       const els = Array.from(panel.current.querySelectorAll<HTMLElement>(FOCUSABLE));
       if (!els.length) return;
@@ -717,19 +1076,24 @@ export function useDialog(open: boolean, onClose: () => void, panel: RefObject<H
   }, [open]);
 }
 
-export function Modal({ open, onClose, title, children, size = "md" }: { open: boolean; onClose: () => void; title: string; children: ReactNode; size?: "sm" | "md" | "lg" }) {
+/** `busy` (H15): a request the dialog sent is still running, so Escape, the backdrop and the Close button do nothing
+ *  (the Close button is disabled). Closing then would hide the outcome of a write that may still be saved, and reopening
+ *  would allow it to be sent again. Pass the dialog's own busy state; its Cancel button should be disabled with it. */
+export function Modal({ open, onClose, title, children, size = "md", busy = false }:
+  { open: boolean; onClose: () => void; title: string; children: ReactNode; size?: "sm" | "md" | "lg"; busy?: boolean }) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(open, onClose, panel);
+  const close = () => { if (!busy) onClose(); };
+  useDialog(open, close, panel);
   if (!open) return null;
   const w = size === "sm" ? "max-w-md" : size === "lg" ? "max-w-4xl" : "max-w-2xl";
   return (
-    <div className="za-overlay-in fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-slate-900/40 p-4 pt-[10vh] dark:bg-scrim" onMouseDown={onClose}>
-      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
+    <div className="za-overlay-in fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-slate-900/40 p-4 pt-[10vh] dark:bg-scrim" onMouseDown={close}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy || undefined} tabIndex={-1}
         className={`za-dialog-in w-full ${w} rounded-xl border border-slate-200 bg-white shadow-xl focus:outline-none`} onMouseDown={(e) => e.stopPropagation()}>
         <header className="flex items-center justify-between gap-3 border-b border-slate-200 py-3.5 pl-5 pr-3">
           <h3 id={titleId} className="text-[15px] font-semibold leading-6 text-slate-900">{title}</h3>
-          <IconButton label="Close" icon={X} onClick={onClose} />
+          <IconButton label="Close" icon={X} onClick={close} disabled={busy} />
         </header>
         <div className="p-5" data-dialog-body>{children}</div>
       </div>
@@ -737,19 +1101,21 @@ export function Modal({ open, onClose, title, children, size = "md" }: { open: b
   );
 }
 
-export function Drawer({ open, onClose, title, children, side = "right", width = "max-w-2xl" }:
-  { open: boolean; onClose: () => void; title: string; children: ReactNode; side?: "left" | "right"; width?: string }) {
+/** `busy`: as for Modal. */
+export function Drawer({ open, onClose, title, children, side = "right", width = "max-w-2xl", busy = false }:
+  { open: boolean; onClose: () => void; title: string; children: ReactNode; side?: "left" | "right"; width?: string; busy?: boolean }) {
   const panel = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(open, onClose, panel);
+  const close = () => { if (!busy) onClose(); };
+  useDialog(open, close, panel);
   if (!open) return null;
   return (
-    <div className="za-overlay-in fixed inset-0 z-50 bg-slate-900/30 dark:bg-scrim" onMouseDown={onClose}>
-      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}
+    <div className="za-overlay-in fixed inset-0 z-50 bg-slate-900/30 dark:bg-scrim" onMouseDown={close}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy || undefined} tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}
         className={`absolute inset-y-0 ${side === "left" ? "za-drawer-left left-0 border-r" : "za-drawer-right right-0 border-l"} flex w-full ${width} flex-col border-slate-200 bg-white shadow-xl focus:outline-none`}>
         <header className="flex shrink-0 items-center justify-between border-b border-slate-200 px-4 py-3">
           <h3 id={titleId} className="text-[15px] font-semibold leading-5 text-slate-900">{title}</h3>
-          <IconButton label="Close" icon={X} onClick={onClose} />
+          <IconButton label="Close" icon={X} onClick={close} disabled={busy} />
         </header>
         <div className="scroll-thin flex-1 overflow-y-auto p-4" data-dialog-body>{children}</div>
       </div>
@@ -836,14 +1202,16 @@ export type ToastItem = { id: number; text: string; tone: ToastTone };
 export const ToastContext = createContext<(text: string, tone?: ToastTone) => void>(() => {});
 const ToastCtx = ToastContext;
 
-/** The queue behind a toast viewport: `push` adds a message that leaves after 4.5 s; `dismiss` removes one early. */
+/** The queue behind a toast viewport: `push` adds a message that leaves after 4.5 s; `dismiss` removes one early. A
+ *  message identical to one already showing (same text and tone) is not added again, so a repeated outcome is not
+ *  stacked or announced twice. */
 export function useToastQueue() {
   const [items, setItems] = useState<ToastItem[]>([]);
   const dismiss = useCallback((id: number) => setItems((x) => x.filter((t) => t.id !== id)), []);
   const push = useCallback((text: string, tone: ToastTone = "info") => {
     const id = Date.now() + Math.random();
-    setItems((x) => [...x, { id, text, tone }]);
-    setTimeout(() => dismiss(id), 4500);
+    setItems((x) => (x.some((t) => t.text === text && t.tone === tone) ? x : [...x, { id, text, tone }]));
+    setTimeout(() => dismiss(id), 4500);  // a no-op when the message was already showing
   }, [dismiss]);
   return { items, push, dismiss };
 }
@@ -875,7 +1243,13 @@ export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [result, setResult] = useState<any>(null);
+  // One run at a time (H15): a second activation before the first has finished (a double click, Enter pressed again in a
+  // form, another button sharing this hook) is ignored rather than sent again, because no write endpoint takes an
+  // idempotency key. A ref, because `busy` is state and only takes effect on the next render.
+  const running = useRef(false);
   const run = async (fn: () => Promise<any>) => {
+    if (running.current) return undefined;
+    running.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -885,6 +1259,7 @@ export function useAction() {
     } catch (e) {
       setError(e);
     } finally {
+      running.current = false;
       setBusy(false);
     }
   };

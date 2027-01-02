@@ -103,6 +103,20 @@ def test_only_a_hash_of_the_session_token_is_stored(client, accounts):
     assert client.get("/api/auth/session", headers=_bearer(token)).json()["actor"]["actor_id"] == USER
 
 
+def test_the_answer_that_carries_a_session_token_is_never_cached(client, accounts):
+    """The sign-in answer holds the bearer token: Cache-Control no-store, as the other answers that hand over a secret
+    (a step-up's replacement token, a recovery code). Answers without a token are not marked this way."""
+    r = _login(client, USER_EMAIL, accounts)
+    assert r.status_code == 200 and r.json()["token"]
+    assert r.headers.get("cache-control") == "no-store"
+    assert not any(r.json()["token"] in v for v in r.headers.values())
+    session = client.get("/api/auth/session", headers=_bearer(r.json()["token"]))
+    assert session.status_code == 200 and "token" not in session.json()
+    assert session.headers.get("cache-control") != "no-store"
+    refused = _login(client, USER_EMAIL, "Wrong-password-1")
+    assert refused.status_code == 401 and "token" not in refused.text
+
+
 def test_every_sign_in_gets_a_new_session_and_token(client, accounts):
     a, b = (_login(client, USER_EMAIL, accounts).json()["token"] for _ in range(2))
     assert a != b
@@ -203,13 +217,15 @@ def test_outbox_returns_only_the_callers_own_events(client, accounts):
     from app.platform import emit
     with AdminSession() as db:
         platform_ev = emit(db, event_type="security.content_signature_failed", aggregate_type="ContentRelease",
-                           aggregate_id="t2-outbox-probe", payload={"probe": "platform"})
+                           aggregate_id="t2-outbox-probe", payload={
+                               "content_release_id": "probe", "artifact_id": "probe", "cell_id": "probe",
+                               "verification_result": "PROBE"})
         other_ev = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="t2-outbox-probe",
-                        tenant_id=OTHER_TENANT, payload={"probe": "other"})
+                        tenant_id=OTHER_TENANT, payload={"home_cell_id": "other"})
         own_ev = emit(db, event_type="entity.registered", aggregate_type="LegalEntity", aggregate_id="t2-outbox-probe",
-                      tenant_id=TENANT, payload={"probe": "own"})
+                      tenant_id=TENANT, payload={"home_cell_id": "own"})
         db.commit()
-    rows = client.get("/api/outbox", params={"limit": 10000}, headers=H("actor-cco")).json()
+    rows = client.get("/api/outbox", params={"limit": 200}, headers=H("actor-cco")).json()
     ids = {e["event_id"] for e in rows}
     assert own_ev.event_id in ids
     assert platform_ev.event_id not in ids and other_ev.event_id not in ids

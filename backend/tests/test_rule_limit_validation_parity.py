@@ -191,10 +191,12 @@ def test_malformed_asts_are_schema_errors_never_exceptions(ast):
 
 
 @pytest.mark.parametrize("table", [
-    "not-a-table", {"columns": 3, "rows": []}, {"columns": [{"column_id": "c"}], "rows": []},
-    {"columns": [{"column_id": "c", "fact": FACT}], "rows": [5]},
-    {"columns": [{"column_id": "c", "fact": FACT}], "rows": [{"row_id": "r", "cells": [1]}]},
-    {"table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c", "fact": FACT}],
+    "not-a-table", {"columns": 3, "rows": []},
+    {"columns": [{"column_id": "c", "operator": "EQ", "value_type": "ENUM"}], "rows": []},
+    {"columns": [{"column_id": "c", "fact": FACT, "operator": "EQ", "value_type": "ENUM"}], "rows": [5]},
+    {"columns": [{"column_id": "c", "fact": FACT, "operator": "EQ", "value_type": "ENUM"}],
+     "rows": [{"row_id": "r", "cells": [1]}]},
+    {"table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c", "fact": FACT, "operator": "EQ", "value_type": "ENUM"}],
      "rows": [{"row_id": "a", "source_mappings": ["s"]}, {"row_id": "b", "source_mappings": ["s"]}]},
 ], ids=["string", "columns-int", "column-without-fact", "row-scalar", "cells-list", "rows-without-cells"])
 def test_malformed_decision_tables_are_refused_never_raised(table):

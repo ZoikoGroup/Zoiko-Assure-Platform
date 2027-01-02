@@ -22,7 +22,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"CN-{TAG}-REG"
@@ -157,7 +157,8 @@ def world(client):
                          json={"subject_id": sid, "obligation_definition_id": S["odef"]}).json()
         assert ev["outcome"] == "APPLIES" and ev["rule_version_id"] == S["rv1"]["rule_version_id"], ev
         assert client.post(f"/api/applicability/determinations/{ev['current_determination']['lineage_id']}/attest",
-                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation"}).status_code == 200
+                           headers=H(cco), json={"decision": "ADOPT", "authority_basis": "Board delegation", **attest_pins(
+                               client, H(cco), ev["current_determination"]["lineage_id"])}).status_code == 200
         [obl] = [o for o in client.get("/api/obligations", headers=H(cco)).json()
                  if o["obligation_definition_id"] == S["odef"]]
         S[f"eval_{k}"], S[f"obl_{k}"] = ev["evaluation_id"], obl
@@ -250,7 +251,7 @@ def test_a_correction_is_a_new_signed_release_and_the_corrected_release_is_untou
         [ev] = db.execute(select(OutboxEvent).where(OutboxEvent.event_type == "content_release.corrected",
                                                     OutboxEvent.aggregate_id == r2["content_release_id"])).scalars().all()
         assert ev.tenant_id is None and ev.record_seq == r2["cell_received_seq"]
-        assert ev.payload == {"content_release_id": r2["content_release_id"], "manifest_hash": r2["manifest_hash"],
+        assert ev.data == {"content_release_id": r2["content_release_id"], "manifest_hash": r2["manifest_hash"],
                               "rule_version_ids": [rv2["rule_version_id"]],
                               "requirement_version_ids": [S["rv"]["requirement_version_id"]],
                               "valid_from": "2025-01-01", "valid_to": None,

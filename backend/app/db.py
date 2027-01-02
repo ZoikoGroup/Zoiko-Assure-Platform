@@ -31,6 +31,8 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from .environment import deployed
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -86,7 +88,7 @@ def describe_url(url: str) -> str:
 
 def _make_engine(url: str):
     if url.startswith("sqlite"):
-        eng = create_engine(url, connect_args={"check_same_thread": False}, future=True)
+        eng = create_engine(url, connect_args={"check_same_thread": False}, future=True, hide_parameters=True)
 
         @event.listens_for(eng, "connect")
         def _sqlite_pragmas(dbapi_conn, _):  # pragma: no cover - driver hook
@@ -96,7 +98,8 @@ def _make_engine(url: str):
             cur.close()
         return eng
     # Bounded connect: on Windows a connection to a stopped server can otherwise wait forever instead of failing.
-    eng = create_engine(url, future=True, pool_pre_ping=True, pool_size=10, max_overflow=10,
+    # hide_parameters: a failed statement's values (names, addresses, password hashes) stay out of its error and the log.
+    eng = create_engine(url, future=True, pool_pre_ping=True, pool_size=10, max_overflow=10, hide_parameters=True,
                         connect_args={"connect_timeout": int(os.environ.get("ZA_DB_CONNECT_TIMEOUT", "10"))})
 
     @event.listens_for(eng, "reset")
@@ -174,22 +177,28 @@ _context_key_cache: bytes | None = None
 
 
 def context_key(create: bool = False) -> bytes:
-    """The context key: ZA_DB_CONTEXT_KEY (hex) or the key file. Only provisioning (`create=True`) may generate it."""
+    """The context key: ZA_DB_CONTEXT_KEY (hex) or the key file. Only provisioning (`create=True`) may generate it, and
+    only in development and test. A deployment provisions the database from a machine that does not last: a key made there
+    would take the place of the one the running API signs with, and be gone afterwards."""
     global _context_key_cache
     if _context_key_cache is not None and not create:
         return _context_key_cache
     if os.environ.get("ZA_DB_CONTEXT_KEY"):
-        key = bytes.fromhex(os.environ["ZA_DB_CONTEXT_KEY"])
+        try:
+            key = bytes.fromhex(os.environ["ZA_DB_CONTEXT_KEY"])
+        except ValueError:
+            raise RuntimeError("ZA_DB_CONTEXT_KEY must be hexadecimal: 32 to 64 bytes, as 64 to 128 digits.") from None
     elif CONTEXT_KEY_FILE.exists():
         key = CONTEXT_KEY_FILE.read_bytes()
-    elif create:
+    elif create and not deployed():
         CONTEXT_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
         key = secrets.token_bytes(32)
         CONTEXT_KEY_FILE.write_bytes(key)
         os.chmod(CONTEXT_KEY_FILE, 0o600)
     else:
-        raise RuntimeError(f"No database context key ({CONTEXT_KEY_FILE} or ZA_DB_CONTEXT_KEY). Run `python -m "
-                           "app.migrate upgrade`, which provisions it for the database and this process.")
+        raise RuntimeError(f"No database context key ({CONTEXT_KEY_FILE} or ZA_DB_CONTEXT_KEY). " + (
+            "None is generated outside development and test: set ZA_DB_CONTEXT_KEY to the API's own." if deployed() else
+            "Run `python -m app.migrate upgrade`, which provisions it for the database and this process."))
     if not 32 <= len(key) <= 64:
         raise RuntimeError("The database context key must be 32 to 64 bytes.")
     _context_key_cache = key
@@ -253,9 +262,12 @@ def set_tenant_scope(db: Session, tenant_id: str | None) -> None:
     _restamp(db)
 
 
-def set_principal(db: Session, tenant_id: str | None, actor_id: str | None, session_id: str | None = None) -> None:
-    """The authenticated principal, its organisation and its session, in the database context (one re-stamp)."""
+def set_principal(db: Session, tenant_id: str | None, actor_id: str | None, session_id: str | None = None,
+                  actor_type: str | None = None) -> None:
+    """The authenticated principal, its organisation and its session, in the database context (one re-stamp).
+    ``actor_type`` is for the events recorded in this session (app/platform.py emit); the database is not told it."""
     db.info["tenant_id"], db.info["actor_id"], db.info["auth_session_id"] = tenant_id, actor_id, session_id
+    db.info["actor_type"] = actor_type
     _restamp(db)
 
 

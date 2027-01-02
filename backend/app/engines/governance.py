@@ -15,7 +15,7 @@ import copy
 from datetime import datetime, timezone
 from typing import Any
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -36,12 +36,37 @@ from ..models import (
     ObligationOccurrenceEvent,
     SatisfactionExpressionVersion,
 )
-from ..platform import audit, digest, emit, ensure_utc, next_record_seq
+from ..platform import audit, caused_by, current_watermark, digest, emit, ensure_utc, lock_record_seq, next_record_seq
+
+
+def in_force(model, at: datetime):
+    """SQL predicate: a time-bounded governance record (an exception, a compensation or a risk acceptance) whose validity
+    [valid_from, valid_to) covers `at`: half-open, as every validity interval here (ZA-TIM-001), and open-ended when it
+    has no valid_to. The time test only; whether the record is APPROVED is the caller's to add (the obligation register's
+    open exceptions, the T2 tab counts)."""
+    return and_(model.valid_from <= at, or_(model.valid_to.is_(None), model.valid_to > at))
 
 
 # ==============================================================================
 # 1. Exceptions (assurance_exception_event)
 # ==============================================================================
+
+def exception_in_force(at: datetime) -> tuple:
+    """The conditions under which an exception has effect at ``at``: approved, and inside its approved interval, half-open
+    in UTC (ZA-GLS-001 §07 APPROVED "active for its exact scope and time interval"; ZA-TIM-001 §02 [start, end)). It has
+    ended at the very instant valid_to."""
+    return ExceptionRecord.state == "APPROVED", in_force(ExceptionRecord, at)
+
+
+def effective_exception_state(state: str | None, valid_to: datetime, at: datetime) -> str | None:
+    """What a recorded exception state amounts to at ``at``: an approved exception whose interval has ended is EXPIRED
+    (ZA-GLS-001 §07 "Approved interval ended; exception no longer has prospective effect"; ZA-STA-001 §10). Every other
+    state is as recorded, None (its history does not prove one) included.
+
+    Derived whenever it is read and never stored: nothing is recorded when an interval ends, and no job has to run for the
+    exception to stop having effect. It never touches the recorded state, a frozen snapshot or an assurance state."""
+    return "EXPIRED" if state == "APPROVED" and ensure_utc(valid_to) <= ensure_utc(at) else state
+
 
 def request_exception(
     db: Session,
@@ -53,6 +78,7 @@ def request_exception(
     valid_from: datetime,
     valid_to: datetime,
 ) -> tuple[ExceptionRecord, ExceptionEvent]:
+    valid_from, valid_to = ensure_utc(valid_from), ensure_utc(valid_to)  # TIM §02: stored as UTC instants
     seq = next_record_seq(db)
     x = ExceptionRecord(
         tenant_id=tenant_id,
@@ -85,8 +111,13 @@ def request_exception(
     audit(db, action="exception.request", object_type="Exception", object_id=x.exception_id,
           actor=actor_id, tenant_id=tenant_id, new="PENDING_APPROVAL", reason=reason, record_seq=seq)
     emit(db, event_type="exception.requested", aggregate_type="Exception", aggregate_id=x.exception_id,
-         tenant_id=tenant_id, payload={"target_type": target_type, "target_id": target_id})
+         tenant_id=tenant_id, record_seq=seq, payload=_exception_scope(x))
     return x, ev
+
+
+def _exception_scope(x: ExceptionRecord) -> dict:
+    """The payload of every exception.* event: ZA-STA-001 §18 "Exception ID, target, valid interval"."""
+    return {"target_type": x.target_type, "target": x.target_id, "valid_from": x.valid_from, "valid_to": x.valid_to}
 
 
 def decide_exception(
@@ -137,7 +168,7 @@ def decide_exception(
     audit(db, action="exception.decide", object_type="Exception", object_id=exception_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new=nxt, reason=reason, record_seq=seq)
     emit(db, event_type=f"exception.{nxt.lower()}", aggregate_type="Exception", aggregate_id=exception_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"target": x.target_id, "note": "no assurance-state mutation"})
+         tenant_id=tenant_id, record_seq=seq, payload=_exception_scope(x))
     return x, ev
 
 
@@ -156,6 +187,7 @@ def propose_compensation(
     valid_from: datetime,
     valid_to: datetime | None = None,
 ) -> tuple[Compensation, CompensationEvent]:
+    valid_from, valid_to = ensure_utc(valid_from), ensure_utc(valid_to)  # TIM §02: stored as UTC instants
     problems = compensation_problems(db, tenant_id=tenant_id, obligation_lineage_id=obligation_lineage_id,
                                      primary_control_key=primary_control_key,
                                      compensating_expression=compensating_expression, valid_from=valid_from,
@@ -193,16 +225,164 @@ def propose_compensation(
     audit(db, action="compensation.propose", object_type="Compensation", object_id=c.compensation_id,
           actor=actor_id, tenant_id=tenant_id, new="PENDING_APPROVAL", reason=equivalence_rationale, record_seq=seq)
     emit(db, event_type="compensation.submitted", aggregate_type="Compensation", aggregate_id=c.compensation_id,
-         tenant_id=tenant_id, payload={"primary_control_key": primary_control_key})
+         tenant_id=tenant_id, record_seq=seq, payload=_compensation_scope(c))
     return c, ev
 
 
-def _current_expression(db: Session, tenant_id: str, lineage_id: str) -> SatisfactionExpressionVersion | None:
-    return db.execute(select(SatisfactionExpressionVersion).where(
-        SatisfactionExpressionVersion.tenant_id == tenant_id,
-        SatisfactionExpressionVersion.obligation_lineage_id == lineage_id)
-        .order_by(SatisfactionExpressionVersion.version.desc(),
-                  SatisfactionExpressionVersion.expression_version_id)).scalars().first()
+def _compensation_scope(c: Compensation) -> dict:
+    """The payload of every compensation.* event: ZA-STA-001 §18 "Compensation ID, scope, valid interval"."""
+    return {"scope": c.primary_control_key, "obligation_lineage_id": c.obligation_lineage_id,
+            "valid_from": c.valid_from, "valid_to": c.valid_to}
+
+
+def _compensation_base(db: Session, tenant_id: str, lineage_id: str, valid_from: datetime, valid_to: datetime | None
+                       ) -> tuple[SatisfactionExpressionVersion | None, datetime | None, datetime | None,
+                                  tuple[int, str, str] | None]:
+    """The SatisfactionExpressionVersion a compensation over [valid_from, valid_to) wraps, and the valid range of the
+    version its approval writes: (base, start, end, problem), problem None when there is exactly one base.
+
+    The base is the version the evaluator uses over the compensation interval, chosen as it chooses one for a segment
+    (engines/assurance.py compute_snapshot in_force; satisfaction.in_force_at): the interval is cut at every version
+    boundary, as the roll-up cuts segments, and on each piece the highest version in force there is taken. Never the
+    highest version number as such: a version valid only later (or only earlier) is not the expression the compensation
+    changes (ZA-STA-001 §09 primary_scope "Exact control/obligation branch being compensated"; valid_range "compensation
+    cannot apply outside approved interval"; STA-REQ-013).
+      * one version in force over the whole interval: the base;
+      * more than one: they are one expression only when they differ solely by the COMPENSATION nodes earlier approvals
+        wrote (_compensation_chain_head, the project owner's decision of 2026-12-01). The base is then the highest of
+        them, whose COMPENSATION nodes include every other one's; each node stays bounded by its own compensation's
+        interval when evaluated (comp_fn). Anything else, or anything that cannot be verified, is refused with 409
+        COMPENSATED_EXPRESSION_INVALID: one approval writes one new expression version (STA §07), which wraps one base;
+        wrapping one expression over another's period would apply its branches there;
+      * none: 409 NO_EXPRESSION_TO_COMPENSATE.
+    The written version is valid from the later of the compensation start and the start of the base's period in force
+    (never earlier than an expression was valid) until that expression stops being the one in force: the base's own
+    valid_to, or the start of a version outside it that takes over first. It therefore never extends the base, nor
+    displaces a version in force after it. Outside the compensation interval its COMPENSATION node lets the primary
+    result stand (comp_fn), as on the base."""
+    from .satisfaction import in_force_at, versions
+    vs = versions(db, tenant_id, lineage_id)
+    if not vs:
+        return None, None, None, (409, "NO_EXPRESSION_TO_COMPENSATE", "the obligation has no SatisfactionExpressionVersion")
+    start, stop = ensure_utc(valid_from), ensure_utc(valid_to)
+    edges = sorted({ensure_utc(t) for v in vs for t in (v.valid_from, v.valid_to) if t is not None})
+    pieces = [start, *(t for t in edges if start < t and (stop is None or t < stop))]  # half-open [start, stop)
+    seen = [in_force_at(vs, t) for t in pieces]
+    in_force: dict[str, SatisfactionExpressionVersion] = {}
+    for e in seen:
+        if e is not None:
+            in_force.setdefault(e.expression_version_id, e)
+    if not in_force:
+        return None, None, None, (409, "NO_EXPRESSION_TO_COMPENSATE",
+                                  "no SatisfactionExpressionVersion is in force during the compensation interval")
+    if len(in_force) == 1:
+        [base] = in_force.values()
+        rank = {base.expression_version_id: 0}
+    else:
+        held = [e is not None for e in seen]
+        inner = held[held.index(True):len(held) - held[::-1].index(True)]
+        base, rank, why = ((None, None, "no expression is in force over part of the interval between them")
+                           if not all(inner) else _compensation_chain_head(db, tenant_id, lineage_id, list(in_force.values())))
+        if base is not None:
+            order = [rank[e.expression_version_id] for e in seen if e is not None]
+            if any(b < a for a, b in zip(order, order[1:])):
+                base, why = None, "a version with fewer of these compensations is in force after one with more"
+        if base is None:
+            return None, None, None, (409, "COMPENSATED_EXPRESSION_INVALID",
+                                      f"the compensation interval spans expression versions "
+                                      f"{sorted(e.version for e in in_force.values())}, which are not one expression "
+                                      f"differing only by approved compensations ({why}); one approval wraps one "
+                                      "expression, so the interval must lie within one expression's period in force")
+    begin = max(start, min(ensure_utc(e.valid_from) for e in in_force.values()))
+    # Until the chain stops being in force: a version outside it, no version, or a version of it carrying fewer
+    # compensations than the one before (whose period the written version, carrying them all, must not take over).
+    end, prev = None, rank[in_force_at(vs, begin).expression_version_id]
+    for t in edges:
+        if t <= begin:
+            continue
+        e = in_force_at(vs, t)
+        r = rank.get(e.expression_version_id) if e is not None else None
+        if r is None or r < prev:
+            end = t
+            break
+        prev = r
+    return base, begin, end, None
+
+
+_COMPENSATION_NODE_KEYS = frozenset({"node_type", "node_id", "primary", "compensating", "compensation_id"})
+
+
+class _UnrecognisedCompensation(Exception):
+    pass
+
+
+def _without_compensations(node, path: str, found: list):
+    """``node`` with every COMPENSATION node replaced by the primary CONTROL leaf it wraps; the COMPENSATION nodes are
+    appended to ``found`` as (path, node). A COMPENSATION node that is not exactly what an approval writes
+    (_wrap_comp_node: these five keys around a CONTROL primary) raises _UnrecognisedCompensation."""
+    if not isinstance(node, dict):
+        return node
+    if node.get("node_type") == "COMPENSATION":
+        primary = node.get("primary")
+        if set(node) != _COMPENSATION_NODE_KEYS or not isinstance(primary, dict) or primary.get("node_type") != "CONTROL":
+            raise _UnrecognisedCompensation(f"a COMPENSATION node at {path} is not one a compensation approval writes")
+        found.append((path, node))
+        return primary
+    if isinstance(node.get("children"), list):
+        return {**node, "children": [_without_compensations(c, f"{path}.children[{i}]", found)
+                                     for i, c in enumerate(node["children"])]}
+    return node
+
+
+def _compensation_chain_head(db: Session, tenant_id: str, lineage_id: str,
+                             members: list[SatisfactionExpressionVersion]
+                             ) -> tuple[SatisfactionExpressionVersion | None, dict[str, int] | None, str | None]:
+    """Whether versions in force over one compensation interval are one expression for compensation composition (the
+    project owner's decision of 2026-12-01): (the highest of them, each version's place in the chain, None), or (None,
+    None, why not). Fails closed: every condition is verified, and anything not verified refuses.
+      * each version still hashes to its recorded hash (STA-REQ-019/021) and is a structurally valid expression;
+      * with every COMPENSATION node replaced by the primary leaf it wraps they are identical (so the same control set,
+        node types, thresholds and metadata: only compensations differ, and different control sets are never merged);
+      * every COMPENSATION node is exactly the node an approval of this obligation wrote (_wrap_comp_node): its
+        compensation is this organisation's, of this obligation, approved (APPROVED, or REVOKED after approval), and the
+        node names its primary control, its compensating expression and its compensation_id;
+      * their COMPENSATION nodes form one chain, each version's strictly inside the next, ending in the highest version
+        number: that version already carries every other one's compensations, so wrapping it drops none. Two versions
+        with the same nodes (no compensation between them) or with nodes neither has of the other are not one chain."""
+    from ..models import Compensation
+    from .assurance import expression_problems
+    from .satisfaction import hash_intact
+    plain: dict[str, object] = {}
+    nodes: dict[str, frozenset] = {}
+    for v in members:
+        if not hash_intact(v):
+            return None, None, f"version {v.version} no longer matches its recorded hash"
+        if expression_problems(v.ast):
+            return None, None, f"version {v.version} is not a valid expression"
+        found: list = []
+        try:
+            plain[v.expression_version_id] = _without_compensations(v.ast, "$", found)
+        except _UnrecognisedCompensation as e:
+            return None, None, f"version {v.version}: {e}"
+        for path, n in found:
+            cid = n["compensation_id"]
+            c = db.get(Compensation, cid) if isinstance(cid, str) else None
+            if (c is None or c.tenant_id != tenant_id or c.obligation_lineage_id != lineage_id
+                    or c.status not in ("APPROVED", "REVOKED")
+                    or n["primary"].get("control_key") != c.primary_control_key
+                    or n != {"node_type": "COMPENSATION", "node_id": f"compensation_{cid[:8]}", "primary": n["primary"],
+                             "compensating": c.compensating_expression, "compensation_id": cid}):
+                return None, None, (f"version {v.version} has a COMPENSATION node at {path} that no approved "
+                                    "compensation of this obligation wrote")
+        nodes[v.expression_version_id] = frozenset((path, digest(n)) for path, n in found)
+    first = plain[members[0].expression_version_id]
+    if any(p != first for p in plain.values()):
+        return None, None, "they differ in more than COMPENSATION nodes"
+    head = max(members, key=lambda v: v.version)
+    chain = sorted(nodes.values(), key=len)
+    if any(not a < b for a, b in zip(chain, chain[1:])) or nodes[head.expression_version_id] != chain[-1]:
+        return None, None, "their COMPENSATION nodes are not one chain of compensations ending in the highest version"
+    return head, {vid: len(found) for vid, found in nodes.items()}, None
 
 
 def _wrappable(node: dict, key: str) -> bool:
@@ -249,21 +429,23 @@ def compensation_problems(db: Session, *, tenant_id: str, obligation_lineage_id:
         out.append((422, "UNKNOWN_CONTROL_DEFINITION", f"unknown control definition key(s): {sorted(set(named) - known)}"))
     if valid_to is not None and ensure_utc(valid_to) <= ensure_utc(valid_from):
         out.append((422, "COMPENSATION_PERIOD_EMPTY", "valid_to must be later than valid_from (half-open, non-empty)"))
-    cur = _current_expression(db, tenant_id, obligation_lineage_id)
+    # The version the approval wraps (_compensation_base, the one selection both use): the expression in force over the
+    # compensation interval, never merely the highest version number.
+    base, _, _, problem = _compensation_base(db, tenant_id, obligation_lineage_id, valid_from, valid_to)
     from .satisfaction import hash_intact
-    if cur is None:
-        out.append((409, "NO_EXPRESSION_TO_COMPENSATE", "the obligation has no SatisfactionExpressionVersion"))
-    elif not hash_intact(cur):
-        # Approval copies the current AST into version N+1 under a freshly computed hash; an AST altered in place after
+    if problem is not None:
+        out.append(problem)
+    elif not hash_intact(base):
+        # Approval copies the base AST into a new version under a freshly computed hash; an AST altered in place after
         # release would be re-released as if it had been reviewed (STA-REQ-019/021; STA §19 "Released/adopted version
         # immutable"). The evaluator refuses such a version (SATISFACTION_EXPRESSION_HASH_MISMATCH); so does this.
         out.append((409, "SATISFACTION_EXPRESSION_HASH_MISMATCH",
-                    f"the obligation's current SatisfactionExpressionVersion (version {cur.version}) no longer matches "
-                    "its recorded hash"))
-    elif not _wrappable(cur.ast, primary_control_key):
+                    f"the SatisfactionExpressionVersion in force over the compensation interval (version {base.version}) "
+                    "no longer matches its recorded hash"))
+    elif not _wrappable(base.ast, primary_control_key):
         out.append((409, "PRIMARY_CONTROL_NOT_IN_EXPRESSION",
-                    f"{primary_control_key} is not a compensable CONTROL leaf of the obligation's current expression "
-                    f"(version {cur.version})"))
+                    f"{primary_control_key} is not a compensable CONTROL leaf of the expression version in force over "
+                    f"the compensation interval (version {base.version})"))
     return out
 
 
@@ -272,6 +454,24 @@ def _refuse(problems: list[tuple[int, str, str]]) -> None:
         status = 422 if any(p[0] == 422 for p in problems) else 409
         raise HTTPException(status, {"error": problems[0][1], "message": "; ".join(p[2] for p in problems),
                                      "problems": [{"code": c, "message": m} for _, c, m in problems]})
+
+
+def _refuse_own_compensation(db: Session, c: Compensation, actor_id: str) -> None:
+    """Whoever proposed a compensation does not approve it (ZA-IAM-001 §10 "Compensation designer/control owner vs.
+    final assurance approval: Independent assurance/risk review"; IAM-REQ-034: enforced at approval time from immutable
+    history). As for an exception, whatever the materiality: IAM §10 leaves that to a policy nobody has set, and until
+    then every one counts as material. The proposer is the actor of the append-only SUBMITTED event; a compensation
+    without one (recorded before those events existed) cannot show that its approver is independent, so it is refused
+    too and has to be proposed again."""
+    proposer = db.execute(select(CompensationEvent.actor_id).where(
+        CompensationEvent.compensation_id == c.compensation_id, CompensationEvent.tenant_id == c.tenant_id,
+        CompensationEvent.event_type == "SUBMITTED").order_by(CompensationEvent.record_seq)).scalars().first()
+    if proposer is None:
+        raise HTTPException(409, {"error": "COMPENSATION_PROPOSER_UNKNOWN",
+                                  "message": "Who proposed this compensation is not on record, so an independent "
+                                             "approval cannot be shown. Reject it and propose it again."})
+    if proposer == actor_id:
+        raise HTTPException(403, "Proposer cannot approve own compensation")
 
 
 def _wrap_comp_node(node: dict, key: str, comp: Compensation) -> dict:
@@ -303,7 +503,7 @@ def decide_compensation(
     c = db.execute(select(Compensation).where(Compensation.compensation_id == comp_id)
                    .execution_options(populate_existing=True)).scalars().first()
     prior = c.status
-    new_ast = cur = None
+    new_ast = base = begin = end = None
     if decision == "APPROVE":
         if prior != "PENDING_APPROVAL":
             raise HTTPException(409, "not pending")
@@ -313,27 +513,32 @@ def decide_compensation(
                                       primary_control_key=c.primary_control_key,
                                       compensating_expression=c.compensating_expression, valid_from=c.valid_from,
                                       valid_to=c.valid_to))
+        _refuse_own_compensation(db, c, actor_id)
         from .assurance import expression_problems
-        cur = _current_expression(db, tenant_id, c.obligation_lineage_id)
-        new_ast = _wrap_comp_node(copy.deepcopy(cur.ast), c.primary_control_key, c)
+        # The base the validation above checked (same selection, same locked transaction): the version in force over
+        # the compensation interval, and the valid range the compensated version takes over from it.
+        base, begin, end, _ = _compensation_base(db, tenant_id, c.obligation_lineage_id, c.valid_from, c.valid_to)
+        new_ast = _wrap_comp_node(copy.deepcopy(base.ast), c.primary_control_key, c)
         problems = expression_problems(new_ast)
-        if problems or new_ast == cur.ast:
+        if problems or new_ast == base.ast:
             raise HTTPException(409, {"error": "COMPENSATED_EXPRESSION_INVALID",
                                       "message": "; ".join(problems) or "approval would not change the expression"})
     seq = next_record_seq(db)
     if decision == "APPROVE":
         c.status = "APPROVED"
         c.approved_by = actor_id
-        if cur:
+        if base:
+            from .satisfaction import versions
             db.add(SatisfactionExpressionVersion(
                 tenant_id=tenant_id,
                 obligation_lineage_id=c.obligation_lineage_id,
-                version=cur.version + 1,
+                # Numbered after every existing version (the base may be an earlier one): version order is unchanged.
+                version=max(v.version for v in versions(db, tenant_id, c.obligation_lineage_id)) + 1,
                 ast=new_ast,
                 ast_hash=digest(new_ast),
                 rationale=f"Compensation {comp_id}: {c.equivalence_rationale}",
-                valid_from=c.valid_from,
-                valid_to=None,
+                valid_from=begin,
+                valid_to=end,
                 record_seq=seq,
             ))
         nxt = "APPROVED"
@@ -363,7 +568,7 @@ def decide_compensation(
     audit(db, action="compensation.decide", object_type="Compensation", object_id=comp_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new=nxt, reason=reason, record_seq=seq)
     emit(db, event_type=f"compensation.{nxt.lower()}", aggregate_type="Compensation", aggregate_id=comp_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"scope": c.primary_control_key})
+         tenant_id=tenant_id, record_seq=seq, payload=_compensation_scope(c))
     return c, ev
 
 
@@ -403,7 +608,7 @@ def record_issue_created(
           actor=actor if actor is not None else actor_id, tenant_id=issue.tenant_id, new=issue.state,
           reason=reason or issue.title, record_seq=seq)
     emit(db, event_type="assurance.issue_created", aggregate_type="Issue", aggregate_id=issue.issue_id,
-         tenant_id=issue.tenant_id, payload={"title": issue.title, "severity": issue.severity})
+         tenant_id=issue.tenant_id, record_seq=seq, payload={"issue_type": issue.issue_type, "severity": issue.severity})
     return ev
 
 
@@ -530,12 +735,16 @@ def assign_issue(db: Session, *, tenant_id: str, actor: Any, issue_id: str, owne
 
 
 def _remediation_started_seq(db: Session, issue: Issue) -> int | None:
-    """record_seq of the event that opened the current remediation cycle: the latest event reaching IN_REMEDIATION.
-    A migration-0008 baseline event in IN_REMEDIATION counts too: it is the recorded start for an issue that was
-    already in remediation, so a verifying retest must still come after it."""
+    """record_seq of the event that opened the current remediation cycle: the latest event that entered IN_REMEDIATION
+    from another state (ZA-STA-001 §17: closure needs remediation plus a new test/evidence cycle). An event that stays
+    in IN_REMEDIATION, such as an owner reassignment (ASSIGNED, recorded IN_REMEDIATION -> IN_REMEDIATION), is not an
+    entry and starts no cycle. A migration-0008 baseline event in IN_REMEDIATION (from_state null) counts: it is the
+    recorded start for an issue that was already in remediation, so a verifying retest must still come after it.
+    The contract, shared with the frontend's remediationStartSeq: tests/remediation_cycle_vectors.json."""
     return db.execute(select(IssueEvent.record_seq).where(
         IssueEvent.tenant_id == issue.tenant_id, IssueEvent.issue_id == issue.issue_id,
-        IssueEvent.to_state == "IN_REMEDIATION")
+        IssueEvent.to_state == "IN_REMEDIATION",
+        or_(IssueEvent.from_state.is_(None), IssueEvent.from_state != "IN_REMEDIATION"))
         .order_by(IssueEvent.record_seq.desc()).limit(1)).scalar()
 
 
@@ -549,7 +758,14 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
       2. know about the remediation (record cutoff at or after the start of the current remediation cycle);
       3. depend on a TestRun or evidence recorded after remediation started (the new test/evidence cycle);
       4. show the obligation PROVEN (proof now exists; a FAILING, REQUIRES_REVIEW or NOT_PROVEN result does not
-         confirm that the condition was remediated)."""
+         confirm that the condition was remediated);
+      5. be the obligation's current assurance for its period ("the actual updated state"): intact, never a look-back,
+         and not overtaken by a record made since, such as a failing retest after the passing one;
+      6. be of a period that reaches past the condition, as the snapshot that raised the issue and the obligation's
+         newest results record it (_verifying_period_problem): a period that had ended by then says nothing about it, so
+         an earlier period's PROVEN never closes an issue of the current one;
+      7. rest on tests that verify what failed: every failed control the obligation needs satisfies its test policy by
+         the tests recorded since remediation started (engines/closure_verification.py)."""
     from ..models import AssuranceSnapshot, EvidenceArtifact, TestRun
     out: list[tuple[int, str, str]] = []
     source = db.get(AssuranceSnapshot, issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
@@ -579,7 +795,57 @@ def closure_problems(db: Session, issue: Issue, snapshot_id: str) -> list[tuple[
                                             "remediation started; a new test/evidence cycle is required."))
     if snap.state != "PROVEN":
         out.append((409, "VERIFICATION_NOT_PROVEN", f"The verification snapshot is {snap.state}, not PROVEN."))
-    return out
+    if out:
+        return out
+    from .current_assurance import not_current_because
+    why_not = not_current_because(db, snap)
+    if why_not:
+        out.append((409, "VERIFICATION_NOT_CURRENT", "The verification snapshot is not the obligation's current "
+                                                     f"assurance for its period: {why_not}. Verify with a new snapshot."))
+    problem = _verifying_period_problem(db, source, snap)
+    if problem:
+        out.append((409, "VERIFICATION_WRONG_PERIOD", problem))
+    return out or _retest_problems(db, issue, source, snap, started)
+
+
+def _retest_problems(db: Session, issue: Issue, source, result, started: int) -> list[tuple[int, str, str]]:
+    """Asked last, so that whatever another check refuses keeps its code."""
+    from .closure_verification import not_verified_because
+    why = not_verified_because(db, issue, source, result, started)
+    return [(409, "RETEST_REQUIRED", why)] if why else []
+
+
+def _verifying_period_problem(db: Session, source, snap) -> str | None:
+    """Why the period of ``snap`` cannot show that the condition ``source`` recorded was remediated, or None.
+
+    A later period may verify closure: a new test/evidence cycle usually is one (STA §17). An earlier one may not: the
+    period must reach past the time for which the condition is recorded, by ``source`` itself, whatever a newer result of
+    its period says since, or by the newest result of any other period that states the same condition. This issue is what
+    covers that result ("unless an existing open issue already covers", STA §17), so closing it would leave a known
+    condition that no open issue covers. A look-back that raised the issue records what was known, not a condition that
+    still has to be covered; the newest results decide alone then."""
+    from ..models import AssuranceSnapshot as S
+    from .assurance import CURRENT_PERSPECTIVES
+    newest: dict[tuple, tuple[str, str]] = {}
+    for a, b, sid, state in db.execute(select(S.period_from, S.period_to, S.snapshot_id, S.state).where(
+            S.tenant_id == snap.tenant_id, S.obligation_lineage_id == snap.obligation_lineage_id,
+            S.lifecycle == "FROZEN", S.perspective.in_(CURRENT_PERSPECTIVES), S.period_to > snap.period_to)
+            .order_by(S.record_cutoff_seq.desc(), S.created_at.desc(), S.snapshot_id.desc())):
+        newest.setdefault((ensure_utc(a), ensure_utc(b)), (sid, state))
+    recorded_by = {sid for sid, state in newest.values() if state == source.state}
+    if source.perspective in CURRENT_PERSPECTIVES:
+        recorded_by.add(source.snapshot_id)
+    until = [_instant(seg["segment_range"][1]) for sid in sorted(recorded_by)
+             for seg in db.get(S, sid).segments if seg["assurance_state"] == source.state]
+    if not until or max(until) <= ensure_utc(snap.period_to):
+        return None
+    return (f"The verification snapshot's period ends {ensure_utc(snap.period_to):%Y-%m-%d}, but the obligation is recorded "
+            f"{source.state} until {max(until):%Y-%m-%d}, which this issue covers. Verify with a snapshot of a period that "
+            "reaches past it.")
+
+
+def _instant(v: str) -> datetime:
+    return ensure_utc(datetime.fromisoformat(v.replace("Z", "+00:00")))
 
 
 def _new_inputs_after(db: Session, tenant_id: str, run_ids, evidence_ids, started: int) -> bool:
@@ -600,7 +866,11 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
     provides the actual updated state"; STA-REQ-023; GLS CLOSED. The verifying ControlEvaluation must be of the same
     control implementation (control + scope) in this organisation, computed at a record cutoff at or after the start of
     the current remediation cycle, from a TestRun or evidence recorded after remediation started, and OPERATING
-    (STA §06: DEGRADED and NOT_EVALUATED are not affirmative proof; FAILING and REQUIRES_REVIEW are not remediated)."""
+    (STA §06: DEGRADED and NOT_EVALUATED are not affirmative proof; FAILING and REQUIRES_REVIEW are not remediated). As
+    for a snapshot (closure_problems), it must still be what the records say now, and the control must not have been
+    evaluated in the state the issue was raised for at a time after its window: an earlier window's result never closes an
+    issue of a later one, such as the current one. And the tests recorded since remediation started satisfy the control's
+    test policy by themselves (engines/closure_verification.py)."""
     from ..models import ControlEvaluation
     source = db.get(ControlEvaluation, issue.source_ref_id) if issue.source_ref_type == "ControlEvaluation" else None
     if source is None or source.tenant_id != issue.tenant_id:
@@ -623,7 +893,28 @@ def control_closure_problems(db: Session, issue: Issue, evaluation_id: str) -> l
                                             "remediation started; a new test/evidence cycle is required."))
     if ce.state != "OPERATING":
         out.append((409, "VERIFICATION_NOT_OPERATING", f"The verification evaluation is {ce.state}, not OPERATING."))
-    return out
+    if out:
+        return out
+    from .current_assurance import control_not_current_because
+    why_not = control_not_current_because(db, ce)
+    if why_not:
+        out.append((409, "VERIFICATION_NOT_CURRENT", "The verification evaluation is not the control's current result for "
+                                                     f"its window: {why_not}. Verify with a new evaluation."))
+    # As for a snapshot (_verifying_period_problem): a failure of this control already evaluated for a time after the
+    # window, or a conflict in its evidence, is one this issue covers. One not evaluated yet raises its own issue when it
+    # is. It lasts as long as the test runs that show it: the failed ones, or those of a test in conflict.
+    until = [_instant(run["window"][1]) for inputs in db.execute(select(ControlEvaluation.inputs).where(
+        ControlEvaluation.tenant_id == issue.tenant_id, ControlEvaluation.state == source.state,
+        ControlEvaluation.control_implementation_id == ce.control_implementation_id,
+        ControlEvaluation.window_to > ce.window_to)).scalars()
+        for test in inputs.get("tests") or [] for run in test["runs"]
+        if (run["result"] == "FAIL" if source.state == "FAILING" else test["status"] == "CONFLICT")]
+    if until and max(until) > ensure_utc(ce.window_to):
+        out.append((409, "VERIFICATION_WRONG_PERIOD",
+                    f"The verification evaluation's window ends {ensure_utc(ce.window_to):%Y-%m-%d}, but the control is "
+                    f"recorded {source.state} until {max(until):%Y-%m-%d}, which this issue covers. Verify with an evaluation "
+                    "that reaches past it."))
+    return out or _retest_problems(db, issue, source, ce, started)
 
 
 def control_issue_identity(ci, evaluation) -> tuple[str | None, str | None]:
@@ -807,7 +1098,11 @@ def close_issue(db: Session, *, tenant_id: str, actor: Any, issue_id: str, verif
     AssuranceSnapshot for obligation issues (closure_problems), a new ControlEvaluation for control issues
     (control_closure_problems). Closure changes the issue only: no control, obligation, snapshot, test or evidence
     record is written (STA-REQ-023). The verifying result is recorded in the event, the audit record and the catalogued
-    ``issue.closed`` outbox event."""
+    ``issue.closed`` outbox event, in the one transaction that closes the issue.
+
+    The verifying result is compared with the records as they are when the issue closes: from the check to the commit the
+    record sequence is held, which every test run, evidence item or other record takes, so none can be recorded in
+    between (lock order: issue-raising lock, issue row, record-sequence row)."""
     lock_issue_raising(db, tenant_id)
     i = _lock_issue(db, tenant_id, issue_id)
     if i.issue_type in SNAPSHOT_VERIFIED_ISSUE_TYPES:
@@ -822,6 +1117,8 @@ def close_issue(db: Session, *, tenant_id: str, actor: Any, issue_id: str, verif
                                   "message": f"{i.issue_type} issues are verified by a {kind}."})
     if i.state != "PENDING_VERIFICATION":
         raise HTTPException(409, f"Invalid transition {i.state} -> CLOSED")
+    lock_record_seq(db)
+    db.expire_all()  # and nothing read before the lock is used after it
     problems = closure_problems(db, i, ref) if kind == "AssuranceSnapshot" else control_closure_problems(db, i, ref)
     if problems:
         status = 404 if any(p[0] == 404 for p in problems) else 422 if any(p[0] == 422 for p in problems) else 409
@@ -855,12 +1152,26 @@ def issue_states_at(db: Session, tenant_id: str, issues, cutoff: int) -> dict[st
         ISSUE_HISTORY_INCONSISTENT (ambiguous order, a first event that is not CREATED/BASELINE, a broken from_state
         chain, a transition the workflow does not allow, or a projection that disagrees with a fully known history).
     Nothing is written; the current projection is never substituted for a missing history."""
+    return _issue_states(issues, _issue_events(db, tenant_id, issues), cutoff)
+
+
+def _issue_events(db: Session, tenant_id: str, issues) -> dict[str, list]:
+    """The recorded events of each of ``issues`` (this organisation's only), by issue ID, each issue's in record order
+    (record_seq, then event ID): one read for all of them."""
     ids = [i.issue_id for i in issues]
-    events = db.execute(select(IssueEvent).where(IssueEvent.tenant_id == tenant_id, IssueEvent.issue_id.in_(ids or ["-"]))
-                        .order_by(IssueEvent.record_seq, IssueEvent.event_id)).scalars().all()
+    by_issue: dict[str, list] = {}
+    for e in db.execute(select(IssueEvent).where(IssueEvent.tenant_id == tenant_id, IssueEvent.issue_id.in_(ids or ["-"]))
+                        .order_by(IssueEvent.record_seq, IssueEvent.event_id)).scalars():
+        by_issue.setdefault(e.issue_id, []).append(e)
+    return by_issue
+
+
+def _issue_states(issues, events: dict[str, list], cutoff: int) -> dict[str, dict]:
+    """issue_states_at() from the issues' events already read (_issue_events, which may hold other issues' events too):
+    nothing is read here, so one read can answer several cutoffs."""
     out: dict[str, dict] = {}
     for i in issues:
-        own = [e for e in events if e.issue_id == i.issue_id]
+        own = events.get(i.issue_id, [])
         recorded = [e for e in own if e.event_type != MIGRATION_BASELINE_EVENT]
         known = [e for e in own if e.record_seq <= cutoff]
         res = {"known": None, "state": None, "owner_actor_id": None, "source": None, "problem": None,
@@ -916,56 +1227,107 @@ def constituent_control_issues(db: Session, tenant_id: str, issue: Issue, *, sna
     reported in ``problems`` (catalog._problem classes), never guessed.
 
     Returns None for an issue that is not raised from an obligation snapshot."""
+    seqs = {} if snapshot_seq is None else {issue.source_ref_id: snapshot_seq}
+    return constituent_control_issues_for(db, tenant_id, [issue], snapshot_seqs=seqs, as_of=as_of)[issue.issue_id]
+
+
+def constituent_control_issues_for(db: Session, tenant_id: str, issues, *, snapshot_seqs: dict[str, int],
+                                   as_of: int | None = None, snapshots: dict | None = None) -> dict[str, dict | None]:
+    """constituent_control_issues() of each of ``issues``, by issue ID: the same answer for each, from one read per kind
+    of record for all of them instead of reads per issue and per failing leaf (the dossier lists every issue of an
+    obligation, and each failure episode adds one whose leaves name the same implementations): the source snapshots,
+    the control evaluations and implementations their leaves name, the control issues with those conditions' identities,
+    and those issues' events (issue_states_at's, evaluated at each snapshot's record sequence and at ``as_of``).
+
+    ``snapshot_seqs``: by snapshot ID, the record sequence of each source snapshot that has one (the per-issue
+    ``snapshot_seq``). ``snapshots``: source snapshots the caller has already read, by ID; the others are read here.
+    Every read is limited to ``tenant_id``: another organisation's record is not found, which is what the per-issue
+    checks conclude from one (row-level security hides it on PostgreSQL). Problems and links keep each issue's leaf
+    order."""
     from ..models import AssuranceSnapshot, ControlEvaluation, ControlImplementation
     from .catalog import _problem
-    if issue.issue_type not in SNAPSHOT_VERIFIED_ISSUE_TYPES:
-        return None
-    out = {"basis": "DERIVED", "snapshot_id": None, "snapshot_record_seq": snapshot_seq, "control_issues": [],
-           "problems": []}
-    snap = db.get(AssuranceSnapshot, issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
-    if snap is None or snap.tenant_id != tenant_id:
-        out["problems"].append(_problem("SOURCE_SNAPSHOT_NOT_FOUND", "INCOMPLETE", snapshot_id=issue.source_ref_id))
-        return out
-    out["snapshot_id"] = snap.snapshot_id
-    leaves: dict[str, dict] = {}
-    for seg in snap.segments or []:
-        for leaf in seg.get("leaf_evaluations") or []:
-            if leaf.get("control_state") in CONTROL_ISSUE_TYPES and leaf.get("control_evaluation_id"):
-                leaves.setdefault(leaf["control_evaluation_id"], leaf)
-    if leaves and snapshot_seq is None:
-        out["problems"].append(_problem("SNAPSHOT_RECORD_SEQ_UNKNOWN", "INCOMPLETE", snapshot_id=snap.snapshot_id))
-        return out
-    for evaluation_id, leaf in leaves.items():
-        ce = db.get(ControlEvaluation, evaluation_id)
-        ci = db.get(ControlImplementation, ce.control_implementation_id) if ce is not None else None
-        if ce is None or ce.tenant_id != tenant_id or ci is None or ci.tenant_id != tenant_id:
-            out["problems"].append(_problem("CONTROL_EVALUATION_NOT_FOUND", "INCOMPLETE", control_evaluation_id=evaluation_id))
+    out: dict[str, dict | None] = {i.issue_id: None for i in issues}
+    traced = [i for i in issues if i.issue_type in SNAPSHOT_VERIFIED_ISSUE_TYPES]
+    held = dict(snapshots or {})
+    wanted = sorted({i.source_ref_id for i in traced if i.source_ref_type == "AssuranceSnapshot"} - held.keys())
+    if wanted:
+        held.update((s.snapshot_id, s) for s in db.execute(select(AssuranceSnapshot).where(
+            AssuranceSnapshot.tenant_id == tenant_id, AssuranceSnapshot.snapshot_id.in_(wanted))).scalars())
+    pending = []  # (trace, snapshot, its record sequence, its failing leaves by evaluation ID)
+    for issue in traced:
+        seq = snapshot_seqs.get(issue.source_ref_id)
+        trace = {"basis": "DERIVED", "snapshot_id": None, "snapshot_record_seq": seq, "control_issues": [],
+                 "problems": []}
+        out[issue.issue_id] = trace
+        snap = held.get(issue.source_ref_id) if issue.source_ref_type == "AssuranceSnapshot" else None
+        if snap is None or snap.tenant_id != tenant_id:
+            trace["problems"].append(_problem("SOURCE_SNAPSHOT_NOT_FOUND", "INCOMPLETE", snapshot_id=issue.source_ref_id))
             continue
-        if ce.state != leaf["control_state"] or ci.control_implementation_id != leaf.get("control_implementation_id"):
-            out["problems"].append(_problem("CONTROL_EVALUATION_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id))
+        trace["snapshot_id"] = snap.snapshot_id
+        leaves: dict[str, dict] = {}
+        for seg in snap.segments or []:
+            for leaf in seg.get("leaf_evaluations") or []:
+                if leaf.get("control_state") in CONTROL_ISSUE_TYPES and leaf.get("control_evaluation_id"):
+                    leaves.setdefault(leaf["control_evaluation_id"], leaf)
+        if leaves and seq is None:
+            trace["problems"].append(_problem("SNAPSHOT_RECORD_SEQ_UNKNOWN", "INCOMPLETE", snapshot_id=snap.snapshot_id))
             continue
-        if ci.entity_id != snap.entity_id:
-            out["problems"].append(_problem("CONTROL_SCOPE_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id,
-                                            control_implementation_id=ci.control_implementation_id))
-            continue
-        kind, key = control_issue_identity(ci, ce)
-        candidates = db.execute(select(Issue).where(Issue.tenant_id == tenant_id, Issue.dedupe_key == key)
-                                .order_by(Issue.created_at, Issue.issue_id)).scalars().all()
-        then = issue_states_at(db, tenant_id, candidates, snapshot_seq)
-        active = [c for c in candidates if then[c.issue_id]["known"] and then[c.issue_id]["state"] is not None
-                  and then[c.issue_id]["state"] not in TERMINAL_ISSUE_STATES]
-        if len(active) != 1:
-            out["problems"].append(_problem("CONTROL_ISSUE_AMBIGUOUS" if active else "CONTROL_ISSUE_NOT_FOUND",
-                                            "MISMATCH" if active else "INCOMPLETE", control_evaluation_id=evaluation_id))
-            continue
-        linked = active[0]
-        entry = {"control_implementation_id": ci.control_implementation_id, "control_evaluation_id": evaluation_id,
-                 "control_state": ce.state, "control_issue_id": linked.issue_id, "issue_type": kind,
-                 "state": linked.state, "history_problem": None}
-        if as_of is not None:
-            h = issue_states_at(db, tenant_id, [linked], as_of)[linked.issue_id]
-            entry["state"], entry["history_problem"] = h["state"], h["problem"]
-        out["control_issues"].append(entry)
+        pending.append((trace, snap, seq, leaves))
+    evaluation_ids = sorted({e for *_, leaves in pending for e in leaves})
+    ces = {c.evaluation_id: c for c in db.execute(select(ControlEvaluation).where(
+        ControlEvaluation.tenant_id == tenant_id,
+        ControlEvaluation.evaluation_id.in_(evaluation_ids))).scalars()} if evaluation_ids else {}
+    implementation_ids = sorted({c.control_implementation_id for c in ces.values()})
+    cis = {c.control_implementation_id: c for c in db.execute(select(ControlImplementation).where(
+        ControlImplementation.tenant_id == tenant_id,
+        ControlImplementation.control_implementation_id.in_(implementation_ids))).scalars()} if implementation_ids else {}
+    plans, keys = [], set()  # per trace, each leaf's outcome in leaf order: a problem, or the control issue to look up
+    for trace, snap, seq, leaves in pending:
+        plan = []
+        for evaluation_id, leaf in leaves.items():
+            ce = ces.get(evaluation_id)
+            ci = cis.get(ce.control_implementation_id) if ce is not None else None
+            if ce is None or ce.tenant_id != tenant_id or ci is None or ci.tenant_id != tenant_id:
+                plan.append(_problem("CONTROL_EVALUATION_NOT_FOUND", "INCOMPLETE", control_evaluation_id=evaluation_id))
+            elif ce.state != leaf["control_state"] or ci.control_implementation_id != leaf.get("control_implementation_id"):
+                plan.append(_problem("CONTROL_EVALUATION_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id))
+            elif ci.entity_id != snap.entity_id:
+                plan.append(_problem("CONTROL_SCOPE_MISMATCH", "MISMATCH", control_evaluation_id=evaluation_id,
+                                     control_implementation_id=ci.control_implementation_id))
+            else:
+                kind, key = control_issue_identity(ci, ce)
+                keys.add(key)
+                plan.append((evaluation_id, ce, ci, kind, key))
+        plans.append((trace, seq, plan))
+    candidates: dict[str, list] = {}
+    if keys:
+        for c in db.execute(select(Issue).where(Issue.tenant_id == tenant_id, Issue.dedupe_key.in_(sorted(keys)))
+                            .order_by(Issue.created_at, Issue.issue_id)).scalars():
+            candidates.setdefault(c.dedupe_key, []).append(c)
+    events = _issue_events(db, tenant_id, [c for found in candidates.values() for c in found]) if candidates else {}
+    for trace, seq, plan in plans:
+        for step in plan:
+            if isinstance(step, dict):
+                trace["problems"].append(step)
+                continue
+            evaluation_id, ce, ci, kind, key = step
+            found = candidates.get(key, [])
+            then = _issue_states(found, events, seq)
+            active = [c for c in found if then[c.issue_id]["known"] and then[c.issue_id]["state"] is not None
+                      and then[c.issue_id]["state"] not in TERMINAL_ISSUE_STATES]
+            if len(active) != 1:
+                trace["problems"].append(_problem("CONTROL_ISSUE_AMBIGUOUS" if active else "CONTROL_ISSUE_NOT_FOUND",
+                                                  "MISMATCH" if active else "INCOMPLETE",
+                                                  control_evaluation_id=evaluation_id))
+                continue
+            linked = active[0]
+            entry = {"control_implementation_id": ci.control_implementation_id, "control_evaluation_id": evaluation_id,
+                     "control_state": ce.state, "control_issue_id": linked.issue_id, "issue_type": kind,
+                     "state": linked.state, "history_problem": None}
+            if as_of is not None:
+                h = _issue_states([linked], events, as_of)[linked.issue_id]
+                entry["state"], entry["history_problem"] = h["state"], h["problem"]
+            trace["control_issues"].append(entry)
     return out
 
 
@@ -1008,8 +1370,13 @@ def place_legal_hold(
     # evidence.hold_placed; IAM §21 / SEC-REQ-031: attributable, reasoned record of a legal-hold decision).
     audit(db, action="legal_hold.placed", object_type="LegalHold", object_id=h.hold_id, actor=actor_id,
           tenant_id=tenant_id, new="ACTIVE", reason=f"{authority}: {reason}", record_seq=seq)
-    emit(db, event_type="evidence.hold_placed", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"hold_id": h.hold_id, "authority": authority})
+    placed = emit(db, event_type="evidence.hold_placed", aggregate_type="EvidenceArtifact", aggregate_id=evidence_id,
+                  tenant_id=tenant_id, record_seq=seq, payload={"hold_id": h.hold_id, "authority": authority})
+    # ZA-EVT-001 §19 privacy.legal_hold_placed: the same decision as an event of the hold itself, as its release has.
+    with caused_by(db, placed.event_id):
+        emit(db, event_type="privacy.legal_hold_placed", aggregate_type="LegalHold", aggregate_id=h.hold_id,
+             tenant_id=tenant_id, record_seq=seq,
+             payload={"hold_id": h.hold_id, "evidence_id": evidence_id, "authority": authority})
     return h, ev
 
 
@@ -1020,11 +1387,12 @@ def release_legal_hold(
     actor_id: str,
     reason: str,
 ) -> tuple[LegalHold, LegalHoldEvent]:
+    lock_record_seq(db)  # before the hold is read: of two releases at one moment, the second finds none active
     h = db.execute(select(LegalHold).where(
         LegalHold.tenant_id == tenant_id,
         LegalHold.evidence_id == evidence_id,
         LegalHold.status == "ACTIVE",
-    )).scalars().first()
+    ).execution_options(populate_existing=True)).scalars().first()
     if not h:
         raise HTTPException(409, "No active hold")
     seq = next_record_seq(db)
@@ -1117,7 +1485,7 @@ def open_evidence_conflict(
           actor=actor if actor is not None else actor_id, tenant_id=tenant_id, new="OPEN", reason=description,
           record_seq=seq)
     emit(db, event_type="evidence.conflict_opened", aggregate_type="EvidenceConflict", aggregate_id=c.conflict_id,
-         tenant_id=tenant_id, payload={"member_evidence_ids": member_evidence_ids})
+         tenant_id=tenant_id, record_seq=seq, payload={"member_evidence_ids": member_evidence_ids})
     return c, ev
 
 
@@ -1156,7 +1524,7 @@ def resolve_evidence_conflict(
     audit(db, action="evidence_conflict.resolved", object_type="EvidenceConflict", object_id=conflict_id,
           actor=actor, tenant_id=tenant_id, prior=prior, new="RESOLVED", reason=reason, record_seq=seq)
     emit(db, event_type="evidence.conflict_resolved", aggregate_type="EvidenceConflict", aggregate_id=conflict_id,
-         tenant_id=tenant_id, record_seq=seq, payload={"disposition": reason})
+         tenant_id=tenant_id, record_seq=seq, payload={"member_evidence_ids": c.member_evidence_ids})
     return c, ev
 
 
@@ -1200,9 +1568,16 @@ def schedule_occurrence(
       * 409 OBLIGATION_CLOSED: the obligation's current revision is CLOSED and the occurrence would fall due at or after
         the end of its validity (DOM §6.3 CLOSED: "Duty ended and no future occurrence remains"). An occurrence that
         fell due while the duty applied can still be recorded."""
+    window_from, due_at = ensure_utc(window_from), ensure_utc(due_at)  # TIM §02: stored as UTC instants
     if ensure_utc(due_at) <= ensure_utc(window_from):
         raise HTTPException(422, {"error": "OCCURRENCE_WINDOW_EMPTY",
                                   "message": "due_at must be later than window_from (a non-empty required window)"})
+    obl = _current_obligation(db, tenant_id, obligation_lineage_id)
+    # Serialised with the attestation that closes this obligation: the same decision-scope lock, taken before the record
+    # sequence (the global lock order, engines/applicability.lock_decisions), then the current revision read again. A
+    # closure that committed first is seen here and refused as below, never scheduled against a stale ADOPTED read.
+    from .applicability import lock_decision
+    lock_decision(db, tenant_id, obl.subject_id, obl.obligation_definition_id)
     obl = _current_obligation(db, tenant_id, obligation_lineage_id)
     if obl.lifecycle == "CLOSED" and obl.valid_to is not None and ensure_utc(due_at) >= ensure_utc(obl.valid_to):
         raise HTTPException(409, {"error": "OBLIGATION_CLOSED",
@@ -1235,7 +1610,8 @@ def schedule_occurrence(
     audit(db, action="occurrence.schedule", object_type="ObligationOccurrence", object_id=o.occurrence_id,
           actor=actor_id, tenant_id=tenant_id, new="SCHEDULED", record_seq=seq)
     emit(db, event_type="obligation.occurrence_scheduled", aggregate_type="ObligationOccurrence", aggregate_id=o.occurrence_id,
-         tenant_id=tenant_id, payload={"obligation_lineage_id": obligation_lineage_id})
+         tenant_id=tenant_id, record_seq=seq,
+         payload={"obligation_lineage_id": obligation_lineage_id, "due_at": o.due_at})
     return o, ev
 
 
@@ -1277,6 +1653,30 @@ def fulfil_occurrence(
                                       "message": "Evidence of another legal entity cannot fulfil this obligation: "
                                                  "cross-entity proof needs a governed shared-evidence reference "
                                                  "(ZA-TEN-001 §14)."})
+    fulfilled_at = ensure_utc(fulfilled_at)  # TIM §02: stored as a UTC instant
+    # An act is recorded once it was done, and with evidence that proves it (STA §13 "with required evidence", STA-REQ-006):
+    # a fulfilment is final, so one that proves nothing could never be put right. Whether the evidence does is asked under
+    # the record sequence, which withdrawing, erasing and checking evidence take too: what is found here stands when this
+    # is written. Disputed evidence is accepted: the act may well have been done, and it stays REQUIRES_REVIEW until the
+    # dispute is settled. It is judged without its dispute: whatever settles that, evidence that was withdrawn, erased,
+    # damaged or no longer valid proves nothing.
+    from .assurance import _EvidenceKnowledge, evidence_standing
+    from .test_results import CLOCK_SKEW
+    if fulfilled_at > datetime.now(timezone.utc) + CLOCK_SKEW:
+        raise HTTPException(422, {"error": "FULFILMENT_IN_FUTURE",
+                                  "message": "fulfilled_at is in the future: a fulfilment is recorded once it has happened."})
+    lock_record_seq(db)
+    cutoff = current_watermark(db)["record_seq"]
+    known, refused = _EvidenceKnowledge(db, tenant_id, cutoff), []
+    for e in evidence_ids:
+        status, reasons, _, _ = evidence_standing(db, [e], tenant_id=tenant_id, entity_id=entity_id, at=fulfilled_at,
+                                                  cutoff_seq=cutoff, known=known, by_conflict=False)
+        if status == "UNKNOWN":
+            refused.append({"evidence_id": e, "reason_codes": reasons})
+    if refused:
+        raise HTTPException(422, {"error": "EVIDENCE_NOT_ADMISSIBLE", "evidence": refused,
+                                  "message": "This evidence proves nothing for the time of the fulfilment: it was withdrawn "
+                                             "or erased, failed its integrity check, or was no longer valid (ZA-STA-001 §13)."})
     seq = next_record_seq(db)
     is_late = ensure_utc(fulfilled_at) > ensure_utc(o.due_at)
     o.fulfilled_at = fulfilled_at
@@ -1298,7 +1698,9 @@ def fulfil_occurrence(
     audit(db, action="occurrence.fulfil", object_type="ObligationOccurrence", object_id=occurrence_id,
           actor=actor, tenant_id=tenant_id, prior="UNFULFILLED", new="FULFILLED", reason="Fulfilled with evidence", record_seq=seq)
     emit(db, event_type="obligation.occurrence_fulfilled", aggregate_type="ObligationOccurrence",
-         aggregate_id=occurrence_id, tenant_id=tenant_id, record_seq=seq, payload={"late": is_late})
+         aggregate_id=occurrence_id, tenant_id=tenant_id, record_seq=seq,
+         payload={"obligation_lineage_id": o.obligation_lineage_id, "fulfilled_at": fulfilled_at,
+                  "evidence_ids": evidence_ids, "late": is_late})
     return o, ev
 
 

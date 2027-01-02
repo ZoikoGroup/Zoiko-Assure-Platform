@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3).upper()
 INSTR = f"ICE-{TAG}-REG"
@@ -164,7 +164,7 @@ def _assert_created_once(issue, reason: str, *, after_seq: int | None = None):
     assert (audit.tenant_id, audit.record_seq, audit.new_state, audit.reason) == (issue.tenant_id, ev.record_seq, "OPEN",
                                                                                   reason)
     [out] = rec["outbox"]
-    assert out.tenant_id == issue.tenant_id and out.payload == {"title": issue.title, "severity": issue.severity}
+    assert out.tenant_id == issue.tenant_id and out.data == {"issue_type": issue.issue_type, "severity": issue.severity}
     return ev
 
 
@@ -215,7 +215,7 @@ def _flagged_adoption(client, name):
     assert ev.status_code == 200 and ev.json()["outcome"] == "APPLIES", ev.text
     lineage = ev.json()["current_determination"]["lineage_id"]
     r = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                    json={"decision": "ADOPT", "authority_basis": "Board delegation ICE"})
+                    json={"decision": "ADOPT", "authority_basis": "Board delegation ICE", **attest_pins(client, H(CCO), lineage)})
     assert r.status_code == 200, r.text
     _fact(client, sid, "entity.financial_entity_type", "PAYMENT_INSTITUTION", change=True)
     with AdminSession() as db:
@@ -342,7 +342,7 @@ def test_an_issue_never_exists_without_its_creation_record(client, world, monkey
     lineage = client.post("/api/applicability/evaluations", headers=H(CCO), json={
         "subject_id": sid, "obligation_definition_id": S["odef"]}).json()["current_determination"]["lineage_id"]
     assert client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO),
-                       json={"decision": "ADOPT", "authority_basis": "Board delegation ICE"}).status_code == 200
+                       json={"decision": "ADOPT", "authority_basis": "Board delegation ICE", **attest_pins(client, H(CCO), lineage)}).status_code == 200
     monkeypatch.setattr(governance, "record_issue_created", fault)
     with pytest.raises(RuntimeError, match="injected creation-record fault"):
         _fact(client, sid, "entity.financial_entity_type", "PAYMENT_INSTITUTION", change=True)
@@ -424,7 +424,9 @@ def test_every_snapshot_issue_rule_names_its_own_reason(client, world, state):
     from app.engines import assurance
     from app.models import new_id
     title, itype, _sev, _pri = assurance.OBLIGATION_ISSUE_RULES[state]
-    snap = SimpleNamespace(state=state, obligation_lineage_id=new_id(), snapshot_id=new_id(), reason_codes=["PROBE"])
+    snap = SimpleNamespace(state=state, obligation_lineage_id=new_id(), obligation_revision_id=new_id(), snapshot_id=new_id(),
+                           entity_id=ENT, period_from=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                           period_to=datetime(2026, 11, 1, tzinfo=timezone.utc), reason_codes=["PROBE"])
     odef = SimpleNamespace(title="Probe obligation")
     for _ in range(2):
         with AdminSession() as db:

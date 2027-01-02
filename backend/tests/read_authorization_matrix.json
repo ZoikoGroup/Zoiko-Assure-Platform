@@ -18,6 +18,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -63,6 +64,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -78,11 +81,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "LEGAL_REVIEWER": [
    "ai.assets",
@@ -100,6 +106,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -145,6 +152,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -160,11 +169,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "REGULATORY_ANALYST": [
    "ai.assets",
@@ -182,6 +194,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -227,6 +240,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -242,11 +257,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "CONTROL_OWNER": [
    "ai.assets",
@@ -264,6 +282,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -309,6 +328,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -324,11 +345,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "INTERNAL_AUDIT": [
    "ai.assets",
@@ -346,6 +370,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -391,6 +416,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -406,11 +433,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "AI_GOVERNANCE_LEAD": [
    "ai.assets",
@@ -428,6 +458,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -473,6 +504,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -488,11 +521,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "PLATFORM_ADMIN": [
    "ai.assets",
@@ -510,6 +546,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -555,6 +592,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -570,11 +609,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "RISK_APPROVER": [
    "ai.assets",
@@ -592,6 +634,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -637,6 +680,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -652,11 +697,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "SERVICE": [
    "ai.assets",
@@ -674,6 +722,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -719,6 +768,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -734,11 +785,14 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "EXTERNAL_AUDITOR": [
    "applicability.compare",
@@ -749,6 +803,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -788,6 +843,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -802,8 +859,11 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "router.copilot_status",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "AGENT (role CCO)": [],
   "CONTENT_ANALYST": [
@@ -833,11 +893,14 @@
    "core.me",
    "core.watermark",
    "iam.my_sessions",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "ENCODING_ENGINEER": [
    "catalog.control_defs",
@@ -866,11 +929,14 @@
    "core.me",
    "core.watermark",
    "iam.my_sessions",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "CONTENT_LEGAL_REVIEWER": [
    "catalog.control_defs",
@@ -899,11 +965,14 @@
    "core.me",
    "core.watermark",
    "iam.my_sessions",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "CONTENT_RELEASE_MANAGER": [
    "catalog.control_defs",
@@ -932,11 +1001,14 @@
    "core.me",
    "core.watermark",
    "iam.my_sessions",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "TENANT_OWNER": [
    "ai.assets",
@@ -954,6 +1026,7 @@
    "assurance.compensation_events",
    "assurance.control_detail",
    "assurance.control_evaluation",
+   "assurance.control_obligations",
    "assurance.control_state",
    "assurance.controls",
    "assurance.dossier",
@@ -999,6 +1072,8 @@
    "core.watermark",
    "dashboard.attention",
    "dashboard.dashboard",
+   "dashboard.summary",
+   "dashboard.tab_counts",
    "evidence.conflict_events",
    "evidence.conflicts",
    "evidence.download",
@@ -1018,34 +1093,54 @@
    "integration.policies",
    "integration.run_detail",
    "integration.runs",
+   "invitations.invitation_options",
+   "invitations.list_invitations",
+   "router.copilot_status",
    "rules.diff",
    "rules.get_draft",
    "rules.list_drafts",
    "rules.version",
-   "rules.versions"
+   "rules.versions",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "TENANT_SECURITY_ADMIN": [
    "core.actors",
    "core.me",
+   "dashboard.tab_counts",
    "iam.effective_access",
    "iam.list_role_assignments",
    "iam.my_sessions",
    "iam.principal_sessions",
    "iam.role_assignment_events",
-   "iam.role_catalogue"
+   "iam.role_catalogue",
+   "invitations.invitation_options",
+   "invitations.list_invitations",
+   "router.copilot_status",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "SUPER_ADMIN": [
+   "catalog.releases",
+   "catalog.verify_release",
    "core.actors",
    "core.me",
    "iam.my_sessions",
    "platform.get_organisation",
-   "platform.list_organisations"
+   "platform.list_organisations",
+   "platform_audit.audit_events",
+   "router.copilot_status",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ],
   "CONNECTOR_CERTIFICATION_MANAGER": [
    "core.actors",
    "core.me",
    "iam.my_sessions",
-   "integration.connectors"
+   "integration.connectors",
+   "router.copilot_status",
+   "step_up.recovery_requests",
+   "step_up.step_up_status"
   ]
  }
 }

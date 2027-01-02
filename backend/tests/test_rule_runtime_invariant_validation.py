@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -156,8 +156,14 @@ def _subject(client, name: str, facts: dict) -> str:
 
 
 def _legacy_subject(client, monkeypatch, name: str, eu: bool | None, reported_at: str = NAIVE) -> str:
-    """A subject whose reported_at was stored before fact writes checked TIMESTAMP values: the branch as it was (any
-    string, kept as text)."""
+    """A subject whose reported_at was stored before fact writes checked TIMESTAMP values."""
+    sid = _subject(client, name, {EU: eu} if eu is not None else {})
+    _legacy_timestamp(client, monkeypatch, sid, reported_at)
+    return sid
+
+
+def _legacy_timestamp(client, monkeypatch, sid: str, reported_at: str = NAIVE, **extra) -> None:
+    """reported_at as the write path stored it before it checked TIMESTAMP values (any string, kept as text)."""
     from app.engines import facts
     real = facts.typed_columns
 
@@ -166,9 +172,9 @@ def _legacy_subject(client, monkeypatch, name: str, eu: bool | None, reported_at
             return real(fd, value)
         return {**real(fd, SINCE), "value_text": value}
     monkeypatch.setattr(facts, "typed_columns", legacy)
-    sid = _subject(client, name, {**({EU: eu} if eu is not None else {}), TS: reported_at})
+    r = _fact(client, sid, TS, reported_at, **extra)
     monkeypatch.undo()
-    return sid
+    assert r.status_code == 200, r.text
 
 
 def _evaluate(client, sid):
@@ -257,7 +263,7 @@ def _table(cols, rows, mode="ANY_MATCH", vectors=TYPE_VECTORS):
                  vectors=vectors)
 
 
-EU_COL = {"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"}
+EU_COL = {"column_id": "c_eu", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"}
 STRUCTURES = {
     # defect 1: a value as the rule root validated, then every evaluation raised RUL_UNKNOWN_NODE
     "root_is_a_value": (_value_root, "RUL_TYPE_MISMATCH"),
@@ -279,15 +285,20 @@ STRUCTURES = {
     # defect 5: an authored condition the compiler silently left out of the AST
     "table_cell_for_undeclared_column": (lambda: _table([EU_COL], [("r1", {"c_eu": True, "c_tpye": "CREDIT_INSTITUTION"})]),
                                          "RUL_SCHEMA_INVALID"),
-    "table_duplicate_column_id": (lambda: _table([{"column_id": "c", "fact": EU, "value_type": "BOOLEAN"},
-                                                  {"column_id": "c", "fact": TYPE, "value_type": "ENUM"}],
+    "table_duplicate_column_id": (lambda: _table([{"column_id": "c", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"},
+                                                  {"column_id": "c", "fact": TYPE, "operator": "EQ", "value_type": "ENUM"}],
                                                  [("r1", {"c": "CREDIT_INSTITUTION"})]), "RUL_SCHEMA_INVALID"),
     # defect 4: SINGLE_MATCH rows "proved" exclusive by different spellings of one instant
     "single_match_rows_equal_by_value": (lambda: _table(
-        [{"column_id": "c_ts", "fact": TS, "value_type": "TIMESTAMP"}],
+        [{"column_id": "c_ts", "fact": TS, "operator": "EQ", "value_type": "TIMESTAMP"}],
         [("r1", {"c_ts": REPORTED}), ("r2", {"c_ts": "2026-06-01T01:00:00+01:00"})],
         mode="SINGLE_MATCH_VALIDATED", vectors=TS_VECTORS), "RUL_DECISION_OVERLAP"),
 }
+
+
+# The API does not even save these (422): each states a value of the wrong JSON type, or metadata its node does not have.
+NOT_SAVED = {"single_match_on_all", "single_match_not_a_boolean", "node_id_not_a_string", "node_type_not_a_string",
+             "operator_not_a_string", "literal_type_not_a_string", "fact_not_a_string", "set_ref_not_a_string"}
 
 
 @pytest.mark.parametrize("case", list(STRUCTURES))
@@ -295,7 +306,7 @@ def test_an_unsupported_structure_is_refused_at_static_validation_before_any_vec
     """RUL §11: validation is "a safety boundary": stages 1-6 refuse the draft with its §18 code, so it never enters
     review, never reaches golden execution (stage 9), and validation itself never fails with an exception."""
     build, code = STRUCTURES[case]
-    did = _draft(client, build())
+    did = store_refused_draft(client, build(), AUTHOR) if case in NOT_SAVED else _draft(client, build())
     r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
     assert r.status_code == 409, r.text
     issues = r.json()["detail"]["validation"]["issues"]
@@ -345,9 +356,9 @@ def test_single_match_with_a_matching_row_and_an_unknown_row_is_an_invariant_bre
     assert e.value.code == "RUNTIME_RULE_INVARIANT_BREACH" and e.value.node_id == "s_root"
     proven, issues = rules.compile_decision_table({
         "table_mode": "SINGLE_MATCH_VALIDATED", "decision_table_id": "dt",
-        "columns": [{"column_id": "c_type", "fact": TYPE, "value_type": "ENUM"},
-                    {"column_id": "c_eu", "fact": EU, "value_type": "BOOLEAN"},
-                    {"column_id": "c_micro", "fact": MICRO, "value_type": "BOOLEAN"}],
+        "columns": [{"column_id": "c_type", "fact": TYPE, "operator": "EQ", "value_type": "ENUM"},
+                    {"column_id": "c_eu", "fact": EU, "operator": "EQ", "value_type": "BOOLEAN"},
+                    {"column_id": "c_micro", "fact": MICRO, "operator": "EQ", "value_type": "BOOLEAN"}],
         "rows": [{"row_id": "r1", "cells": {"c_type": "CREDIT_INSTITUTION", "c_eu": True, "c_micro": "ANY"},
                   "source_mappings": ["s"]},
                  {"row_id": "r2", "cells": {"c_type": "PAYMENT_INSTITUTION", "c_eu": "ANY", "c_micro": True},
@@ -369,7 +380,8 @@ def test_single_match_exclusivity_is_proved_on_values_not_cell_text(value_type, 
 
     def overlaps(a, b):
         _, issues = rules.compile_decision_table({
-            "table_mode": "SINGLE_MATCH_VALIDATED", "columns": [{"column_id": "c", "fact": fact, "value_type": value_type}],
+            "table_mode": "SINGLE_MATCH_VALIDATED",
+            "columns": [{"column_id": "c", "fact": fact, "operator": "EQ", "value_type": value_type}],
             "rows": [{"row_id": "r1", "cells": {"c": a}, "source_mappings": ["s"]},
                      {"row_id": "r2", "cells": {"c": b}, "source_mappings": ["s"]}]})
         return "RUL_DECISION_OVERLAP" in {i["code"] for i in issues}
@@ -458,33 +470,41 @@ def test_shadow_counts_an_uncomparable_timestamp_as_an_execution_error_and_publi
 def test_shadow_counts_a_single_match_with_an_unknown_row_as_an_execution_error(client, world):
     """Defect 3 in shadow: a subject meeting one branch of a SINGLE_MATCH node with the other branch UNKNOWN was counted
     as an APPLIES transition and the release went ahead. It is a runtime invariant breach (RUL §07), an execution error
-    that blocks publication (RUL §15)."""
+    (RUL §15). Since RUL-REQ-013 is proven on AST content too, this node (its branches test different facts, so nothing
+    proves them exclusive) is refused at review with RUL_DECISION_OVERLAP before any vector or shadow run, so it reaches
+    neither shadow nor publication; the shadow's own accounting of the breach is checked on the engine."""
+    from conftest import shadow_impact_of
+    from app.db import AdminSession
+    from app.models import RuleDraft
     t = _tag()
     single = _node("ANY", t, _pred(t, "eu", EU, "EQ", "BOOLEAN", True),
                    _pred(t, "type", TYPE, "EQ", "ENUM", "CREDIT_INSTITUTION"), single_match=True)
     vectors = [_vec("P", "POSITIVE", {EU: True, TYPE: "PAYMENT_INSTITUTION"}, "APPLIES"),
                _vec("N", "NEGATIVE", {EU: False, TYPE: "PAYMENT_INSTITUTION"}, "DOES_NOT_APPLY"),
                _vec("U", "UNKNOWN", {EU: UNK, TYPE: "PAYMENT_INSTITUTION"}, "UNCERTAIN")]
-    did = _reviewed(client, _body(ast=single, vectors=vectors))
-    before = _shadow(client, did)
+    did = _draft(client, _body(ast=single, vectors=vectors))
+    r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_OVERLAP", r.text
+    with AdminSession() as db:
+        assert (db.get(RuleDraft, did).status, db.get(RuleDraft, did).vector_report) == ("VALIDATION_FAILED", None)
+    before = shadow_impact_of(S["odef"], single)
     _subject(client, "single", {TYPE: "CREDIT_INSTITUTION"})  # established_in_eu unknown
-    after = _shadow(client, did)
+    after = shadow_impact_of(S["odef"], single)
     assert after["execution_errors"] - before["execution_errors"] == 1
     assert after["transition_buckets"] == before["transition_buckets"]
-    fp = db_fingerprint()
-    r = _publish(client, did)
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "SHADOW_IMPACT_INCOMPLETE", r.text
-    assert db_fingerprint() == fp
 
 
 def test_publication_impact_counts_an_uncomparable_timestamp_as_failed(client, world, monkeypatch):
-    """Runs last: it changes the rule in force. A release without a mandatory shadow (EXECUTABLE_NON_OUTCOME, RUL §14)
-    re-evaluates every evaluated subject (APP §10). The evaluator's TypeError aborted the whole publication; the target
-    is now counted as failed with its code, the impact is INCOMPLETE (never "no impact", RUL §15) and the counts add up."""
-    sid = _legacy_subject(client, monkeypatch, "impact", eu=False)
-    assert _evaluate(client, sid).json()["outcome"] == "DOES_NOT_APPLY"
-    did = _reviewed(client, _body(ast=_ts_rule(_tag(), ts_first=True), vectors=TS_VECTORS,
-                                  change_class="EXECUTABLE_NON_OUTCOME"))  # the same conditions, reordered
+    """Runs last: it changes the rule in force. A release exempt from the shadow (EXECUTABLE_NON_OUTCOME with the
+    executable of the version it supersedes, RUL §14) re-evaluates every evaluated subject (APP §10). The evaluator's
+    TypeError aborted the whole publication; the target is now counted as failed with its code, the impact is INCOMPLETE
+    (never "no impact", RUL §15) and the counts add up."""
+    sid = _subject(client, "impact", {EU: True, TS: REPORTED})
+    assert _evaluate(client, sid).json()["outcome"] == "APPLIES"
+    _legacy_timestamp(client, monkeypatch, sid, change_kind="CORRECTION", reason="probe")  # uncomparable since then
+    base = _draft_row(S["base_draft"])
+    did = _reviewed(client, {**_body(ast=base.ast, vectors=TS_VECTORS, change_class="EXECUTABLE_NON_OUTCOME"),
+                             "source_mappings": base.source_mappings})
     r = _publish(client, did)
     assert r.status_code == 200, r.text
     i = r.json()["impact"]

@@ -23,7 +23,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins_db
 from test_regulatory_traceability import LEGAL, RELEASE, _requirement, _reviewed_draft, _source
 
 TAG = secrets.token_hex(3).upper()
@@ -489,6 +489,9 @@ def test_concurrent_or_repeated_adoption_creates_exactly_one_obligation(client, 
     from app.db import IS_POSTGRES
     from app.engines import applicability as appl
     lin = applies["determination"]
+    from app.db import AdminSession
+    with AdminSession() as db:
+        pins = attest_pins_db(db, TEN, lin)  # both adoptions name the revision that was reviewed
 
     def attest():
         from app.db import SessionLocal, set_principal
@@ -497,7 +500,8 @@ def test_concurrent_or_repeated_adoption_creates_exactly_one_obligation(client, 
         with SessionLocal() as db:
             set_principal(db, TEN, CCO)
             ctx = Ctx(db=db, actor=db.get(Actor, CCO))
-            appl.attest(db, ctx=ctx, determination_lineage_id=lin, decision="ADOPT", authority_basis="Board delegation")
+            appl.attest(db, ctx=ctx, determination_lineage_id=lin, decision="ADOPT", authority_basis="Board delegation",
+                        **pins)
             db.commit()
 
     results = []

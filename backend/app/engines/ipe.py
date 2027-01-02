@@ -18,9 +18,10 @@ from sqlalchemy.orm import Session
 from .. import codes
 from ..models import (ConnectorDefinition, ConnectorInstallation, ExtractionContractVersion, IPEAnomaly, IPEEvaluation,
                       IPEPolicyVersion, MappingContractVersion, PopulationManifest, SourceRun, TestDefinition, TestRun)
-from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex
+from ..platform import audit, canonical_json, caused_by, digest, emit, ensure_utc, next_record_seq, sha256_hex
 from ..security import Requirement
 from . import evidence as evd
+from .test_results import CLOCK_SKEW
 
 V, F, I, NR = "VERIFIED", "FAILED", "INCONCLUSIVE", "NOT_REQUIRED"
 REEVALUATE_IPE = Requirement(("reevaluate_ipe",), human=True)
@@ -40,6 +41,30 @@ def bound_evaluation(db: Session, run: SourceRun | None) -> IPEEvaluation | None
     return db.execute(select(IPEEvaluation).where(IPEEvaluation.source_run_id == run.source_run_id,
                                                   IPEEvaluation.ipe_policy_version_id == run.ipe_policy_version_id)
                       .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)).scalars().first()
+
+
+def bound_evaluations(db: Session, runs: list[SourceRun]) -> dict[str, IPEEvaluation]:
+    """bound_evaluation() of many runs, by run ID, in one query for each 1,000 of them: for list views."""
+    out: dict[str, IPEEvaluation] = {}
+    for i in range(0, len(runs), 1000):
+        policy = {r.source_run_id: r.ipe_policy_version_id for r in runs[i:i + 1000]}
+        for e in db.execute(select(IPEEvaluation).where(IPEEvaluation.source_run_id.in_(policy))
+                            .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)).scalars():
+            if e.ipe_policy_version_id == policy[e.source_run_id]:
+                out.setdefault(e.source_run_id, e)
+    return out
+
+
+def bound_overall_result():
+    """bound_evaluation's overall result as a correlated scalar subquery over SourceRun: the overall_result of the run's
+    first evaluation under its own IPEPolicyVersion, in bound_evaluation's order, or NULL for a run with none. One query
+    over runs can then select by their bound IPE result instead of reading it run by run (T4.7: GET /connectors finds an
+    installation's newest IPE-verified run in one bounded query, whatever its run history)."""
+    return (select(IPEEvaluation.overall_result)
+            .where(IPEEvaluation.source_run_id == SourceRun.source_run_id,
+                   IPEEvaluation.ipe_policy_version_id == SourceRun.ipe_policy_version_id)
+            .order_by(IPEEvaluation.created_at, IPEEvaluation.ipe_evaluation_id)
+            .limit(1).correlate(SourceRun).scalar_subquery())
 
 
 def schema_fingerprint(fields) -> str:
@@ -82,6 +107,47 @@ def apply_mapping(mapping: MappingContractVersion, record: dict) -> tuple[dict |
     return out, None
 
 
+# The checks this engine implements (ZA-IPE-001 §15), by dimension. A policy that requires any other check id cannot
+# have it run, so that check is unresolved (unresolved_required_checks).
+COMPLETENESS_CHECKS = frozenset({"SCOPE_AUTH", "CONSISTENCY", "ENUMERATION", "SOURCE_TOTAL_RECONCILIATION", "DUPLICATES",
+                                 "REJECTED_RECORDS", "ZERO_ROWS"})
+ACCURACY_CHECKS = frozenset({"SCHEMA_DRIFT", "FIELD_MAPPING", "TRANSFORM_REPERFORMANCE", "SOURCE_CHECKSUM"})
+
+
+def unresolved_required_checks(policy: IPEPolicyVersion, checks: list[dict], population_empty: bool) -> list[dict]:
+    """An INCONCLUSIVE result for every check the policy requires that produced none (IPE-REQ-021: "IPE_VERIFIED MUST
+    require every material required check under the active IPEPolicy to pass; unresolved material limitations MUST
+    yield IPE_INCONCLUSIVE or IPE_FAILED"), so a required check is never skipped into a VERIFIED subresult (EIP-04).
+
+    - SOURCE_CHECKSUM with no source-provided checksum: the source gives nothing to verify the captured response
+      against, IPE_SOURCE_LIMITATION (as SOURCE_TOTAL_RECONCILIATION reports a source without an authoritative total).
+    - A check id this engine does not implement: it cannot be run, so it cannot pass. No controlled reason code names
+      this case (codes.IPE_REASON_CODES), so none is invented: the result is INCONCLUSIVE and the detail says why.
+    - ZERO_ROWS only applies to an empty population ("empty extraction requires positive empty-population proof"):
+      with records it has nothing to prove and is not unresolved.
+    """
+    have = {(c["dimension"], c["check_id"]) for c in checks}
+    out = []
+    for dim, required, known in (("COMPLETENESS", policy.required_completeness_checks, COMPLETENESS_CHECKS),
+                                 ("ACCURACY", policy.required_accuracy_checks, ACCURACY_CHECKS)):
+        for cid in sorted(set(required or [])):
+            if (dim, cid) in have or (cid == "ZERO_ROWS" and not population_empty):
+                continue
+            if cid == "SOURCE_CHECKSUM":
+                out.append({"check_id": cid, "family": "Source integrity", "dimension": dim, "result": I,
+                            "reason_code": "IPE_SOURCE_LIMITATION",
+                            "detail": "required, but the source supplied no checksum to verify the captured response"})
+            elif cid not in known:
+                out.append({"check_id": cid, "family": "Not implemented", "dimension": dim, "result": I,
+                            "reason_code": None,
+                            "detail": "required by the IPE policy, but this engine does not implement the check; "
+                                      "it cannot be run, so it cannot pass"})
+            else:
+                out.append({"check_id": cid, "family": "Unresolved", "dimension": dim, "result": I, "reason_code": None,
+                            "detail": "required by the IPE policy, but no result was recorded for it"})
+    return out
+
+
 def derive_subresult(checks: list[dict], required: bool) -> str:
     if not required:
         return NR
@@ -106,6 +172,33 @@ def derive_overall(policy: IPEPolicyVersion, comp: str, acc: str) -> str:
     return "IPE_VERIFIED"
 
 
+def _coverage(payload: dict, now: datetime) -> tuple[datetime, datetime]:
+    """The period the extraction covers, as the source stated it. It becomes the coverage of the evidence and the period
+    the test result assesses (TIM §08), so it has to be a real period that is over: a source cannot have extracted
+    records of a time that has not come. Checked before anything is written."""
+    out = []
+    for field, default in (("coverage_from", now - timedelta(days=1)), ("coverage_to", now)):
+        value = payload.get(field)
+        try:
+            out.append(ensure_utc(datetime.fromisoformat(value.replace("Z", "+00:00"))) if value else default)
+        except (AttributeError, ValueError, OverflowError):
+            raise HTTPException(422, f"payload.{field} is not an instant") from None
+    start, end = out
+    if end <= start:
+        raise HTTPException(422, "payload.coverage_to must be later than payload.coverage_from")
+    if end > now + CLOCK_SKEW:
+        raise HTTPException(422, "payload.coverage_to is in the future: an extraction covers only what has already happened")
+    return start, end
+
+
+def _valid_until(payload: dict, coverage_to: datetime) -> datetime:
+    """How long the evidence of the extraction counts, as the source stated it. Checked before anything is written."""
+    try:
+        return coverage_to + timedelta(days=payload.get("validity_days", 35))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(422, "payload.validity_days is not a number of days that gives a date") from None
+
+
 def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorInstallation, payload: dict,
                        actor_id: str, ipe_policy: IPEPolicyVersion, test_definition_id: str | None = None) -> dict:
     connector = db.get(ConnectorDefinition, installation.connector_id)
@@ -117,8 +210,8 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
         raise HTTPException(409, "Connector lacks certified extraction/mapping contracts")
     pages = payload.get("pages", [])
     now = datetime.now(timezone.utc)
-    cov_from = ensure_utc(datetime.fromisoformat(payload["coverage_from"].replace("Z", "+00:00"))) if payload.get("coverage_from") else now - timedelta(days=1)
-    cov_to = ensure_utc(datetime.fromisoformat(payload["coverage_to"].replace("Z", "+00:00"))) if payload.get("coverage_to") else now
+    cov_from, cov_to = _coverage(payload, now)
+    valid_until = _valid_until(payload, cov_to)
     boundary = payload.get("consistency_boundary")
     actual_scopes = payload.get("actual_scopes", installation.granted_scopes)
     params = payload.get("parameters", {})
@@ -244,6 +337,7 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
         computed = sha256_hex(canonical_json(raw))
         chk("SOURCE_CHECKSUM", "Source integrity", "ACCURACY", computed == payload["source_checksum"],
             "IPE_SOURCE_CHECKSUM_MISMATCH", "source-provided checksum compared to captured response")
+    checks += unresolved_required_checks(ipe_policy, checks, population_empty=not uniq)  # IPE-REQ-021 (EIP-04)
     comp = derive_subresult([c for c in checks if c["dimension"] == "COMPLETENESS"], ipe_policy.completeness_required)
     acc = derive_subresult([c for c in checks if c["dimension"] == "ACCURACY"], ipe_policy.accuracy_required)
     overall = derive_overall(ipe_policy, comp, acc)
@@ -257,8 +351,10 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     for c in checks:
         if c["result"] != V:
             keys = dups if c["check_id"] == "DUPLICATES" else [r["key"] for r in rejected] if c["check_id"] in ("REJECTED_RECORDS", "FIELD_MAPPING") else []
+            # check_id and anomaly_class are varchar(64); an unresolved policy check id can be any string (EIP-04).
             db.add(IPEAnomaly(tenant_id=tenant_id, source_run_id=run.source_run_id, ipe_evaluation_id=ev.ipe_evaluation_id,
-                              check_id=c["check_id"], anomaly_class=c["reason_code"] or c["check_id"], dimension=c["dimension"],
+                              check_id=c["check_id"][:64], anomaly_class=(c["reason_code"] or c["check_id"])[:64],
+                              dimension=c["dimension"],
                               affected_count=len(keys), affected_keys=keys[:200], severity="HIGH" if c["result"] == F else "MEDIUM"))
     # ---- evidence capture (canonical export; exact canonicalization version recorded)
     export = {"canonicalization": "za-canonical-export-v1", "source_run_id": run.source_run_id,
@@ -266,14 +362,15 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
     art = evd.capture_evidence(db, tenant_id=tenant_id, entity_id=installation.entity_id, content=canonical_json(export),
                                title=f"{connector.name} — {ext.source_object} export", content_type="application/json",
                                origin_class="SYSTEM_DIRECT", acquisition_method="API", provenance_class="P1_SYSTEM_DIRECT",
-                               coverage_from=cov_from, coverage_to=cov_to, valid_until=cov_to + timedelta(days=payload.get("validity_days", 35)),
+                               coverage_from=cov_from, coverage_to=cov_to, valid_until=valid_until,
                                actor_id=actor_id, source_system=connector.key, source_run_id=run.source_run_id,
                                source_observed_at=now, source_checksum=payload.get("source_checksum"),
                                idempotency_key=run.request_fingerprint + str(seq))
     run.evidence_ids = [art.evidence_id]
     run.lifecycle = "COMPLETED"
     run.completed_at = datetime.now(timezone.utc)
-    installation.last_run_at = run.completed_at
+    if outcome == "SUCCESS":  # IPE §17: a failed or partial run raises the freshness risk, it does not refresh anything
+        installation.last_run_at = run.completed_at
     test_run = None
     if test_definition_id:
         td = db.get(TestDefinition, test_definition_id)
@@ -281,21 +378,31 @@ def execute_source_run(db: Session, *, tenant_id: str, installation: ConnectorIn
             result, detail = evaluate_criterion(td.criterion, mapped_sorted)
             if outcome == "FAILED":
                 result, detail = "ERROR", "source extraction error"
+            elif outcome == "PARTIAL" and result == ("PASS" if td.criterion.get("quantifier", "ALL") == "ALL" else "FAIL"):
+                # The part that arrived does not decide it: the rest may hold the exception to an ALL criterion, or the
+                # one record an ANY criterion looks for (IPE §05 PARTIAL "only part of the intended extraction"; EVD
+                # §11 "cannot silently be treated as PASS"). An exception found, or the record found, is decisive.
+                result, detail = "INCONCLUSIVE", f"{detail}; the extraction was partial"
             test_run = TestRun(tenant_id=tenant_id, test_definition_id=td.test_definition_id, occurred_at=now,
                                window_from=cov_from, window_to=cov_to, result=result, source_system=connector.key,
                                source_run_id=run.source_run_id, evidence_ids=[art.evidence_id], detail=detail,
                                record_seq=next_record_seq(db))
             db.add(test_run)
-    emit(db, event_type=f"source_run.{'completed' if outcome != 'PARTIAL' else 'partial'}", aggregate_type="SourceRun",
-         aggregate_id=run.source_run_id, tenant_id=tenant_id, entity_id=installation.entity_id,
-         payload={"connector": connector.key, "build": connector.build_version, "outcome": outcome,
-                  "population_manifest_id": pm.population_manifest_id})
-    emit(db, event_type="ipe.evaluated", aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
-         payload={"source_run_id": run.source_run_id, "completeness": comp, "accuracy": acc, "overall": overall, "reason_codes": reasons})
+    ran = emit(db, event_type=f"source_run.{'completed' if outcome != 'PARTIAL' else 'partial'}", aggregate_type="SourceRun",
+               aggregate_id=run.source_run_id, tenant_id=tenant_id, entity_id=installation.entity_id,
+               payload={"connector": connector.key, "build": connector.build_version, "outcome": outcome,
+                        "population_manifest_id": pm.population_manifest_id})
+    with caused_by(db, ran.event_id):
+        evaluated = emit(db, event_type="ipe.evaluated", aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id,
+                         tenant_id=tenant_id, entity_id=installation.entity_id,
+                         payload={"source_run_id": run.source_run_id, "completeness": comp, "accuracy": acc,
+                                  "overall": overall, "reason_codes": reasons})
     if overall in ("IPE_FAILED", "IPE_INCONCLUSIVE"):
-        emit(db, event_type="ipe.failed" if overall == "IPE_FAILED" else "ipe.inconclusive", aggregate_type="IPEEvaluation",
-             aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
-             payload={"reason_codes": reasons, "affected_evidence_ids": [art.evidence_id]})
+        with caused_by(db, evaluated.event_id):
+            emit(db, event_type="ipe.failed" if overall == "IPE_FAILED" else "ipe.inconclusive",
+                 aggregate_type="IPEEvaluation", aggregate_id=ev.ipe_evaluation_id, tenant_id=tenant_id,
+                 entity_id=installation.entity_id,
+                 payload={"reason_codes": reasons, "affected_evidence_ids": [art.evidence_id]})
     db.flush()
     return {"source_run": run, "population_manifest": pm, "ipe_evaluation": ev, "evidence": art, "test_run": test_run}
 
@@ -369,6 +476,11 @@ def reevaluate(ctx, run: SourceRun, ipe_policy_version_id: str | None = None) ->
                                   "message": "This source run has no evaluation under its own IPE policy to re-derive."})
     checks = [c for c in base.checks if (c["dimension"] == "COMPLETENESS" and c["check_id"] in policy.required_completeness_checks)
               or (c["dimension"] == "ACCURACY" and c["check_id"] in policy.required_accuracy_checks)]
+    # A bound evaluation recorded before every required check had to produce a result (EIP-04) can lack one: the
+    # re-derivation treats it as unresolved, never as passed (IPE-REQ-021).
+    pm = db.execute(select(PopulationManifest).where(PopulationManifest.source_run_id == run.source_run_id)
+                    .order_by(PopulationManifest.population_manifest_id)).scalars().first()
+    checks += unresolved_required_checks(policy, checks, population_empty=pm is not None and pm.unique_identity_count == 0)
     comp = derive_subresult([c for c in checks if c["dimension"] == "COMPLETENESS"], policy.completeness_required)
     acc = derive_subresult([c for c in checks if c["dimension"] == "ACCURACY"], policy.accuracy_required)
     ev = IPEEvaluation(tenant_id=run.tenant_id, source_run_id=run.source_run_id, ipe_policy_version_id=policy.ipe_policy_version_id,

@@ -11,9 +11,10 @@ import uuid
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer,
-                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index)
-from sqlalchemy.orm import Mapped, mapped_column
+                        LargeBinary, Numeric, String, Text, UniqueConstraint, Index, event, func, inspect, select, text)
+from sqlalchemy.orm import Mapped, Session, mapped_column, validates
 
+from . import codes
 from .db import Base
 
 
@@ -31,6 +32,32 @@ def _id():
 
 
 TS = DateTime(timezone=True)
+
+
+def _controlled(**dimension_of: str):
+    """GLS-REQ-001 ("Every controlled state stored or emitted by Assure MUST use a code defined in an approved dictionary
+    version") at the persistence boundary: a validator on the model's controlled-state attributes, field -> ZA-GLS-001
+    dimension (codes.DIMENSIONS, codes.DICTIONARY_VERSION). Every write of the attribute, by any writer (engine, router,
+    seed or a direct ORM construction), goes through codes.assert_code with the exact value that will be stored, before
+    it can be flushed: an undeclared code raises its ValueError and nothing is stored. Exact match, no normalisation
+    (case and spelling as written) and no substitution. A column default is a dictionary code and is not an attribute
+    write; None is left to the column's NOT NULL. Declare it in the model body: `_codes = _controlled(state="...")`."""
+    @validates(*dimension_of)
+    def check(self, key: str, value):
+        return value if value is None else codes.assert_code(dimension_of[key], value)
+    return check
+
+
+def _reason_coded(*fields: str):
+    """GLS-REQ-008 ("Unknown/missing material facts MUST use explicit reason codes; semantic nulls are prohibited") at
+    the persistence boundary, as _controlled is for the state dimensions: every write of these attributes goes through
+    codes.assert_reason_code (codes.REASON_CODES, ZA-GLS-001 §08) with the exact value stored, so an unregistered code
+    raises its ValueError and nothing is stored. No normalisation or substitution; None is left to the column's NOT
+    NULL. Declare it in the model body: `_reasons = _reason_coded("reason_code")`."""
+    @validates(*fields)
+    def check(self, key: str, value):
+        return value if value is None else codes.assert_reason_code(value)
+    return check
 
 
 # ---------------------------------------------------------------- platform
@@ -60,6 +87,36 @@ class OutboxEvent(Base):
     published_at: Mapped[datetime | None] = mapped_column(TS)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
 
+    @property
+    def recorded_at(self) -> datetime:
+        """When the event was recorded. ``available_at`` starts as that time, and moves when a delivery is retried; the
+        time itself is kept in the payload's ``meta`` (app/platform.py emit), which rows older than it do not have."""
+        at = ((self.payload or {}).get("meta") or {}).get("recorded_at")
+        return datetime.fromisoformat(at.replace("Z", "+00:00")) if at else self.available_at
+
+    @property
+    def data(self) -> dict:
+        """What the event says: the fields its type declares (app/events.py), without ``meta``."""
+        return {k: v for k, v in (self.payload or {}).items() if k != "meta"}
+
+
+# The delivery columns, all that the publisher's database role may write (migration 0007 PUBLISHER_COLUMNS).
+OUTBOX_DELIVERY_COLUMNS = frozenset({"published_at", "attempts", "available_at"})
+
+
+@event.listens_for(OutboxEvent, "before_update")
+def _recorded_events_do_not_change(_mapper, _connection, target: OutboxEvent) -> None:
+    """A recorded event is never changed or removed (EVT-REQ-016, -050): only its delivery is updated. Engines also read
+    past events as the record of when something became known. SQL that bypasses the model is not checked: the runtime
+    role may still update its own organisation's rows (withdrawing that right needs a migration)."""
+    if {a.key for a in inspect(target).attrs if a.history.has_changes()} - OUTBOX_DELIVERY_COLUMNS:
+        raise RuntimeError("a recorded domain event cannot be changed")
+
+
+@event.listens_for(OutboxEvent, "before_delete")
+def _recorded_events_are_kept(_mapper, _connection, _target: OutboxEvent) -> None:
+    raise RuntimeError("a recorded domain event cannot be deleted")
+
 
 class IdempotencyRecord(Base):
     __tablename__ = "platform_idempotency_record"
@@ -71,6 +128,29 @@ class IdempotencyRecord(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     result_ref: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class PlatformRetryRecord(Base):
+    """SA5 BE-04 (decision A13, migration 0022): an Idempotency-Key a Super Admin sent with one of the four organisation
+    registry writes. Platform scope, not tenant scope: an organisation being created has no tenant yet. Unique per
+    operation, principal and key, so another principal's key never answers with this one's result. It holds the request
+    fingerprint, the result reference (the organisation) and the original status code, never a response body or a
+    credential (A13 fields 5 and 12). Reachable only under the signed ``platform_retry`` capability, and only the rows
+    of the principal the context names (migration 0022)."""
+    __tablename__ = "platform_registry_retry"
+    __table_args__ = (UniqueConstraint("operation_code", "principal_id", "idempotency_key",
+                                       name="uq_platform_registry_retry_key"),
+                      CheckConstraint("response_status BETWEEN 200 AND 299", name="ck_platform_registry_retry_status"),
+                      CheckConstraint("expires_at > created_at", name="ck_platform_registry_retry_expiry"))
+    id: Mapped[str] = _id()
+    operation_code: Mapped[str] = mapped_column(String(64))
+    principal_id: Mapped[str] = mapped_column(String(36))
+    idempotency_key: Mapped[str] = mapped_column(String(200))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    result_ref: Mapped[str] = mapped_column(String(64))
+    response_status: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
 
 
 class AuditEvent(Base):
@@ -100,6 +180,12 @@ class Cell(Base):
     isolation_tier: Mapped[str] = mapped_column(String(32), default="POOLED")
 
 
+# Organisation lifecycle (app/routers/platform.py STATUSES). A self-registered organisation starts PENDING_REVIEW: its
+# people may sign in, but every API route refuses them (app/security.py get_ctx) until the Super Admin approves it
+# (ACTIVE) or rejects it (REJECTED, final). SUSPENDED is the reversible deactivated state of an approved organisation.
+ORG_ACTIVE, ORG_PENDING_REVIEW, ORG_SUSPENDED, ORG_REJECTED = "ACTIVE", "PENDING_REVIEW", "SUSPENDED", "REJECTED"
+
+
 class Tenant(Base):
     __tablename__ = "org_tenant"
     tenant_id: Mapped[str] = _id()
@@ -108,6 +194,12 @@ class Tenant(Base):
     isolation_tier: Mapped[str] = mapped_column(String(32), default="POOLED")
     status: Mapped[str] = mapped_column(String(32), default="ACTIVE")
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    # Migration 0019: the organisation's profile as its registrant gave it (app/registration.py). Descriptive only.
+    website: Mapped[str | None] = mapped_column(String(300))
+    industry: Mapped[str | None] = mapped_column(String(48))
+    size_band: Mapped[str | None] = mapped_column(String(16))
+    business_phone: Mapped[str | None] = mapped_column(String(40))
+    business_address: Mapped[str | None] = mapped_column(String(300))
 
 
 class LegalEntity(Base):
@@ -134,8 +226,59 @@ class Subject(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class UnitPlacementError(codes.ClientSafeValueError):
+    """A unit is not under a legal entity of its own organisation. The message is for the caller (422, app/main.py)."""
+
+
+@event.listens_for(Session, "before_flush")
+def _units_stay_under_their_legal_entity(db: Session, _context, _instances) -> None:
+    """TEN-REQ-003 / FR-ORG-002: a unit (any Subject) belongs to a legal entity of its own organisation, and its parent
+    and the units under it belong to that same entity; it never changes organisation. Checked before anything is
+    written, for every writer that uses the model (API, engine, seed, script), when a unit is added or its organisation,
+    entity or parent changes; so a refused placement writes nothing. A row whose placement does not change is left as it
+    is.
+
+    Rows of the same flush count as they will be stored, others as they are stored now. The database has no foreign key
+    on these columns, so SQL that bypasses the model is not checked."""
+    def changed(unit: Subject, *fields: str) -> bool:
+        state = inspect(unit)
+        return state.pending or any(state.attrs[f].history.has_changes() for f in fields)
+
+    placed = [s for s in (*db.new, *db.dirty)
+              if isinstance(s, Subject) and changed(s, "tenant_id", "entity_id", "parent_subject_id")]
+    if not placed:
+        return
+    units = {s.subject_id: s for s in placed}
+    entities = {e.entity_id: e for e in db.new if isinstance(e, LegalEntity) and e.entity_id}
+    stored = select(Subject.subject_id, Subject.tenant_id, Subject.entity_id)
+    for unit in placed:
+        if inspect(unit).persistent and changed(unit, "tenant_id"):
+            raise UnitPlacementError("A unit cannot be moved to another organisation. Nothing was saved.")
+        entity = entities.get(unit.entity_id) or db.execute(
+            select(LegalEntity.tenant_id).where(LegalEntity.entity_id == unit.entity_id)).first()
+        if entity is None or entity.tenant_id != unit.tenant_id:
+            raise UnitPlacementError("The legal entity was not found in this organisation. Nothing was saved.")
+        if unit.parent_subject_id is not None:
+            parent = units.get(unit.parent_subject_id) or db.execute(
+                stored.where(Subject.subject_id == unit.parent_subject_id)).first()
+            if parent is None or parent.tenant_id != unit.tenant_id:
+                raise UnitPlacementError("The parent unit was not found in this organisation. Nothing was saved.")
+            if parent.entity_id != unit.entity_id:
+                raise UnitPlacementError("The parent unit belongs to another legal entity. Choose a parent under the "
+                                         "same legal entity as the unit. Nothing was saved.")
+        if inspect(unit).persistent and changed(unit, "entity_id"):
+            under = db.execute(stored.where(Subject.parent_subject_id == unit.subject_id)).all()
+            if any(c.subject_id not in units and c.entity_id != unit.entity_id for c in under):
+                raise UnitPlacementError("Other units sit under this unit and would stay with the previous legal "
+                                         "entity. Nothing was saved.")
+
+
+ACCOUNT_ACTIVE, ACCOUNT_DEACTIVATED = "ACTIVE", "DEACTIVATED"
+
+
 class Actor(Base):
     __tablename__ = "org_actor"
+    __table_args__ = (CheckConstraint("status IN ('ACTIVE', 'DEACTIVATED')", name="ck_org_actor_status"),)
     actor_id: Mapped[str] = _id()
     tenant_id: Mapped[str | None] = mapped_column(String(36), index=True)  # null = Zoiko content/platform staff
     actor_type: Mapped[str] = mapped_column(String(32))
@@ -144,6 +287,93 @@ class Actor(Base):
     # Cache of the current organisation-/platform-wide roles since migration 0009; authority is iam_role_assignment.
     roles: Mapped[list] = mapped_column(JSON, default=list)
     authority_basis: Mapped[str | None] = mapped_column(String(200))
+    # SA5 BE-02 (migration 0015): a DEACTIVATED account is refused at sign-in and on every request, and its sessions are
+    # revoked when it is deactivated (app/iam.py set_account_status). Its role assignments are left as they are.
+    status: Mapped[str] = mapped_column(String(16), default=ACCOUNT_ACTIVE, server_default=ACCOUNT_ACTIVE)
+    # Migration 0018: the job title a self-registered account gave (app/registration.py). Descriptive only: it confers
+    # nothing, and authority comes from the role registry alone.
+    job_title: Mapped[str | None] = mapped_column(String(120))
+
+
+APPOINTMENT_PENDING, APPOINTMENT_APPROVED, APPOINTMENT_REJECTED = "PENDING", "APPROVED", "REJECTED"
+
+
+class AdminAppointment(Base):
+    """A Super Admin's request to appoint an Organisation Admin (TENANT_OWNER) to an organisation that already has an
+    active one, and the independent decision on it by another Super Admin (migration 0020; ZA-IAM-001 §18 "cannot
+    self-approve"). Nothing here confers access: the account and its role are created only when the request is
+    APPROVED (``actor_id``). The decider can never be the requester (CHECK). Organisation-scoped (tenant_isolation), so
+    a request is written and decided under the target organisation's scope, as every other Super Admin write is."""
+    __tablename__ = "org_admin_appointment"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'APPROVED', 'REJECTED')", name="ck_org_admin_appointment_status"),
+        CheckConstraint("(status = 'PENDING') = (decided_at IS NULL)", name="ck_org_admin_appointment_decided"),
+        CheckConstraint("decided_by IS NULL OR decided_by <> requested_by", name="ck_org_admin_appointment_independent"),
+        CheckConstraint("(status = 'APPROVED') = (actor_id IS NOT NULL)", name="ck_org_admin_appointment_account"),
+        CheckConstraint("expires_at > requested_at", name="ck_org_admin_appointment_expiry"),
+    )
+    appointment_id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("org_tenant.tenant_id"), index=True)
+    email: Mapped[str] = mapped_column(String(200))
+    display_name: Mapped[str] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(16), default=APPOINTMENT_PENDING)
+    requested_by: Mapped[str] = mapped_column(String(36))
+    requested_session_id: Mapped[str] = mapped_column(String(36))
+    requested_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    decided_by: Mapped[str | None] = mapped_column(String(36))
+    decided_at: Mapped[datetime | None] = mapped_column(TS)
+    decided_session_id: Mapped[str | None] = mapped_column(String(36))
+    decision_reason: Mapped[str | None] = mapped_column(Text)
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+
+
+INVITATION_PENDING, INVITATION_ACCEPTED, INVITATION_REVOKED = "PENDING", "ACCEPTED", "REVOKED"
+
+
+class Invitation(Base):
+    """An organisation's invitation of a new person (migration 0024; ZA-IAM-001 WF-IAM-01 "Invite/link identity",
+    TenantMembership source "invite"; app/invitations.py). An Organisation Admin or a security administrator invites
+    someone by email, optionally with the role assignments they would grant (``roles``: role, scope, validity), each of
+    which the inviter must be able to grant under app/iam.py ASSIGNABILITY. Nothing here confers access: the account is
+    created, and the roles granted, only when the invitee accepts with the emailed single-use link, and only those roles
+    the inviter can still grant then. A separate workflow from the Super Admin's Organisation Admin appointment
+    (org_admin_appointment), which it never uses.
+
+    Only the SHA-256 of the current link is held (``token_hash``); a resend replaces it, so every earlier link stops
+    working. Expiry is ``expires_at`` (EXPIRED is derived, never stored). One PENDING invitation per address per
+    organisation (partial unique index). Organisation-scoped (tenant_isolation); the public link lookup reads it under the
+    signed ``auth`` capability (policy invitation_lookup, SELECT only)."""
+    __tablename__ = "org_invitation"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'ACCEPTED', 'REVOKED')", name="ck_org_invitation_status"),
+        CheckConstraint("principal_type IN ('HUMAN')", name="ck_org_invitation_principal_type"),
+        CheckConstraint("(status = 'ACCEPTED') = (accepted_at IS NOT NULL AND accepted_actor_id IS NOT NULL)",
+                        name="ck_org_invitation_accepted"),
+        CheckConstraint("(status = 'REVOKED') = (revoked_at IS NOT NULL AND revoked_by IS NOT NULL)",
+                        name="ck_org_invitation_revoked"),
+        CheckConstraint("expires_at > created_at", name="ck_org_invitation_expiry"),
+    )
+    invitation_id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("org_tenant.tenant_id"), index=True)
+    email: Mapped[str] = mapped_column(String(200))  # trimmed and lower-cased by the API
+    display_name: Mapped[str] = mapped_column(String(120))
+    principal_type: Mapped[str] = mapped_column(String(32), default="HUMAN")
+    roles: Mapped[list] = mapped_column(JSON, default=list)  # [{role_code, scope_type, scope_id, valid_from, valid_to}]
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default=INVITATION_PENDING)
+    invited_by: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    send_count: Mapped[int] = mapped_column(Integer, default=1)
+    last_sent_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_sent_by: Mapped[str] = mapped_column(String(36))
+    accepted_at: Mapped[datetime | None] = mapped_column(TS)
+    accepted_actor_id: Mapped[str | None] = mapped_column(String(36))
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+    revoked_by: Mapped[str | None] = mapped_column(String(36))
+    revoke_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class AuthCredential(Base):
@@ -169,6 +399,218 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(TS)
     revoked_at: Mapped[datetime | None] = mapped_column(TS)
     user_agent: Mapped[str | None] = mapped_column(String(300))
+    # SA5 BE-01 / SA1 BE-07 (migration 0016): when this session passed a WebAuthn step-up (ZA-IAM-001 IAM-REQ-006). A
+    # step-up always starts a new session (§03: new session ID after step-up), so it is set only when the row is created.
+    step_up_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+# ---------------------------------------------------------------- WebAuthn step-up (SA1 BE-07 minimal slice; 0016)
+WEBAUTHN_PURPOSES = ("REGISTER", "STEP_UP")
+
+
+class AuthWebauthnCredential(Base):
+    """A platform principal's WebAuthn authenticator (security key or passkey), used for privileged step-up
+    (ZA-IAM-001 IAM-REQ-006, IAM-ADR-05). Only the public key is held; the private key never leaves the authenticator.
+    An identity table: reachable only under the signed `auth` capability (migration 0016, as 0007 for auth_session)."""
+    __tablename__ = "auth_webauthn_credential"
+    id: Mapped[str] = _id()
+    credential_id: Mapped[str] = mapped_column(String(1400), unique=True, index=True)  # base64url, as issued
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    public_key: Mapped[bytes] = mapped_column(LargeBinary)  # COSE_Key
+    sign_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    label: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(TS)
+    # Set by the key-revocation and recovery routes (app/step_up.py, migration 0017); never cleared.
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthWebauthnChallenge(Base):
+    """A single-use WebAuthn challenge, bound to the principal and the session that asked for it, with a short life.
+    ADD_KEY, REVOKE_KEY and APPROVE_RECOVERY challenges authorise one operation with an enrolled key; ``subject_id``
+    names what that operation acts on (migration 0017). PLATFORM_ACTION challenges (migration 0020) authorise one
+    platform write: ``action`` names the operation (app/security.py STEP_UP_ACTIONS) and ``subject_id`` its target, and
+    the answer is consumed in the same transaction as that write (app/step_up.py consume_action_proof)."""
+    __tablename__ = "auth_webauthn_challenge"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('REGISTER', 'STEP_UP', 'ADD_KEY', 'REVOKE_KEY', 'APPROVE_RECOVERY', "
+                        "'PLATFORM_ACTION')", name="ck_auth_webauthn_challenge_purpose"),
+        CheckConstraint("(purpose = 'PLATFORM_ACTION') = (action IS NOT NULL)", name="ck_auth_webauthn_challenge_action"),
+    )
+    challenge_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    purpose: Mapped[str] = mapped_column(String(16))
+    challenge: Mapped[str] = mapped_column(String(128))  # base64url
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+    subject_id: Mapped[str | None] = mapped_column(String(36))
+    action: Mapped[str | None] = mapped_column(String(64))
+
+
+class AuthEnrolmentCode(Base):
+    """A single-use code that authorises enrolling a security key without one already enrolled (BE-01 F1, migration
+    0017): FIRST_KEY codes come from the operator command (app/enrolment.py), RECOVERY codes from an independent
+    approver (or, in an emergency, the operator command under dual control). Only the SHA-256 of the code is held."""
+    __tablename__ = "auth_enrolment_code"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('FIRST_KEY', 'RECOVERY')", name="ck_auth_enrolment_code_purpose"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_enrolment_code_expiry"),
+        CheckConstraint("(used_at IS NULL) = (used_session_id IS NULL AND used_credential_id IS NULL)",
+                        name="ck_auth_enrolment_code_use"),
+    )
+    code_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    purpose: Mapped[str] = mapped_column(String(16))
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    issued_by: Mapped[str] = mapped_column(String(300))
+    issuer_actor_id: Mapped[str | None] = mapped_column(String(36))
+    request_id: Mapped[str | None] = mapped_column(String(36))
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+    used_session_id: Mapped[str | None] = mapped_column(String(36))
+    used_credential_id: Mapped[str | None] = mapped_column(String(36))
+    revoked_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthRecoveryRequest(Base):
+    """A platform principal's request to replace lost security keys, and the independent decision on it (BE-01 F1,
+    migration 0017). The decider can never be the requester (ZA-IAM-001 §18)."""
+    __tablename__ = "auth_recovery_request"
+    __table_args__ = (
+        CheckConstraint("status IN ('PENDING', 'APPROVED', 'REJECTED')", name="ck_auth_recovery_request_status"),
+        CheckConstraint("(status = 'PENDING') = (decided_at IS NULL)", name="ck_auth_recovery_request_decided"),
+        CheckConstraint("decided_by IS NULL OR decided_by <> actor_id", name="ck_auth_recovery_request_independent"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_recovery_request_expiry"),
+    )
+    request_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    session_id: Mapped[str] = mapped_column(String(36))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    decided_by: Mapped[str | None] = mapped_column(String(36))
+    decided_at: Mapped[datetime | None] = mapped_column(TS)
+    decided_session_id: Mapped[str | None] = mapped_column(String(36))
+    decision_reason: Mapped[str | None] = mapped_column(Text)
+
+
+# ---------------------------------------------------------------- self-registration and federated sign-in (0018)
+# Identity tables, like auth_session: reachable only under the signed `auth` capability (FORCE RLS, migration 0018).
+AUTH_TOKEN_PURPOSES = ("VERIFY_EMAIL", "ONBOARDING", "RESET_PASSWORD", "ADMIN_ENROLMENT")
+FEDERATION_OUTCOMES = ("SIGNED_IN", "ONBOARDING", "VERIFY_EMAIL", "LINK_REQUIRED", "REFUSED")
+
+
+class AuthRegistration(Base):
+    """A self-service registration before it becomes an account (app/registration.py). It holds what the registrant
+    gave and how they authenticate (a password hash, or a federated identity: issuer + subject), until the email is
+    verified and onboarding creates the organisation, the account and its Organisation Admin role. Nothing here confers
+    any access: there is no actor, session or role until ``completed_at``. One registration per email address."""
+    __tablename__ = "auth_registration"
+    __table_args__ = (
+        CheckConstraint("(completed_at IS NULL) = (actor_id IS NULL)", name="ck_auth_registration_completion"),
+        CheckConstraint("password_hash IS NOT NULL OR identity_subject IS NOT NULL", name="ck_auth_registration_method"),
+        CheckConstraint("(identity_issuer IS NULL) = (identity_subject IS NULL)", name="ck_auth_registration_identity"),
+        UniqueConstraint("identity_issuer", "identity_subject", name="uq_auth_registration_identity"),
+    )
+    registration_id: Mapped[str] = _id()
+    email: Mapped[str] = mapped_column(String(200), unique=True, index=True)  # trimmed and lower-cased by the API
+    display_name: Mapped[str] = mapped_column(String(120))
+    company_name: Mapped[str | None] = mapped_column(String(200))
+    job_title: Mapped[str | None] = mapped_column(String(120))
+    password_hash: Mapped[str | None] = mapped_column(String(300))
+    provider: Mapped[str | None] = mapped_column(String(32))
+    identity_issuer: Mapped[str | None] = mapped_column(String(300))
+    identity_subject: Mapped[str | None] = mapped_column(String(255))
+    terms_version: Mapped[str | None] = mapped_column(String(64))
+    terms_accepted_at: Mapped[datetime | None] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    email_verified_at: Mapped[datetime | None] = mapped_column(TS)
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(TS)
+    completed_at: Mapped[datetime | None] = mapped_column(TS)
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+    # Migration 0019: the organisation details the registrant gave (app/registration.py OrganisationDetails), held until
+    # the email is verified and the organisation is created; and the Privacy Policy acceptance, apart from the Terms.
+    organisation: Mapped[dict | None] = mapped_column(JSON)
+    privacy_accepted_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthToken(Base):
+    """A single-use, short-lived token sent by email (VERIFY_EMAIL, RESET_PASSWORD, ADMIN_ENROLMENT) or returned once to
+    the person who proved who they are (ONBOARDING). Only the SHA-256 of the token is held; it names a registration or an
+    account. ADMIN_ENROLMENT (migration 0020): the link an appointed Organisation Admin sets their first password with;
+    the platform never sees or returns a password for them (app/routers/platform.py)."""
+    __tablename__ = "auth_token"
+    __table_args__ = (
+        CheckConstraint("purpose IN ('VERIFY_EMAIL', 'ONBOARDING', 'RESET_PASSWORD', 'ADMIN_ENROLMENT')",
+                        name="ck_auth_token_purpose"),
+        CheckConstraint("(registration_id IS NULL) <> (actor_id IS NULL)", name="ck_auth_token_subject"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_token_expiry"),
+    )
+    token_id: Mapped[str] = _id()
+    purpose: Mapped[str] = mapped_column(String(16))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    registration_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    actor_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthIdentity(Base):
+    """A federated identity (OpenID Connect issuer + subject) that signs in as an account. Keyed by issuer and subject,
+    never by email (ZA-IAM-001 IAM-REQ-003/004; docs/frontend-backend-build-plan.md: no auto-linking): a link is made
+    only by onboarding a registration that began with this identity, or by the account holder's password."""
+    __tablename__ = "auth_identity"
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_auth_identity_issuer_subject"),)
+    identity_id: Mapped[str] = _id()
+    actor_id: Mapped[str] = mapped_column(String(36), index=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    issuer: Mapped[str] = mapped_column(String(300))
+    subject: Mapped[str] = mapped_column(String(255))
+    email_at_link: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(TS)
+
+
+class AuthFederationFlow(Base):
+    """One OpenID Connect sign-in attempt (authorization code + PKCE + nonce), from the start request to the hand-over
+    of its outcome to the browser that started it (``binding_hash``). Short-lived; the state, handoff and link ticket
+    are held as SHA-256 hashes only."""
+    __tablename__ = "auth_federation_flow"
+    __table_args__ = (
+        CheckConstraint("outcome IS NULL OR outcome IN ('SIGNED_IN', 'ONBOARDING', 'VERIFY_EMAIL', 'LINK_REQUIRED', "
+                        "'REFUSED')", name="ck_auth_federation_flow_outcome"),
+        CheckConstraint("expires_at > created_at", name="ck_auth_federation_flow_expiry"),
+    )
+    flow_id: Mapped[str] = _id()
+    provider: Mapped[str] = mapped_column(String(32))
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    binding_hash: Mapped[str] = mapped_column(String(64))
+    code_verifier: Mapped[str] = mapped_column(String(128))
+    nonce: Mapped[str] = mapped_column(String(64))
+    next_path: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    callback_at: Mapped[datetime | None] = mapped_column(TS)
+    outcome: Mapped[str | None] = mapped_column(String(16))
+    reason: Mapped[str | None] = mapped_column(String(64))
+    actor_id: Mapped[str | None] = mapped_column(String(36))
+    registration_id: Mapped[str | None] = mapped_column(String(36))
+    identity_issuer: Mapped[str | None] = mapped_column(String(300))
+    identity_subject: Mapped[str | None] = mapped_column(String(255))
+    identity_email: Mapped[str | None] = mapped_column(String(200))
+    handoff_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    handoff_expires_at: Mapped[datetime | None] = mapped_column(TS)
+    exchanged_at: Mapped[datetime | None] = mapped_column(TS)
+    link_ticket_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    linked_at: Mapped[datetime | None] = mapped_column(TS)
 
 
 # ---------------------------------------------------------------- IAM role registry (ZA-IAM-001 §02, §22; 0009)
@@ -195,7 +637,7 @@ class RoleAssignment(Base):
     valid_from: Mapped[datetime] = mapped_column(TS)
     valid_to: Mapped[datetime | None] = mapped_column(TS)
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
-    source: Mapped[str] = mapped_column(String(32))  # MIGRATION, BOOTSTRAP, SEED, PLATFORM_APPOINTMENT, ADMIN
+    source: Mapped[str] = mapped_column(String(32))  # MIGRATION, BOOTSTRAP, SEED, PLATFORM_APPOINTMENT, ADMIN, SELF_REGISTRATION
     granted_by: Mapped[str | None] = mapped_column(String(36))
     reason: Mapped[str | None] = mapped_column(Text)
     record_seq: Mapped[int] = mapped_column(BigInteger, index=True)
@@ -235,6 +677,7 @@ class ContentRelease(Base):
     content_release_id: Mapped[str] = _id()
     label: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), default="PUBLISHED")
+    _codes = _controlled(status="content_lifecycle")  # GLS-REQ-001
     manifest: Mapped[dict] = mapped_column(JSON)
     manifest_hash: Mapped[str] = mapped_column(String(64))
     signature: Mapped[str] = mapped_column(Text)
@@ -262,6 +705,7 @@ class RegulatorySource(Base):
     publication_date: Mapped[date | None] = mapped_column(Date)
     effective_date: Mapped[date | None] = mapped_column(Date)
     lifecycle: Mapped[str] = mapped_column(String(32), default="INGESTED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
     fetched_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
     record_seq: Mapped[int] = mapped_column(BigInteger)
 
@@ -274,6 +718,7 @@ class Instrument(Base):
     jurisdiction: Mapped[str] = mapped_column(String(32))
     authority: Mapped[str] = mapped_column(String(200))
     coverage_mode: Mapped[str] = mapped_column(String(32), default="ENCODED")
+    _codes = _controlled(coverage_mode="coverage_mode")  # GLS-REQ-001
     regime_owner: Mapped[str | None] = mapped_column(String(120))
 
 
@@ -289,6 +734,7 @@ class RequirementVersion(Base):
     valid_from: Mapped[date] = mapped_column(Date)  # LEGAL_DATE_RANGE
     valid_to: Mapped[date | None] = mapped_column(Date)
     lifecycle: Mapped[str] = mapped_column(String(32), default="REVIEW_REQUIRED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
     origin: Mapped[str] = mapped_column(String(32), default="ZOIKO_ENCODED")
     content_release_id: Mapped[str | None] = mapped_column(String(36))
     reviewed_by: Mapped[str | None] = mapped_column(String(36))
@@ -309,6 +755,7 @@ class Provision(Base):
     evidence_expectation: Mapped[str | None] = mapped_column(Text)
     semantic_origin: Mapped[str] = mapped_column(String(32), default="ZOIKO_ENCODED")
     lifecycle: Mapped[str] = mapped_column(String(32), default="REVIEW_REQUIRED")
+    _codes = _controlled(lifecycle="content_lifecycle")  # GLS-REQ-001
 
 
 class ObligationDefinition(Base):
@@ -320,6 +767,7 @@ class ObligationDefinition(Base):
     provision_ids: Mapped[list] = mapped_column(JSON, default=list)
     subject_type: Mapped[str] = mapped_column(String(40))
     coverage_mode: Mapped[str] = mapped_column(String(32), default="ENCODED")
+    _codes = _controlled(coverage_mode="coverage_mode")  # GLS-REQ-001
     schedule_kind: Mapped[str] = mapped_column(String(32), default="CONTINUOUS")  # CONTINUOUS, RECURRING, EVENT_TRIGGERED
     recurrence_days: Mapped[int | None] = mapped_column(Integer)
     material: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -396,6 +844,7 @@ class RuleVersion(Base):
     source_mappings: Mapped[list] = mapped_column(JSON, default=list)
     golden_vectors: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(32), default="PUBLISHED")
+    _codes = _controlled(status="content_lifecycle", coverage_mode="coverage_mode")  # GLS-REQ-001
     content_release_id: Mapped[str] = mapped_column(String(36))
     draft_id: Mapped[str | None] = mapped_column(String(36))
     record_seq: Mapped[int] = mapped_column(BigInteger)
@@ -479,6 +928,7 @@ class ApplicabilityEvaluation(Base):
     input_bundle_hash: Mapped[str] = mapped_column(String(64))
     evaluation_key: Mapped[str] = mapped_column(String(64))
     outcome: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(outcome="applicability_outcome")  # GLS-REQ-001
     trace: Mapped[dict] = mapped_column(JSON)
     missing_facts: Mapped[list] = mapped_column(JSON, default=list)
     non_material_unknowns: Mapped[list] = mapped_column(JSON, default=list)
@@ -498,6 +948,7 @@ class ApplicabilityDetermination(Base):
     evaluation_id: Mapped[str] = mapped_column(String(36))
     outcome: Mapped[str] = mapped_column(String(32))
     state: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(outcome="applicability_outcome", state="determination_state")  # GLS-REQ-001
     basis: Mapped[str | None] = mapped_column(Text)
     needs_review: Mapped[bool] = mapped_column(Boolean, default=False)
     review_reason: Mapped[str | None] = mapped_column(Text)
@@ -545,6 +996,7 @@ class FactRequest(Base):
     subject_id: Mapped[str] = mapped_column(String(36))
     fact_definition_id: Mapped[str] = mapped_column(String(36))
     reason_code: Mapped[str] = mapped_column(String(48))
+    _reasons = _reason_coded("reason_code")  # GLS-REQ-008; ZA-APP-001 §06 "or other GLS-approved code"
     owner_role: Mapped[str] = mapped_column(String(64))
     due_at: Mapped[datetime] = mapped_column(TS)
     status: Mapped[str] = mapped_column(String(32), default="OPEN")
@@ -566,6 +1018,7 @@ class ObligationInstance(Base):
     attestation_id: Mapped[str] = mapped_column(String(36))
     owner_actor_id: Mapped[str | None] = mapped_column(String(36))
     lifecycle: Mapped[str] = mapped_column(String(32), default="ADOPTED")
+    _codes = _controlled(lifecycle="obligation_lifecycle")  # GLS-REQ-001
     valid_from: Mapped[datetime] = mapped_column(TS)
     valid_to: Mapped[datetime | None] = mapped_column(TS)
     record_from_seq: Mapped[int] = mapped_column(BigInteger)
@@ -673,6 +1126,7 @@ class TestRun(Base):
     window_from: Mapped[datetime] = mapped_column(TS)
     window_to: Mapped[datetime] = mapped_column(TS)
     result: Mapped[str] = mapped_column(String(16))
+    _codes = _controlled(result="test_result")  # GLS-REQ-001
     source_system: Mapped[str] = mapped_column(String(80))
     external_status: Mapped[str | None] = mapped_column(String(64))  # vendor "PASS" kept as input only
     source_run_id: Mapped[str | None] = mapped_column(String(36))
@@ -723,6 +1177,7 @@ class ControlEvaluation(Base):
     window_to: Mapped[datetime] = mapped_column(TS)
     record_cutoff_seq: Mapped[int] = mapped_column(BigInteger)
     state: Mapped[str] = mapped_column(String(32))
+    _codes = _controlled(state="control_operating_state")  # GLS-REQ-001
     reason_codes: Mapped[list] = mapped_column(JSON)
     inputs: Mapped[dict] = mapped_column(JSON)
     precedence_rule: Mapped[str] = mapped_column(String(64))
@@ -764,6 +1219,7 @@ class ExceptionRecord(Base):
     target_id: Mapped[str] = mapped_column(String(36))
     reason: Mapped[str] = mapped_column(Text)
     state: Mapped[str] = mapped_column(String(32), default="DRAFT")
+    _codes = _controlled(state="exception_workflow")  # GLS-REQ-001
     requested_by: Mapped[str] = mapped_column(String(36))
     approved_by: Mapped[str | None] = mapped_column(String(36))
     valid_from: Mapped[datetime] = mapped_column(TS)
@@ -809,6 +1265,7 @@ class Issue(Base):
     severity: Mapped[str] = mapped_column(String(16), default="MEDIUM")
     priority: Mapped[str] = mapped_column(String(8), default="P2")
     state: Mapped[str] = mapped_column(String(32), default="OPEN")
+    _codes = _controlled(state="issue_workflow")  # GLS-REQ-001
     source_ref_type: Mapped[str] = mapped_column(String(48))
     source_ref_id: Mapped[str] = mapped_column(String(36))
     owner_actor_id: Mapped[str | None] = mapped_column(String(36))
@@ -1277,3 +1734,23 @@ class PolicyDecisionReceipt(Base):
 
 Index("ix_fact_current", FactAssertion.tenant_id, FactAssertion.subject_id,
       FactAssertion.fact_definition_id, FactAssertion.record_to_seq)
+# SA5 BE-03 (migration 0014): one account per email address, compared case-insensitively, across every organisation and
+# the platform. The SA1 audit's DDL as approved on 3 December 2026: a unique index on lower(org_actor.email).
+ACTOR_EMAIL_INDEX = "uq_org_actor_email_lower"
+Index(ACTOR_EMAIL_INDEX, func.lower(Actor.email), unique=True)
+# Migration 0024: at most one PENDING invitation per address per organisation (app/invitations.py answers 409).
+INVITATION_PENDING_INDEX = "uq_org_invitation_pending_email"
+Index(INVITATION_PENDING_INDEX, Invitation.tenant_id, Invitation.email, unique=True,
+      postgresql_where=Invitation.status == "PENDING", sqlite_where=Invitation.status == "PENDING")
+# Migration 0025 (T4.11/T4.12): read-path indexes, each measured on PostgreSQL before it was added (the revision's
+# docstring gives the queries and the measurements). None is unique: revisions, retries and ties share keys.
+Index("ix_obligation_instance_subject", ObligationInstance.tenant_id, ObligationInstance.subject_id)
+Index("ix_source_run_installation_started", SourceRun.installation_id, SourceRun.started_at)
+Index("ix_control_evaluation_digest", ControlEvaluation.tenant_id, ControlEvaluation.dependency_digest)
+Index("ix_audit_event_tenant_seq", AuditEvent.tenant_id, AuditEvent.record_seq, AuditEvent.id)
+Index("ix_determination_current", ApplicabilityDetermination.tenant_id, ApplicabilityDetermination.subject_id,
+      ApplicabilityDetermination.obligation_definition_id, ApplicabilityDetermination.record_to_seq)
+# PostgreSQL only: an organisation's own checkpoints, by the tenant its single leaf names, newest first. The expression
+# is the one app/engines/evidence.py tenant_checkpoints filters on; SQLite test databases do without the index.
+Index("ix_ledger_checkpoint_tenant", text("((leaves -> 0) ->> 'tenant_id')"),
+      LedgerCheckpoint.created_at).ddl_if(dialect="postgresql")

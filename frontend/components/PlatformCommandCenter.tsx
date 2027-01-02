@@ -1,15 +1,17 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { ArrowRight, Building2, ChevronRight, ClipboardCheck, Eye, RefreshCw, Server } from "lucide-react";
 import { ApiError, api } from "@/lib/api";
+import { incomplete, registryFigures, statusBreakdown, type Count } from "@/lib/registryFigures";
 import { Alert, Button, EmptyState, ErrorState, Skeleton, buttonClasses } from "./ds";
 import { STATUS_SURFACE, STATUS_TEXT, type StatusKey } from "./ds/Status";
 import {
-  CLASSIFICATION, CategoryBadge, ClassificationBadge, count, errorText, failedSources, fmtUtcSeconds, usePlatformQueue, type PlatformQueue,
+  CLASSIFICATION, CategoryBadge, ClassificationBadge, QueueReadTimes, appointmentCount, count, errorText, failedSources, nothingLoaded as noSource,
+  queueChecks, reasonCount, usePlatformQueue, type PlatformQueue,
 } from "./platformQueue";
 import { usePageTitle } from "./ui";
 
@@ -17,8 +19,11 @@ import { usePageTitle } from "./ui";
 
    Every figure is read from this deployment. The Action Queue figure and Needs attention are the Platform Action Queue
    itself (components/platformQueue.tsx, the same reads, rules and order as /action-queue): organisation-registry
-   metadata (GET /platform/organisations, served to the Super Admin role, manage_organisations) and the signed-in
-   person's own sessions (GET /sessions), read on opening this page and on Refresh, never on a timer, because every
+   metadata (GET /platform/organisations, served to the Super Admin role, manage_organisations), which since SA-04 also
+   carries each organisation's Organisation Admin appointment requests awaiting a decision (T11: another Super Admin's
+   are Action required; your own are counted in no figure and only mentioned, apart), the signed-in
+   person's own sessions (GET /sessions) and other Super Admins' security-key recovery requests awaiting a decision
+   (GET /auth/webauthn/recovery-requests, T8), read on opening this page and on Refresh, never on a timer, because every
    registry read is an audit record. The organisation count uses that same registry read (no second request). Service
    health and the cell pill read the public API health check (GET /health) once when the page opens, the way Service
    Health reads it: a 503 carrying a health report is the API answering "unavailable", not a failure to answer.
@@ -67,6 +72,11 @@ function useHealthCheck(): HealthView {
         // The API client raises on any non-2xx answer. A 503 carrying a health report is the API saying "unavailable".
         const r = e instanceof ApiError && e.status === 503 ? healthReport(e.detail) : null;
         if (r) return { kind: "report", ...r, http503: true };
+        // Status 0 is no usable answer (lib/errors.ts): an answer that is not JSON is an answer without a report; a
+        // failed connection is no answer, and the API client's own time limit is a timeout.
+        if (e instanceof ApiError && e.status === 0) {
+          return e.noAnswer === "malformed" ? { kind: "bad-response", httpStatus: null } : { kind: "no-answer", timedOut: e.noAnswer === "timeout" };
+        }
         return e instanceof ApiError ? { kind: "bad-response", httpStatus: e.status } : { kind: "no-answer", timedOut: false };
       });
     void Promise.race([answer, timeout]).then((v) => { if (current) setView(v); }).finally(() => clearTimeout(timer));
@@ -135,10 +145,14 @@ export function PlatformCommandCenter() {
 
       <NeedsAttention q={q} className="mt-6" />
 
+      <RegistryAtAGlance q={q} className="mt-6" />
+
       <p className="mt-6 max-w-4xl type-caption text-fg-muted">
-        Every figure here is read from this deployment: the Action Queue and the organisation count from the organisation registry and your own
-        sessions (on opening this page and on Refresh; each registry read is recorded in the platform&apos;s audit trail), and service health from the
-        API health check when the page opens. The first pill at the top names the API cell that answered that check, with the status it reported;
+        Every figure here is read from this deployment: the Action Queue, the organisation count and the registry figures from the organisation
+        registry (which also carries Organisation Admin appointment requests awaiting a decision), your own sessions and other Super Admins&apos;
+        security-key recovery requests (the registry is read once for every Super Admin screen
+        and again on Refresh; each registry read is recorded in the platform&apos;s audit trail), and service health from the API health check when the
+        page opens. The first pill at the top names the API cell that answered that check, with the status it reported;
         the deployment environment&apos;s name is not reported to the browser, so it is not shown. Global metadata is organisation registry metadata
         across every organisation on this cell. No incident, regulatory-intake, evidence-integrity, agent-hold, governance-gate or read-model feed is
         served to the Super Admin role, so none is shown. Customer evidence, facts and assurance records are never shown here.
@@ -229,12 +243,20 @@ function queueKpi(q: PlatformQueue): Kpi {
       value: <span role="status" aria-label="Loading the Action Queue" className="skeleton my-0.5 block h-8 w-14" /> };
   }
   if (!q.complete) {
-    const missing = [!q.orgs && "organisation registry", !q.sessions && "your sessions"].filter(Boolean).join(" and ");
+    const missing = [!q.orgs && "organisation registry", !q.sessions && "your sessions", !q.recovery && "recovery requests"].filter(Boolean);
+    const named = missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}` : missing.join("");
     return { ...base, tone: "unknown", value: <><span aria-hidden>—</span><span className="sr-only">Not available</span></>,
-      hint: q.orgs || q.sessions ? `Incomplete: ${missing} not loaded` : "Unavailable: the queue could not be loaded" };
+      hint: !noSource(q) ? `Incomplete: ${named} not loaded` : "Unavailable: the queue could not be loaded" };
   }
+  // Action required by rule, so a registration awaiting review, a missing Organisation Admin, an appointment request
+  // awaiting this Super Admin's decision and a key-recovery request are told apart. Their own appointment requests are no
+  // item, so they are in no count here.
+  const why = action ? `: ${reasonCount(q.items, "pending-review")} awaiting registration review, `
+    + `${reasonCount(q.items, "no-active-admin")} without an active Organisation Admin, `
+    + `${appointmentCount(q, q.items)}, `
+    + `${count(reasonCount(q.items, "key-recovery"), "key-recovery request")}` : "";
   return { ...base, tone: action ? "warning" : review ? "info" : "verified", value: String(q.items.length),
-    hint: q.loading ? "Refreshing…" : `${action} action required · ${review} to review` };
+    hint: q.loading ? "Refreshing…" : `${action} action required${why} · ${review} to review` };
 }
 
 /** The organisations in the registry, from the Action Queue's own registry read (no second request). A failed read is
@@ -249,9 +271,10 @@ function organisationsKpi(q: PlatformQueue): Kpi {
     return { ...base, tone: "unknown", value: <><span aria-hidden>—</span><span className="sr-only">Not available</span></>,
       hint: "Unavailable: the organisation registry could not be loaded" };
   }
-  const active = q.orgs.filter((o) => o.status === "ACTIVE").length;
-  const suspended = q.orgs.filter((o) => o.status === "SUSPENDED").length;
-  return { ...base, tone: "info", value: String(q.orgs.length), hint: q.loading ? "Refreshing…" : `${active} active · ${suspended} suspended` };
+  // The same counts as every other screen (lib/registryFigures.ts): each organisation under its own status, one of the four
+  // the API defines; any other status is said as such, never folded into one of them.
+  const f = registryFigures(q.orgs);
+  return { ...base, tone: "info", value: String(f.organisations), hint: q.loading ? "Refreshing…" : statusBreakdown(f.byStatus) };
 }
 
 /** Service health as GET /health reported it when the page opened; Service Health has the components and re-checks. */
@@ -282,11 +305,13 @@ function NeedsAttention({ q, className = "" }: { q: PlatformQueue; className?: s
   const rows = q.items.slice(0, ATTENTION_ROWS);
   const hintIds = useId();  // each row's action hint describes its action link
   const failed = failedSources(q);
-  const nothingLoaded = !q.orgs && !q.sessions;
+  const nothingLoaded = noSource(q);
   const pending = q.loading && nothingLoaded;  // no answer to show until this read completes
   const summary = pending ? "Reading the Action Queue…"
     : nothingLoaded ? "The Action Queue is unavailable"
     : `${q.items.length > rows.length ? `Showing ${rows.length} of ${q.items.length} open items` : count(q.items.length, "open item")}${q.complete ? "" : " (incomplete)"}, in Action Queue order`;
+  // Your own appointment requests (T11) ask nothing of you, so they are no item and in no count: said apart, once.
+  const yours = q.appointments?.yours.length ?? 0;
   return (
     <section aria-labelledby="pcc-attention-h" aria-busy={q.loading || undefined} className={`${PANEL} ${className}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -303,12 +328,14 @@ function NeedsAttention({ q, className = "" }: { q: PlatformQueue; className?: s
           </Link>
         </div>
       </div>
-      <p className="mt-1 type-caption text-fg-muted">
-        {summary}. Last successful refresh:{" "}
-        {q.lastSuccess
-          ? <time dateTime={q.lastSuccess} className="font-semibold tabular-nums text-fg-secondary">{fmtUtcSeconds(q.lastSuccess)}</time>
-          : <span className="font-semibold text-fg-secondary">{q.loading ? "loading…" : "not yet"}</span>}
-      </p>
+      <p className="mt-1 type-caption text-fg-muted">{summary}. <QueueReadTimes q={q} /></p>
+      {yours > 0 && (
+        <p className="mt-1 type-caption text-fg-secondary">
+          Not counted here: {count(yours, "Organisation Admin appointment request")} you made {yours === 1 ? "awaits" : "await"} another Super
+          Admin&apos;s decision.{" "}
+          <Link href="/action-queue" className="font-semibold text-accent-fg hover:underline">See your requests in the Action Queue</Link>
+        </p>
+      )}
 
       {failed.length > 0 && !nothingLoaded && (
         <div className="mt-4 space-y-2">
@@ -336,8 +363,7 @@ function NeedsAttention({ q, className = "" }: { q: PlatformQueue; className?: s
           <EmptyState compact title="No items from the sources that loaded"
             description="This list is incomplete until the source that failed loads. Use Refresh to try again." />
         ) : (
-          <EmptyState compact icon={Eye} title="Nothing needs attention"
-            description="Checked on the last refresh: active organisations without an Organisation Admin, suspended organisations and other sessions on your account." />
+          <EmptyState compact icon={Eye} title="Nothing needs attention" description={`Checked on the last refresh: ${queueChecks(q)}.`} />
         )
       ) : (
         <>
@@ -370,5 +396,125 @@ function NeedsAttention({ q, className = "" }: { q: PlatformQueue; className?: s
         </>
       )}
     </section>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------ registry at a glance */
+/** Registry at a glance (SA4 · FE-06): figures derived from the organisation registry already read for the Action
+ *  Queue (the shared snapshot), so this panel makes no request of its own. Each is counted by lib/registryFigures.ts,
+ *  as on every other Super Admin screen. Rows left out or partly unreadable are said, so no figure claims to be whole
+ *  when it is not; a value the registry does not record is shown as not recorded, never guessed. */
+function RegistryAtAGlance({ q, className = "" }: { q: PlatformQueue; className?: string }) {
+  const f = useMemo(() => (q.orgs ? registryFigures(q.orgs) : null), [q.orgs]);
+  const orgsPerCell = useMemo(() => new Map((f?.organisationsByCell ?? []).map((c) => [c.key, c.n])), [f]);
+  const cellsInUse = f ? f.entitiesByCell.filter((c) => c.key !== null).length : 0;
+  return (
+    <section aria-labelledby="pcc-registry-h" aria-busy={q.loading || undefined} className={`${PANEL} ${className}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 id="pcc-registry-h" className={H2}>Registry at a glance</h2>
+          <LiveTag />
+        </div>
+        <Link href="/tenant-metadata" className="inline-flex min-h-6 items-center gap-0.5 rounded-chip type-secondary font-semibold text-accent-fg hover:underline">
+          Open Tenant Metadata<ChevronRight size={16} aria-hidden />
+        </Link>
+      </div>
+      <p className="mt-1 type-caption text-fg-muted">
+        Counted from the organisation registry already read, so nothing more is requested. <QueueReadTimes q={q} />
+      </p>
+      {!f ? (
+        q.loading ? (
+          <div role="status" aria-label="Loading the registry figures" className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            {[0, 1, 2, 3, 4, 5].map((i) => <Skeleton key={i} className="h-24 w-full" />)}
+          </div>
+        ) : <EmptyState compact title="Registry figures unavailable" description="The organisation registry could not be read. Use Refresh in Needs attention to try again." />
+      ) : f.organisations === 0 ? (
+        <EmptyState compact icon={Building2} title="No organisations registered" description="The registry holds no customer organisations yet, so there is nothing to count." />
+      ) : (
+        <>
+          {incomplete(f) && (
+            <Alert tone="warning" title="Some registry rows could not be counted" className="mt-4">
+              {[f.skipped.organisations && `${count(f.skipped.organisations, "organisation")} without an ID`,
+                f.skipped.repeated && `${count(f.skipped.repeated, "row")} repeating an organisation already counted`,
+                f.skipped.entities && `${count(f.skipped.entities, "legal entity", "legal entities")} without an ID`,
+                f.unreadable.entities && `${count(f.unreadable.entities, "organisation")} whose legal entities could not be read`,
+                f.unreadable.admins && `${count(f.unreadable.admins, "organisation")} whose Organisation Admins could not be read`].filter(Boolean).join("; ")}.
+              {" "}The figures below leave them out.
+            </Alert>
+          )}
+          {/* Placement first, then the statuses that ask something of the Super Admin, each counted on its own
+              (lib/registryFigures.ts): a registration awaiting review, a missing active Organisation Admin, and the final
+              rejections, which ask nothing and are not in the Action Queue. */}
+          <dl className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <Figure label="Legal entities" value={f.legalEntities} hint={`Across ${count(f.organisations, "organisation")}`} />
+            <Figure label="Home cells in use" value={cellsInUse}
+              hint={f.entitiesByCell.length === 0 ? "No legal entities registered" : undefined}>
+              {f.entitiesByCell.length > 0 && (
+                <ul className="mt-2 space-y-1">
+                  {f.entitiesByCell.map((c) => (
+                    <li key={c.key ?? "-"} className="flex items-baseline justify-between gap-3 type-caption">
+                      {c.key ? <code className="type-code break-all text-fg-secondary">{c.key}</code> : <span className="text-fg-muted">Home cell not recorded</span>}
+                      <span className="shrink-0 tabular-nums text-fg-secondary">
+                        {count(c.n, "entity", "entities")} · {count(orgsPerCell.get(c.key) ?? 0, "org", "orgs")}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Figure>
+            <Figure label="Organisations per contracting region" value={f.regions.filter((r) => r.key !== null).length}
+              hint={`Regions recorded, across ${count(f.organisations, "organisation")}`}>
+              <RegionList rows={f.regions} />
+            </Figure>
+            <Figure label="Registrations awaiting review" value={f.byStatus.pendingReview}
+              hint={f.byStatus.pendingReview ? "Listed in the Action Queue as Action required: approve or reject each on its record" : "None awaiting review"}>
+              {f.byStatus.pendingReview > 0 && <FigureLink href="/organisations?status=PENDING_REVIEW" label="Pending review in Tenants & Entities" />}
+            </Figure>
+            <Figure label="Active organisations without an active Organisation Admin" value={f.activeWithoutAdmin}
+              hint={f.activeWithoutAdmin ? "Listed in the Action Queue as Action required" : "Every active organisation has one"}>
+              {f.activeWithoutAdmin > 0 && <FigureLink href="/action-queue" label="Open the Action Queue" />}
+            </Figure>
+            <Figure label="Rejected registrations" value={f.byStatus.rejected}
+              hint={f.byStatus.rejected ? "Final: a rejected registration cannot be reactivated, so none is in the Action Queue" : "None rejected"}>
+              {f.byStatus.rejected > 0 && <FigureLink href="/organisations?status=REJECTED" label="Rejected in Tenants & Entities" />}
+            </Figure>
+          </dl>
+        </>
+      )}
+    </section>
+  );
+}
+
+function FigureLink({ href, label }: { href: string; label: string }) {
+  return (
+    <Link href={href} className="mt-2 inline-flex min-h-6 items-center gap-0.5 rounded-chip type-caption font-semibold text-accent-fg hover:underline">
+      {label}<ChevronRight size={14} aria-hidden />
+    </Link>
+  );
+}
+
+function Figure({ label, value, hint, children }: { label: string; value: number; hint?: string; children?: ReactNode }) {
+  return (
+    <div className="min-w-0 rounded-card border border-line bg-surface-card p-4 shadow-card">
+      <dt className="type-secondary font-semibold text-fg">{label}</dt>
+      <dd className="mt-1">
+        <span className="text-[24px] font-bold leading-8 tabular-nums text-fg">{value}</span>
+        {hint && <span className="mt-0.5 block type-caption text-fg-muted">{hint}</span>}
+        {children}
+      </dd>
+    </div>
+  );
+}
+
+function RegionList({ rows }: { rows: Count<string | null>[] }) {
+  return (
+    <ul className="mt-2 space-y-1">
+      {rows.map((r) => (
+        <li key={r.key ?? "-"} className="flex items-baseline justify-between gap-3 type-caption">
+          {r.key ? <span className="break-words text-fg-secondary">{r.key}</span> : <span className="text-fg-muted">Region not recorded</span>}
+          <span className="shrink-0 tabular-nums text-fg-secondary">{count(r.n, "org", "orgs")}</span>
+        </li>
+      ))}
+    </ul>
   );
 }

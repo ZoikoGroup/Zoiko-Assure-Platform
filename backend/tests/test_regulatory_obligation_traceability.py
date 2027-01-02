@@ -28,7 +28,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 from test_rule_integrity import _tampered
 
 TAG = secrets.token_hex(3).upper()
@@ -182,7 +182,8 @@ def world(client):
         assert S[f"E_{org}"]["outcome"] == "APPLIES"
     # Organisation A adopts; organisation B's determination stays PROPOSED.
     adopt = client_post(f"/api/applicability/determinations/{S['E_A']['current_determination']['lineage_id']}/attest",
-                        ORGS["A"][2], {"decision": "ADOPT", "authority_basis": "Board resolution ROT-1"})
+                        ORGS["A"][2], {"decision": "ADOPT", "authority_basis": "Board resolution ROT-1", **attest_pins(
+                            client, H(ORGS["A"][2]), S["E_A"]["current_determination"]["lineage_id"])})
     S["adopt"], S["lineage"] = adopt, adopt["obligation"]["lineage_id"]
     S["seq_adopted"] = adopt["obligation"]["record_from_seq"]
     e_at = datetime.fromisoformat(S["E_A"]["effective_at"].replace("Z", "+00:00"))
@@ -277,7 +278,7 @@ def test_an_obligation_whose_definition_cannot_be_found_is_reported_not_a_failur
     with _tampered("assurance_obligation_instance_revision", "revision_id", rev, obligation_definition_id="definition-gone"):
         (o,) = [o for o in _get("/api/obligations", cco) if o["lineage_id"] == S["lineage"]]
         assert o["definition"] == {"obligation_definition_id": "definition-gone", "key": None, "title": None,
-                                   "schedule_kind": None, "missing": True}
+                                   "schedule_kind": None, "coverage_mode": None, "missing": True}  # GLS-REQ-018
         d = _get(f"/api/obligations/{S['lineage']}", cco)
         assert d["definition"]["missing"] is True and d["provisions"] == []
         assert "OBLIGATION_DEFINITION_MISSING" in _codes(d["regulatory_provenance"]["integrity"])

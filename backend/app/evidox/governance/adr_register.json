@@ -1,0 +1,197 @@
+{
+  "schema": "evidox-adr-register/1",
+  "note": "Mirrors Doc 10. Only a signed record (approver, UTC time, evidence digest) may change status to APPROVED. Production mode refuses to start unless every record is APPROVED.",
+  "decisions": [
+    {
+      "decision_id": "D-01",
+      "revision": 1,
+      "title": "Governing architecture & public deployment boundary",
+      "owner_roles": [
+        "CTO",
+        "Security Architecture",
+        "Product"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-001",
+        "BLD-004"
+      ],
+      "gate_refs": [
+        "G02",
+        "G10"
+      ]
+    },
+    {
+      "decision_id": "D-02",
+      "revision": 1,
+      "title": "Evidox name/brand and approved assets",
+      "owner_roles": [
+        "Brand Owner",
+        "Product Owner",
+        "Legal"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-018",
+        "BLD-019"
+      ],
+      "gate_refs": [
+        "G01",
+        "G05"
+      ]
+    },
+    {
+      "decision_id": "D-03",
+      "revision": 1,
+      "title": "Public claims, approved sources and corpus release",
+      "owner_roles": [
+        "Regulatory Content Lead",
+        "Legal",
+        "Product"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-008",
+        "BLD-009",
+        "BLD-010",
+        "BLD-011",
+        "BLD-012",
+        "BLD-013",
+        "BLD-014",
+        "BLD-015"
+      ],
+      "gate_refs": [
+        "G03",
+        "G04"
+      ]
+    },
+    {
+      "decision_id": "D-04",
+      "revision": 1,
+      "title": "Model provider, region, DPA and security posture",
+      "owner_roles": [
+        "Security Lead",
+        "Privacy/DPO",
+        "Procurement"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-013",
+        "BLD-014",
+        "BLD-015",
+        "BLD-016",
+        "BLD-017"
+      ],
+      "gate_refs": [
+        "G07"
+      ]
+    },
+    {
+      "decision_id": "D-05",
+      "revision": 1,
+      "title": "Contact CRM destination, notice and durable acknowledgement",
+      "owner_roles": [
+        "Support Owner",
+        "Product",
+        "Security",
+        "Privacy"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-020",
+        "BLD-021"
+      ],
+      "gate_refs": [
+        "G06"
+      ]
+    },
+    {
+      "decision_id": "D-06",
+      "revision": 1,
+      "title": "Data classes, retention, rights and deletion proof",
+      "owner_roles": [
+        "Privacy/DPO",
+        "Legal Counsel",
+        "Security"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-024"
+      ],
+      "gate_refs": [
+        "G07"
+      ]
+    },
+    {
+      "decision_id": "D-07",
+      "revision": 1,
+      "title": "SLOs, cost controls, on-call and incident thresholds",
+      "owner_roles": [
+        "SRE Lead",
+        "Product Owner",
+        "Security"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-023",
+        "BLD-025",
+        "BLD-026",
+        "BLD-027"
+      ],
+      "gate_refs": [
+        "G09"
+      ]
+    },
+    {
+      "decision_id": "D-08",
+      "revision": 1,
+      "title": "Production-true notices and user disclosures",
+      "owner_roles": [
+        "Legal",
+        "Privacy/DPO",
+        "Product"
+      ],
+      "status": "OPEN",
+      "selected_option": null,
+      "approved_by": [],
+      "recorded_at_utc": null,
+      "evidence_digest": null,
+      "affected_tickets": [
+        "BLD-018",
+        "BLD-020"
+      ],
+      "gate_refs": [
+        "G01",
+        "G07"
+      ]
+    }
+  ]
+}

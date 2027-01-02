@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select, text
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from sqlalchemy import func, or_, select, text, tuple_
 
-from .. import codes, pagination
+from .. import codes, events, pagination
 from ..db import CELL_ID
-from ..models import (Actor, AuditEvent, Cell, LegalEntity, OutboxEvent, RoleAssignment, Subject, Tenant)
+from ..models import (ACCOUNT_ACTIVE, Actor, AuditEvent, Cell, LegalEntity, OutboxEvent, RoleAssignment, Subject, Tenant)
+from ..pagination import IncludeTotal, PageCursor, PageLimit
 from ..platform import audit, current_watermark, emit, ensure_utc, to_dict
 from ..security import CONTENT_READERS, DOSSIER_READ, PLATFORM_READERS, READ, Ctx, authenticated, authorize
 
@@ -26,27 +27,39 @@ PRINCIPAL_TYPES = Literal["HUMAN", "EXTERNAL_AUDITOR", "AGENT", "SERVICE"]
 def health(response: Response):
     """Liveness and dependency health. ``status``: ``ok`` (every dependency in use is healthy), ``degraded`` (the API
     and PostgreSQL work but optional Redis is configured and unavailable or misconfigured: reads fall back to
-    PostgreSQL), or ``unavailable`` (PostgreSQL, or Redis with REDIS_REQUIRED=true, is down; HTTP 503). Redis that is
-    not configured is ``disabled`` and does not degrade the status. No URL, host or credential is ever returned."""
-    from .. import redis_client
+    PostgreSQL; or evidence cannot be stored or signed: `evidence_storage`, app/engines/custody.py), or
+    ``unavailable`` (PostgreSQL, or Redis with REDIS_REQUIRED=true, is down; HTTP 503). Redis that is not configured is
+    ``disabled`` and does not degrade the status. ``demo_mode`` is this process's ZA_DEMO_MODE, which the post-deployment
+    check requires to be false (.github/scripts/deploy_healthcheck.py). No URL, host or credential is ever returned."""
+    from .. import auth, redis_client
     from ..db import engine
+    from ..engines import custody
+    from ..engines.evidence import FOLDERS, MAX_UPLOAD_BYTES
+    from ..pg_bootstrap import verify_environment
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
+            # Never healthy on a database that is recorded, by now, as one of another environment: start-up refuses it
+            # (app/main.py), but the record, or the server behind the address, can change while the API runs.
+            verify_environment(conn)
         postgres = {"state": "healthy"}
     except Exception as e:  # noqa: BLE001 - report the class only; never connection details
         postgres = {"state": "unavailable", "reason": type(e).__name__}
+    storage = custody.problem(FOLDERS, MAX_UPLOAD_BYTES)
     redis = redis_client.manager.status()
     redis_bad = redis["state"] in (redis_client.UNAVAILABLE, redis_client.MISCONFIGURED)
     if postgres["state"] != "healthy" or (redis_bad and redis.get("required")):
         status = "unavailable"
         response.status_code = 503
-    elif redis_bad:
+    elif redis_bad or storage:
         status = "degraded"
     else:
         status = "ok"
     return {"status": status, "cell_id": CELL_ID, "dictionary_version": codes.DICTIONARY_VERSION,
-            "components": {"application": {"state": "healthy"}, "postgresql": postgres, "redis": redis}}
+            "demo_mode": auth.DEMO_MODE,
+            "components": {"application": {"state": "healthy"}, "postgresql": postgres,
+                           "evidence_storage": {"state": "unavailable", "reason": storage} if storage
+                           else {"state": "healthy"}, "redis": redis}}
 
 
 @router.get("/dictionary")
@@ -58,34 +71,67 @@ def dictionary():
 def actors(actor_type: PRINCIPAL_TYPES | None = None,
            role: str | None = Query(None, min_length=2, max_length=64, pattern=r"^[A-Z][A-Z_]*$"),
            q: str | None = Query(None, min_length=1, max_length=100),
+           status: Literal["ACTIVE", "DEACTIVATED"] | None = None,
+           limit: PageLimit = None, cursor: PageCursor = None, include_total: IncludeTotal = False,
            ctx: Ctx = Depends(authorize(*READ, *CONTENT_READERS, *PLATFORM_READERS, *ROLE_ADMIN))):
     """Actor directory for the caller's tenant (content staff see content-operations staff only).
 
     Allowlisted, typed filters (API-REQ-023; WF-IAM-01 "Filters: principal type, ... role"): `actor_type`, `role` (a
-    role assignment in force now, at any scope, read from the role registry rather than the org_actor.roles cache) and
-    `q` (case-insensitive name or email substring). Without filters the response is unchanged."""
+    role assignment in force now, at any scope, read from the role registry rather than the org_actor.roles cache),
+    `q` (case-insensitive name or email substring) and `status` (the account status; an account with none recorded is
+    ACTIVE, as the directory screen reads it) (T3). Without filters the response is unchanged.
+
+    With ``limit`` or ``cursor``: one page of the filtered directory (app/pagination.py ListPage; T3), by name ignoring
+    case, then principal ID, the cursor bound to the filters. Principal rows carry no record sequence: a principal added
+    during a walk is listed on a later page when its name sorts after the page already read, and a renamed principal
+    keeps the place its name had when that page was read. With ``include_total`` the page also gives page.total, the
+    principals matching the same filters when the page is read."""
     db = ctx.db
     query = select(Actor).where(Actor.tenant_id == ctx.actor.tenant_id if ctx.actor.tenant_id
                                 else Actor.tenant_id.is_(None))
     if actor_type:
         query = query.where(Actor.actor_type == actor_type)
-    if q and q.strip():
-        needle = q.strip().lower()
+    needle = q.strip().lower() if q and q.strip() else None
+    if needle:
         query = query.where(or_(func.lower(Actor.display_name).contains(needle, autoescape=True),
                                 func.lower(Actor.email).contains(needle, autoescape=True)))
+    if status == ACCOUNT_ACTIVE:
+        query = query.where(or_(Actor.status == ACCOUNT_ACTIVE, Actor.status.is_(None)))
+    elif status:
+        query = query.where(Actor.status == status)
     holders: set[str] | None = None
     if role:
         from ..iam import is_current
         holders = {a.principal_id for a in db.execute(select(RoleAssignment).where(
             RoleAssignment.tenant_id == ctx.actor.tenant_id if ctx.actor.tenant_id else RoleAssignment.tenant_id.is_(None),
             RoleAssignment.role_code == role, RoleAssignment.status == "ACTIVE")).scalars() if is_current(a)}
+    if not pagination.paged(limit, cursor):
+        return _actor_items(db, [a for a in db.execute(query).scalars() if holders is None or a.actor_id in holders])
+    if holders is not None:  # the same holders, applied in the query so the page and its total are counted on them
+        query = query.where(Actor.actor_id.in_(sorted(holders)))
+    name = func.lower(Actor.display_name)
+    pg = pagination.ListPage(db, f"actors:{ctx.actor.tenant_id or 'platform'}",
+                             {"sort": "lower(display_name),actor_id", "actor_type": actor_type, "role": role,
+                              "q": needle, "status": status}, limit, cursor, str, str)
+    base = page_q = query
+    if pg.after is not None:
+        page_q = page_q.where(tuple_(name, Actor.actor_id) > pg.after)
+    # The sort key as the database computed it, so the next page starts after exactly this row on either database.
+    rows = db.execute(page_q.add_columns(name).order_by(name, Actor.actor_id).limit(pg.limit + 1)).all()
+    return pg.answer(rows, lambda page: _actor_items(db, [a for a, _ in page]), lambda r: [r[1], r[0].actor_id],
+                     total=pg.count(base) if include_total else None)
+
+
+def _actor_items(db, actors: list[Actor]) -> list[dict]:
+    """Each principal as the directory lists it: its fields and its organisation's name, the organisations read once for
+    the whole list (T3; a lookup per principal read the same organisation again for every row)."""
+    names = ({t.tenant_id: t.legal_name for t in db.execute(select(Tenant).where(
+        Tenant.tenant_id.in_(sorted({a.tenant_id for a in actors if a.tenant_id})))).scalars()}
+        if any(a.tenant_id for a in actors) else {})
     out = []
-    for a in db.execute(query).scalars():
-        if holders is not None and a.actor_id not in holders:
-            continue
+    for a in actors:
         d = to_dict(a)
-        t = db.get(Tenant, a.tenant_id) if a.tenant_id else None
-        d["tenant_name"] = t.legal_name if t else "Zoiko content/platform operations"
+        d["tenant_name"] = names[a.tenant_id] if a.tenant_id in names else "Zoiko content/platform operations"
         out.append(d)
     return out
 
@@ -102,23 +148,39 @@ def watermark(ctx: Ctx = Depends(authorize(*DOSSIER_READ, *CONTENT_READERS))):
     return current_watermark(ctx.db)
 
 
+AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
+
+
 @router.get("/outbox")
-def outbox(limit: int = Query(100, ge=1), ctx: Ctx = Depends(authorize(*READ))):
+def outbox(limit: int = Query(100, ge=1, le=AUDIT_PAGE_MAX),
+           cursor: str | None = Query(None, min_length=1, max_length=2048), paged: bool = False,
+           event_type: str | None = Query(None, min_length=1, max_length=96, pattern=r"^[a-z][a-z0-9_.]*$"),
+           ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's latest domain events, newest first: 100 by default, at most 200 (a larger limit is refused
+    with 422, as on every list). A plain list, unchanged for existing consumers; with `paged=true`, or a `cursor` from
+    such a page, the ZA-API-001 §04 envelope, whose cursor reaches the older events (API-REQ-012). `event_type` is an
+    exact filter."""
     # The caller's organisation only. Cell-wide platform events (tenant_id NULL), including SECURITY_CRITICAL ones such
     # as security.content_signature_failed, are not customer-visible (ZA-EVT-001 §19); RLS enforces the same (0005).
-    q = select(OutboxEvent).where(OutboxEvent.tenant_id == ctx.tenant)
-    return [to_dict(e) for e in ctx.db.execute(q.order_by(OutboxEvent.record_seq.desc()).limit(limit)).scalars()]
+    # Nor are the organisation's own SECURITY_RESTRICTED and SECURITY_CRITICAL events (§04 visibility): every
+    # role reads this list, and "only specifically approved event types are exposed to customer administrators" (§23).
+    q = select(OutboxEvent).where(OutboxEvent.tenant_id == ctx.tenant,
+                                  OutboxEvent.event_type.not_in(sorted(events.security_types())))
+    if event_type:
+        q = q.where(OutboxEvent.event_type == event_type)
+    out = pagination.newest_first(ctx.db, q, OutboxEvent.record_seq, OutboxEvent.event_id, limit=limit, cursor=cursor,
+                                  scope=f"outbox:{ctx.tenant}", filters={"event_type": event_type})
+    out["items"] = [to_dict(e) for e in out["items"]]
+    return out if paged or cursor else out["items"]
 
 
 @router.get("/audit")
-def audit_log(limit: int = Query(100, ge=1), ctx: Ctx = Depends(authorize(*READ))):
-    """The organisation's latest audit records as a plain list, unchanged for existing consumers (no upper bound is
-    imposed here; a non-positive limit is refused). Paginated, filterable reading is GET /audit-events."""
+def audit_log(limit: int = Query(100, ge=1, le=AUDIT_PAGE_MAX), ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's latest audit records as a plain list, unchanged for existing consumers: 100 by default, at
+    most 200 (the maximum of every paginated list; a larger limit, zero or a negative one is refused with 422).
+    Paginated, filterable reading is GET /audit-events."""
     q = select(AuditEvent).where(AuditEvent.tenant_id == ctx.tenant).order_by(AuditEvent.record_seq.desc()).limit(limit)
     return [to_dict(e) for e in ctx.db.execute(q).scalars()]
-
-
-AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX = 50, 200
 
 
 @router.get("/audit-events")
@@ -142,10 +204,7 @@ def audit_events(limit: int = Query(AUDIT_PAGE_DEFAULT, ge=1, le=AUDIT_PAGE_MAX)
         raise HTTPException(422, "recorded_to must be later than recorded_from.")
     filters = {"action": action, "category": category, "actor_id": actor_id, "object_type": object_type,
                "object_id": object_id, "recorded_from": recorded_from and ensure_utc(recorded_from).isoformat(),
-               "recorded_to": recorded_to and ensure_utc(recorded_to).isoformat(), "sort": "record_seq:desc,id:desc",
-               "limit": limit}
-    fp, scope = pagination.query_fingerprint(filters), f"audit-events:{ctx.tenant}"
-    db = ctx.db
+               "recorded_to": recorded_to and ensure_utc(recorded_to).isoformat()}
     q = select(AuditEvent).where(AuditEvent.tenant_id == ctx.tenant)
     if action:
         q = q.where(AuditEvent.action == action)
@@ -161,24 +220,10 @@ def audit_events(limit: int = Query(AUDIT_PAGE_DEFAULT, ge=1, le=AUDIT_PAGE_MAX)
         q = q.where(AuditEvent.recorded_at >= ensure_utc(recorded_from))
     if recorded_to:
         q = q.where(AuditEvent.recorded_at < ensure_utc(recorded_to))
-    if cursor:
-        c = pagination.decode_cursor(cursor, scope=scope, query=fp)
-        pinned = c["watermark"]
-        try:
-            seq, last_id = int(c["position"][0]), str(c["position"][1])
-        except (TypeError, ValueError, IndexError):
-            raise HTTPException(400, {"error": "invalid_cursor", "message": "The cursor is not valid."}) from None
-        q = q.where(or_(AuditEvent.record_seq < seq, and_(AuditEvent.record_seq == seq, AuditEvent.id < last_id)))
-    else:
-        pinned = current_watermark(db)["record_seq"]
-    q = q.where(AuditEvent.record_seq <= pinned)
-    rows = db.execute(q.order_by(AuditEvent.record_seq.desc(), AuditEvent.id.desc()).limit(limit + 1)).scalars().all()
-    more = len(rows) > limit
-    rows = rows[:limit]
-    nxt = (pagination.encode_cursor(scope=scope, query=fp, position=[rows[-1].record_seq, rows[-1].id],
-                                    watermark=pinned) if more else None)
-    return pagination.page([to_dict(e) for e in rows], next_cursor=nxt, limit=limit,
-                           watermark={"cell_id": CELL_ID, "record_seq": pinned})
+    out = pagination.newest_first(ctx.db, q, AuditEvent.record_seq, AuditEvent.id, limit=limit, cursor=cursor,
+                                  scope=f"audit-events:{ctx.tenant}", filters=filters)
+    out["items"] = [to_dict(e) for e in out["items"]]
+    return out
 
 
 # ------------------------------------------------------------------ org / tenancy (ZA-TEN-001 baseline)
@@ -191,20 +236,49 @@ def tenant(ctx: Ctx = Depends(authorize(*READ))):
 
 
 @router.get("/org/subjects")
-def subjects(subject_type: str | None = None, ctx: Ctx = Depends(authorize(*READ))):
+def subjects(subject_type: str | None = None, limit: PageLimit = None, cursor: PageCursor = None,
+             include_total: IncludeTotal = False, ctx: Ctx = Depends(authorize(*READ))):
+    """The organisation's subject registry, by type then name.
+
+    With ``limit`` or ``cursor``: one page (app/pagination.py ListPage; T3), by type, name, then subject ID, the cursor
+    bound to ``subject_type``. A subject's type and name are set when it is registered and never changed, so no subject
+    listed when the walk began is listed twice or passed over. The registry rows carry no record sequence: a subject
+    registered during a walk is listed on a later page when it sorts after the page already read. With
+    ``include_total`` the page also gives page.total, the subjects matching the same filter when the page is read."""
     q = select(Subject).where(Subject.tenant_id == ctx.tenant)
     if subject_type:
         q = q.where(Subject.subject_type == subject_type)
-    return [to_dict(s) for s in ctx.db.execute(q.order_by(Subject.subject_type, Subject.display_name)).scalars()]
+    if not pagination.paged(limit, cursor):
+        return [to_dict(s) for s in ctx.db.execute(q.order_by(Subject.subject_type, Subject.display_name)).scalars()]
+    S = Subject
+    pg = pagination.ListPage(ctx.db, f"org-subjects:{ctx.tenant}",
+                             {"sort": "subject_type,display_name,subject_id", "subject_type": subject_type or None},
+                             limit, cursor, str, str, str)
+    base = q
+    if pg.after is not None:
+        q = q.where(tuple_(S.subject_type, S.display_name, S.subject_id) > pg.after)
+    rows = ctx.db.execute(q.order_by(S.subject_type, S.display_name, S.subject_id).limit(pg.limit + 1)).scalars().all()
+    return pg.answer(rows, lambda page: [to_dict(s) for s in page],
+                     lambda s: [s.subject_type, s.display_name, s.subject_id],
+                     total=pg.count(base) if include_total else None)
+
+
+def _no_nul(value: str) -> str:
+    if "\x00" in value:  # PostgreSQL cannot hold or look up one: without this, a database error (500)
+        raise ValueError("must not contain a NUL character")
+    return value
+
+
+NoNul = Annotated[str, AfterValidator(_no_nul)]
 
 
 class SubjectIn(BaseModel):
     # API-REQ-014: unknown fields are refused. API-REQ-033: field lengths are the column sizes.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    entity_id: str = Field(min_length=1, max_length=36)
+    entity_id: NoNul = Field(min_length=1, max_length=36)
     subject_type: str = Field(min_length=1, max_length=40)
-    display_name: str = Field(min_length=2, max_length=200)
-    parent_subject_id: str | None = Field(default=None, max_length=36)
+    display_name: NoNul = Field(min_length=2, max_length=200)
+    parent_subject_id: NoNul | None = Field(default=None, max_length=36)
 
 
 SUBJECT_TYPES = {"BUSINESS_UNIT", "REGULATED_ACTIVITY", "PRODUCT_SERVICE", "ENVIRONMENT", "AI_ASSET", "CONTRACT_THIRD_PARTY"}
@@ -215,7 +289,9 @@ def create_subject(body: SubjectIn, ctx: Ctx = Depends(authorize("manage_facts")
     if body.subject_type not in SUBJECT_TYPES:
         raise HTTPException(422, f"subject_type must be one of {sorted(SUBJECT_TYPES)}")
     ent = ctx.scoped(ctx.db.get(LegalEntity, body.entity_id), "entity")
-    if body.parent_subject_id:  # a client-supplied parent must be one of this organisation's subjects
+    # A client-supplied parent must be one of this organisation's subjects, and of the unit's own legal entity: the model
+    # refuses any other placement when it is written (models.UnitPlacementError, 422).
+    if body.parent_subject_id:
         ctx.scoped(ctx.db.get(Subject, body.parent_subject_id), "parent subject")
     s = Subject(tenant_id=ctx.tenant, entity_id=ent.entity_id, subject_type=body.subject_type,
                 display_name=body.display_name, parent_subject_id=body.parent_subject_id or ent.subject_id)

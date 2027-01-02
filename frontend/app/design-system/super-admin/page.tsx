@@ -4,9 +4,12 @@ import { useEffect, useState } from "react";
 import type { ComponentType } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Activity, Building, Check, Database, FileCheck2, KeyRound, LayoutDashboard, ScrollText, X } from "lucide-react";
+import { AccessDenied } from "@/components/AccessDenied";
 import { GovernanceShell, useGovernance } from "@/components/DesignGovernance";
 import { EmptyState, PLANES, PlaneBadge, PlaneBanner, TabPanel, Tabs, type Plane } from "@/components/ds";
+import { canOpen } from "@/components/nav";
 import { usePageTitle } from "@/components/ui";
+import { personaOf, useAuth } from "@/lib/actor";
 import { AdminAudit } from "./_planes/AdminAudit";
 import { JitAccess } from "./_planes/JitAccess";
 import { Overview } from "./_planes/Overview";
@@ -45,7 +48,17 @@ const REACH: Record<Plane, { can: string[]; cannot: string[] }> = {
 
 export default function SuperAdminPlanes() {
   const { setTitle } = usePageTitle();
-  useEffect(() => { setTitle(TITLE); return () => setTitle(""); }, [setTitle]);
+  const { me } = useAuth();
+  // Zoiko staff only (SA4 · FE-09): the Shell refuses this address to organisation users before rendering it
+  // (components/nav.ts routeAccess); the page applies the same rule again, as the platform pages do.
+  const allowed = !!me && canOpen(personaOf(me), "/design-system/super-admin", me.permissions);
+  useEffect(() => {
+    if (!allowed) return;  // Access denied sets its own title
+    setTitle(TITLE);
+    return () => setTitle("");
+  }, [setTitle, allowed]);
+  if (!me) return null;
+  if (!allowed) return <AccessDenied />;
   return <GovernanceShell active="super-admin" searchLabel="Search Super Admin areas"><Planes /></GovernanceShell>;
 }
 

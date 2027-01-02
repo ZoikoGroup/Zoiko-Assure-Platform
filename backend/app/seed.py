@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta, timezone
+from typing import NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -19,6 +20,8 @@ from .engines import evidence as evd
 from .engines import ipe as ipe_engine
 from .engines import keys, rules
 from .engines.facts import assert_fact
+from .key_provisioning import ensure as ensure_evidence_key
+from .key_provisioning import ensure_signing_key
 from .models import (Actor, AuthorityGrant, AIAssetVersion, Cell, Compensation, ConnectorDefinition,
                      ConnectorInstallation, ContentRelease, ControlDefinition, ControlImplementation, ControlTestPolicy,
                      ExceptionEvent, ExceptionRecord, ExtractionContractVersion, FactDefinition, FrameworkMapping,
@@ -27,6 +30,55 @@ from .models import (Actor, AuthorityGrant, AIAssetVersion, Cell, Compensation, 
                      Provision, RegulatorySource, RequirementVersion, RuleDraft, RuleVersion, SetVersion, Subject, Tenant,
                      TestDefinition, TestRun, new_id)
 from .platform import canonical_json, next_record_seq, sha256_hex
+
+
+# ---------------------------------------------------------------- the synthetic demo accounts
+class DemoAccount(NamedTuple):
+    """One synthetic Customer Zero account, exactly as the seed creates it."""
+    actor_id: str
+    tenant_id: str | None  # DEMO_TENANT_ID, or None for the fixture's Zoiko content operations staff
+    actor_type: str
+    display_name: str
+    roles: tuple[str, ...]
+    authority_basis: str | None
+
+
+# The fixture's organisation and its 15 accounts: the one definition the seed creates them from, and the only accounts
+# demo mode ever touches. The local ZA_DEMO_PASSWORD is given only to these, and the development sign-in list shows only
+# these, each only while it still matches this definition exactly (app/auth.py demo_fixture_account). Fixed ids and
+# reserved-domain addresses (<id>@zoiko.example, RFC 2606); 13 can sign in, the service and the agent cannot.
+DEMO_TENANT_ID = "tenant-zoiko-group"
+DEMO_EMAIL_DOMAIN = "zoiko.example"
+DEMO_ACCOUNTS: dict[str, DemoAccount] = {d.actor_id: d for d in (
+    DemoAccount("actor-cco", DEMO_TENANT_ID, "HUMAN", "Priya Shah (Chief Compliance Officer)", ("CCO",),
+                "Board delegation CCO-2026-01"),
+    DemoAccount("actor-gc", DEMO_TENANT_ID, "HUMAN", "Daniel Okafor (General Counsel)", ("LEGAL_REVIEWER",),
+                "Articles of Association; GC mandate"),
+    DemoAccount("actor-analyst", DEMO_TENANT_ID, "HUMAN", "Maya Chen (Regulatory Analyst)", ("REGULATORY_ANALYST",), None),
+    DemoAccount("actor-owner", DEMO_TENANT_ID, "HUMAN", "Tom Becker (Control Owner — IAM)", ("CONTROL_OWNER",), None),
+    DemoAccount("actor-audit", DEMO_TENANT_ID, "HUMAN", "Aisha Rahman (Internal Audit)", ("INTERNAL_AUDIT",), None),
+    DemoAccount("actor-aigov", DEMO_TENANT_ID, "HUMAN", "Lena Novak (AI Governance Lead)", ("AI_GOVERNANCE_LEAD",),
+                "AI policy owner"),
+    DemoAccount("actor-admin", DEMO_TENANT_ID, "HUMAN", "Sam Patel (Platform Administrator)", ("PLATFORM_ADMIN",), None),
+    DemoAccount("actor-risk", DEMO_TENANT_ID, "HUMAN", "Rui Costa (Chief Risk Officer)", ("RISK_APPROVER",),
+                "Risk appetite statement 2026"),
+    DemoAccount("actor-svc", DEMO_TENANT_ID, "SERVICE", "Assure Connector Service", ("SERVICE",), None),
+    DemoAccount("actor-agent", DEMO_TENANT_ID, "AGENT",
+                "Payables Reconciler Agent (deliberately over-privileged to prove INV-01)", ("CCO",), None),
+    DemoAccount("actor-ext-auditor", DEMO_TENANT_ID, "EXTERNAL_AUDITOR", "External Auditor (engagement EA-2026-Q3)",
+                ("EXTERNAL_AUDITOR",), None),
+    DemoAccount("actor-content-analyst", None, "HUMAN", "Elena Ruiz (Zoiko Content Analyst)", ("CONTENT_ANALYST",), None),
+    DemoAccount("actor-encoder", None, "HUMAN", "Marco Rossi (Zoiko Encoding Engineer)", ("ENCODING_ENGINEER",), None),
+    DemoAccount("actor-content-legal", None, "HUMAN", "Harriet Cole (Zoiko Qualified Legal Reviewer)",
+                ("CONTENT_LEGAL_REVIEWER",), None),
+    DemoAccount("actor-release", None, "HUMAN", "Kofi Mensah (Zoiko Content Release Manager)",
+                ("CONTENT_RELEASE_MANAGER",), None),
+)}
+
+
+def demo_email(actor_id: str) -> str:
+    """A demo account's address: <id>@zoiko.example, on a reserved domain that never reaches a person."""
+    return f"{actor_id}@{DEMO_EMAIL_DOMAIN}"
 
 
 def dt(s: str) -> datetime:
@@ -54,6 +106,8 @@ class _Ctx:  # minimal ctx for engine attestation calls during seeding
 def seed_if_empty(db: Session) -> None:
     if db.execute(select(Tenant)).scalars().first():
         return
+    ensure_evidence_key(db, by="the demo fixture")  # the fixture captures evidence, and a capture never creates its key
+    ensure_signing_key(db, by="the demo fixture")  # nor does a signature: the fixture signs releases and a checkpoint
     seed(db)
 
 
@@ -61,7 +115,7 @@ def seed(db: Session) -> None:
     # ---------------------------------------------------------------- cells, tenant, entities
     db.add_all([Cell(cell_id=CELL_ID, region="eu-west (UK/EU)", status="ACTIVE", isolation_tier="POOLED"),
                 Cell(cell_id="uk-south-cell-b", region="uk-south", status="STANDBY", isolation_tier="POOLED")])
-    t = Tenant(tenant_id="tenant-zoiko-group", legal_name="Zoiko Group (Customer Zero)", contracting_region="UK")
+    t = Tenant(tenant_id=DEMO_TENANT_ID, legal_name="Zoiko Group (Customer Zero)", contracting_region="UK")
     db.add(t)
     db.flush()
     ents = {}
@@ -93,27 +147,11 @@ def seed(db: Session) -> None:
 
     # ---------------------------------------------------------------- actors
     A = {}
-    for aid, tenant, atype, name, roles, basis in [
-        ("actor-cco", t.tenant_id, "HUMAN", "Priya Shah (Chief Compliance Officer)", ["CCO"], "Board delegation CCO-2026-01"),
-        ("actor-gc", t.tenant_id, "HUMAN", "Daniel Okafor (General Counsel)", ["LEGAL_REVIEWER"], "Articles of Association; GC mandate"),
-        ("actor-analyst", t.tenant_id, "HUMAN", "Maya Chen (Regulatory Analyst)", ["REGULATORY_ANALYST"], None),
-        ("actor-owner", t.tenant_id, "HUMAN", "Tom Becker (Control Owner — IAM)", ["CONTROL_OWNER"], None),
-        ("actor-audit", t.tenant_id, "HUMAN", "Aisha Rahman (Internal Audit)", ["INTERNAL_AUDIT"], None),
-        ("actor-aigov", t.tenant_id, "HUMAN", "Lena Novak (AI Governance Lead)", ["AI_GOVERNANCE_LEAD"], "AI policy owner"),
-        ("actor-admin", t.tenant_id, "HUMAN", "Sam Patel (Platform Administrator)", ["PLATFORM_ADMIN"], None),
-        ("actor-risk", t.tenant_id, "HUMAN", "Rui Costa (Chief Risk Officer)", ["RISK_APPROVER"], "Risk appetite statement 2026"),
-        ("actor-svc", t.tenant_id, "SERVICE", "Assure Connector Service", ["SERVICE"], None),
-        ("actor-agent", t.tenant_id, "AGENT", "Payables Reconciler Agent (deliberately over-privileged to prove INV-01)", ["CCO"], None),
-        ("actor-ext-auditor", t.tenant_id, "EXTERNAL_AUDITOR", "External Auditor (engagement EA-2026-Q3)", ["EXTERNAL_AUDITOR"], None),
-        ("actor-content-analyst", None, "HUMAN", "Elena Ruiz (Zoiko Content Analyst)", ["CONTENT_ANALYST"], None),
-        ("actor-encoder", None, "HUMAN", "Marco Rossi (Zoiko Encoding Engineer)", ["ENCODING_ENGINEER"], None),
-        ("actor-content-legal", None, "HUMAN", "Harriet Cole (Zoiko Qualified Legal Reviewer)", ["CONTENT_LEGAL_REVIEWER"], None),
-        ("actor-release", None, "HUMAN", "Kofi Mensah (Zoiko Content Release Manager)", ["CONTENT_RELEASE_MANAGER"], None),
-    ]:
-        a = Actor(actor_id=aid, tenant_id=tenant, actor_type=atype, display_name=name, roles=roles, authority_basis=basis,
-                  email=f"{aid}@zoiko.example")
+    for d in DEMO_ACCOUNTS.values():  # the synthetic demo accounts, defined once at the top of this module
+        a = Actor(actor_id=d.actor_id, tenant_id=d.tenant_id, actor_type=d.actor_type, display_name=d.display_name,
+                  roles=list(d.roles), authority_basis=d.authority_basis, email=demo_email(d.actor_id))
         db.add(a)
-        A[aid] = a
+        A[d.actor_id] = a
     db.flush()
 
     # ---------------------------------------------------------------- catalogue
@@ -308,7 +346,7 @@ def seed(db: Session) -> None:
     ]
     dt_dora = {"decision_table_id": "dt_dora_scope", "table_mode": "ANY_MATCH", "source_mappings": ["srcmap_dora_2"],
                "columns": [{"column_id": "est", "fact": "entity.established_in_eu", "operator": "EQ", "value_type": "BOOLEAN"},
-                           {"column_id": "type", "fact": "entity.financial_entity_type", "operator": "IN"},
+                           {"column_id": "type", "fact": "entity.financial_entity_type", "operator": "IN", "value_type": "ENUM"},
                            {"column_id": "micro", "fact": "entity.microenterprise", "operator": "EQ", "value_type": "BOOLEAN"}],
                "rows": [{"row_id": "R1", "cells": {"est": True, "type": {"set_version_id": "set_dora_financial_entities@1"}, "micro": False},
                          "source_mappings": ["srcmap_dora_6_1"]},
@@ -514,12 +552,17 @@ def seed(db: Session) -> None:
     ev("subj-ai-credit", o_hr, "2027-12-15")   # forecast: future-effective content
     ev("subj-ai-copilot", o_hr, "2027-12-15")  # UNCERTAIN: high-risk basis only has a P5 AI proposal
     gc = _Ctx(db, A["actor-gc"])
-    dora_obl = appl.attest(db, ctx=gc, determination_lineage_id=appl.current_determination(db, t.tenant_id, "subj-entity-eu",
-                           o_dora.obligation_definition_id).lineage_id, decision="ADOPT",
+
+    def reviewed(subject_id, odef):
+        """The exact PROPOSED determination revision being decided and the evaluation it rests on (its own), as an
+        attestation must name them (engines/applicability.attest)."""
+        d = appl.current_determination(db, t.tenant_id, subject_id, odef.obligation_definition_id)
+        return {"determination_lineage_id": d.lineage_id, "expected_revision_id": d.revision_id,
+                "expected_evaluation_id": d.evaluation_id}
+    dora_obl = appl.attest(db, ctx=gc, **reviewed("subj-entity-eu", o_dora), decision="ADOPT",
                            authority_basis="General Counsel mandate; DORA scoping memo 2026-06")["obligation"]
-    tr_obl = appl.attest(db, ctx=_Ctx(db, A["actor-cco"]), determination_lineage_id=appl.current_determination(
-        db, t.tenant_id, "subj-ai-copilot", o_tr.obligation_definition_id).lineage_id, decision="ADOPT",
-        authority_basis="Board delegation CCO-2026-01")["obligation"]
+    tr_obl = appl.attest(db, ctx=_Ctx(db, A["actor-cco"]), **reviewed("subj-ai-copilot", o_tr), decision="ADOPT",
+                         authority_basis="Board delegation CCO-2026-01")["obligation"]
 
     # ---------------------------------------------------------------- connectors + IPE
     full_matrix = {k: "PASS" for k in ("auth_scope", "tenant_isolation", "pagination_snapshot", "population_proof", "schema_mapping",
@@ -661,8 +704,7 @@ def seed(db: Session) -> None:
     run(td_tn, "2026-08-01", "2026-12-31", "PASS", [tn], "assure-native")
 
     # obligation adoption for the incident process
-    appl.attest(db, ctx=gc, determination_lineage_id=appl.current_determination(db, t.tenant_id, "subj-entity-eu",
-                o_inc.obligation_definition_id).lineage_id, decision="ADOPT", authority_basis="General Counsel mandate")
+    appl.attest(db, ctx=gc, **reviewed("subj-entity-eu", o_inc), decision="ADOPT", authority_basis="General Counsel mandate")
 
     # annual review occurrence (fulfilled before due date)
     review = capture("ICT framework annual review record 2026", "HUMAN_UPLOAD", "P4_MANUAL_UNATTESTED", "2026-09-20", "2026-09-21", 365,
@@ -708,7 +750,7 @@ def seed(db: Session) -> None:
     for lin in (dora_obl.lineage_id, tr_obl.lineage_id):
         asr.compute_snapshot(db, tenant_id=t.tenant_id, obligation_lineage_id=lin, period_from=dt("2026-07-01"),
                              period_to=dt("2026-10-01"), record_cutoff_seq=None, perspective="RECONSTRUCTED_NOW", actor_id="actor-audit")
-    evd.create_checkpoint(db)
+    evd.create_checkpoint(db, tenant_id=None)  # the cell checkpoint (seeding is a system job; no API route takes it)
     # The fixture's people hold their roles through the role registry (Stage 4b), recorded last so that every record
     # sequence number above is the same as before the registry existed.
     from .iam import provision_roles

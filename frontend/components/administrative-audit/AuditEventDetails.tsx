@@ -45,7 +45,7 @@ export function AuditEventDetails({ row, position, total, related, onPrev, onNex
     [<FieldName key="n">new_state</FieldName>, <FieldValue key="v" v={e.new_state} code />],
     [<FieldName key="n">reason</FieldName>, <FieldValue key="v" v={e.reason} />],
     [<FieldName key="n">correlation_id</FieldName>, e.correlation_id
-      ? <span key="v"><FieldValue v={e.correlation_id} code /><span className="block type-caption text-fg-muted">Illustrative value: the current audit writer does not set correlation_id.</span></span>
+      ? <span key="v"><FieldValue v={e.correlation_id} code /><span className="block type-caption text-fg-muted">Illustrative value: a real one is the ID of the request that made the record.</span></span>
       : <FieldValue key="v" v={null} />],
   ];
 

@@ -24,12 +24,15 @@ from conftest import stamp, add_principal
 TENANT, OTHER = "tenant-zoiko-group", "tenant-t2-pg-other"
 PLATFORM_ACTOR = "t2-pg-platform-probe"
 PLATFORM_LOGS = ("platform_audit_event", "platform_outbox_event")
-IDENTITY = ("auth_session", "auth_credential")
+IDENTITY = ("auth_session", "auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge",  # + 0016
+            "auth_enrolment_code", "auth_recovery_request",  # + 0017 (BE-01 F1)
+            "auth_registration", "auth_token", "auth_identity", "auth_federation_flow")  # + 0018 (self-registration)
 ROLE_REGISTRY = ("iam_role_assignment", "iam_role_assignment_event")  # migration 0009
 # Global tables with no tenant (migration 0012): every runtime context reads the registry; only a verified platform
 # principal writes it or reads and writes its history.
 GLOBAL_REGISTRY = ("integration_connector_definition", "integration_connector_certification_event",
                    "integration_extraction_contract_version", "integration_mapping_contract_version")  # + 0013
+PLATFORM_RETRY = ("platform_registry_retry",)  # migration 0022 (SA5 BE-04): platform scope, no tenant
 PG_USER, PG_EMAIL = "t2-pg-user", "t2.pg.user@test.example"
 DAT13_ROLES = ("assure_table_owner", "assure_migrator", "assure_app_rw", "assure_app_ro", "assure_outbox_publisher",
                "assure_catalog_loader", "assure_analytics_ro", "assure_breakglass_admin")
@@ -304,8 +307,9 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         policies = c.execute(text("SELECT tablename, policyname, cmd, roles::text, coalesce(qual, ''), "
                                   "coalesce(with_check, '') FROM pg_policies WHERE schemaname = 'public'")).all()
     # 42 + 6 Stage 3c governance event tables + 2 Stage 4b role registry tables + the 0011 authority grant event table
-    assert len(tenant_tables) == 51
-    for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY):
+    # + the 0020 Organisation Admin appointment requests (security review D1) + the 0024 organisation invitations
+    assert len(tenant_tables) == 53
+    for t in tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY) | set(PLATFORM_RETRY):
         assert flags[t] == (True, True), t  # RLS enabled and forced (DAT-REQ-003, TEN-REQ-022)
     by_table: dict[str, set] = {}
     for table, name, cmd, roles, qual, check in policies:
@@ -316,7 +320,9 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
         if name == "migrator_all":
             assert roles == "{assure_migrator}", table
         assert "app.tenant_id" not in qual + check and "current_setting" not in qual + check, table
-    assert set(by_table) == tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY)
+    assert set(by_table) == tenant_tables | set(IDENTITY) | set(GLOBAL_REGISTRY) | set(PLATFORM_RETRY)
+    # + 0022 (SA5 BE-04): the Super Admin's own registry-write keys, under the signed capability, own rows only
+    assert by_table["platform_registry_retry"] == {("retry_owner", "ALL"), ("migrator_all", "ALL")}
     assert by_table["integration_connector_definition"] == {("registry_read", "SELECT"), ("registry_platform_update", "UPDATE"),
                                                          ("migrator_all", "ALL")}  # no runtime INSERT (R039-03)
     assert by_table["integration_connector_certification_event"] == {("registry_history_read", "SELECT"),
@@ -324,18 +330,35 @@ def test_every_tenant_and_identity_table_has_forced_rls_and_reviewed_policies(pg
     for t in ("integration_extraction_contract_version", "integration_mapping_contract_version"):  # migration 0013
         assert by_table[t] == {("contract_read", "SELECT"), ("contract_platform_update", "UPDATE"),
                                ("migrator_all", "ALL")}, t  # no runtime INSERT (R039-03)
-    for t in tenant_tables - set(PLATFORM_LOGS) - set(ROLE_REGISTRY) - {"org_actor"}:
+    for t in tenant_tables - set(PLATFORM_LOGS) - set(ROLE_REGISTRY) - {"org_actor", "org_invitation"}:
         assert by_table[t] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL")}, t
-    for t in ROLE_REGISTRY:  # Zoiko platform principals' assignments: readable by a verified platform principal only
-        assert by_table[t] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
-                               ("platform_rows_select", "SELECT")}, t
+    # + 0024: the public invitation link finds its invitation under the signed `auth` capability, read only
+    assert by_table["org_invitation"] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
+                                          ("invitation_lookup", "SELECT")}
+    # Zoiko platform principals' assignments: readable by a verified platform principal only (0009), plus migration 0023:
+    # the commercial staff grant path under the signed commercial_access capability, its restrictive guards and the
+    # lock-only own-rows policy (tests/test_commercial_access_rls.py)
+    registry = {("tenant_isolation", "ALL"), ("migrator_all", "ALL"), ("platform_rows_select", "SELECT")}
+    assert by_table["iam_role_assignment"] == registry | {
+        ("commercial_grant_insert", "INSERT"), ("commercial_rows_insert_guard", "INSERT"),
+        ("commercial_grant_close", "UPDATE"), ("platform_rows_self_lock", "UPDATE"),
+        ("commercial_rows_update_guard", "UPDATE")}
+    assert by_table["iam_role_assignment_event"] == registry | {
+        ("commercial_event_insert", "INSERT"), ("commercial_event_insert_guard", "INSERT")}
+    assert set(ROLE_REGISTRY) == {"iam_role_assignment", "iam_role_assignment_event"}
     for t in PLATFORM_LOGS:
         assert {("tenant_isolation", "ALL"), ("migrator_all", "ALL"), ("platform_rows_select", "SELECT"),
                 ("platform_rows_insert", "INSERT")} <= by_table[t], t
     assert by_table["org_actor"] == {("tenant_isolation", "ALL"), ("migrator_all", "ALL"),
-                                     ("platform_actors", "SELECT"), ("identity_lookup", "SELECT")}
+                                     ("platform_actors", "SELECT"), ("identity_lookup", "SELECT"),
+                                     ("platform_account_status", "UPDATE"),  # + 0021 (SA5 BE-02 staff accounts)
+                                     ("commercial_recipient_lock", "UPDATE")}  # + 0023: lock-only, WITH CHECK false
     assert by_table["auth_session"] == {("auth_access", "ALL"), ("migrator_all", "ALL"), ("session_self", "SELECT"),
                                         ("session_self_lock", "UPDATE")}
+    for t in ("auth_credential", "auth_webauthn_credential", "auth_webauthn_challenge", "auth_enrolment_code",
+              "auth_recovery_request", "auth_registration", "auth_token", "auth_identity",
+              "auth_federation_flow"):  # `auth` capability only
+        assert by_table[t] == {("auth_access", "ALL"), ("migrator_all", "ALL")}, t
 
 
 # ------------------------------------------------------------------------------------------------ tenant context lifecycle
@@ -485,7 +508,9 @@ def test_dat13_roles_memberships_and_ownership(pg):
             "JOIN pg_roles r ON r.oid = a.grantee WHERE c.relnamespace = 'public'::regnamespace "
             "AND r.rolname IN ('assure_outbox_publisher', 'assure_analytics_ro', 'assure_breakglass_admin')")).all())
         ro_on_identity = c.execute(text(
-            "SELECT count(*) FROM unnest(ARRAY['auth_session', 'auth_credential', 'assure_context_key']) t "
+            "SELECT count(*) FROM unnest(ARRAY['auth_session', 'auth_credential', 'auth_webauthn_credential', "
+            "'auth_webauthn_challenge', 'auth_enrolment_code', 'auth_recovery_request', 'auth_registration', "
+            "'auth_token', 'auth_identity', 'auth_federation_flow', 'assure_context_key']) t "
             "WHERE has_table_privilege('assure_app_ro', t, 'SELECT')")).scalar()
     assert set(attrs) == set(DAT13_ROLES) and all(v == (False,) * 6 for v in attrs.values())  # NOLOGIN, no attributes
     assert ("assure_table_owner", "assure_migrator", True, True) in members

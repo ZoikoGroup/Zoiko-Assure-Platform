@@ -2,15 +2,24 @@
 
 import Link, { useLinkStatus } from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Bell, Building, ChevronDown, Loader2, LogOut, Menu, Palette, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, UserCog } from "lucide-react";
-import { api } from "@/lib/api";
-import { personaOf, useAuth } from "@/lib/actor";
+import { api, errText } from "@/lib/api";
+import { SESSION_CHECK_TIMEOUT_MS, personaOf, useAuth, type SessionProblem } from "@/lib/actor";
+import { APPROVAL_STATUS_PATH, isPendingReview, isPublicAuthPath, publicPageTitle } from "@/lib/authFlow";
 import { roleLabel, rolesText, workContext } from "@/lib/roles";
+import { countOf } from "@/lib/codes";
+import { needsKeyConfirmation } from "@/lib/webauthn";
+import { WATERMARK_POLL_MS, pollWhileVisible, watermarkPolled } from "@/lib/visiblePoll";
 import SCREEN_ACCESS from "@/lib/screen-access.json";
-import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeMeta } from "./nav";
-import { PlatformFrame } from "./PlatformShell";
+import { isStandalone, jumpTargets, navFor, orgNav, orgRouteMeta, orgSearchTargets, routeAccess, routeMeta } from "./nav";
+import { AccessDenied } from "./AccessDenied";
+import { ActionConfirmationHost } from "./ActionConfirmation";
+import CopilotPanel from "./copilot/CopilotPanel";
+import { IdleSignOut } from "./IdleSignOut";
+import { PLATFORM_SCREENS, PlatformFrame } from "./PlatformShell";
+import { StepUpPanel } from "./StepUp";
 import { ThemeToggle } from "./ThemeToggle";
 import {
   Breadcrumb, Drawer, Dropdown, DropdownItem, ErrorBox, Field, IconButton, Modal, PageTitleProvider, SearchInput, ToastProvider,
@@ -20,14 +29,18 @@ import {
 const initials = (n?: string) => (n ?? "?").replace(/\(.*\)/, "").trim().split(/\s+/).slice(0, 2).map((x) => x[0]).join("").toUpperCase();
 const shortName = (n?: string) => (n ?? "").replace(/\s*\(.*\)/, "");
 
-/** Open work for the alerts menu, and the entity count for the organisation sidebar's scope (null: not readable by
- *  this person's roles). */
-type OpenWork = { issues: number; facts: number; entities: number | null };
+/** Open work for the alerts menu. The organisation sidebar's entity count is held apart from it (Frame), so each is
+ *  shown as soon as its own read answers. */
+type OpenWork = { issues: number; facts: number };
+/** The alert counts' read: not made for this role, still running, failed, or answered. */
+type AlertState = "skipped" | "loading" | "failed" | "ready";
 
 /** Whether the shell's own background reads (record watermark, alert counts, entity scope) will be served to someone
  *  with `permissions`. Generated from the backend guards (lib/screen-access.json `shell`): a read that would be refused
  *  is not made, so an ordinary page view never records a refusal (every refusal is an audit record, IAM-REQ-037). */
 const SHELL = SCREEN_ACCESS.shell;
+/** Assure Copilot (the signed-in assistant): compiled in only when the build opts in; the server still decides per person. */
+const COPILOT_ON = process.env.NEXT_PUBLIC_COPILOT_ENABLED === "true";
 const mayRead = (read: { perms: string[] }, permissions?: readonly string[]) => read.perms.some((p) => permissions?.includes(p));
 
 /* A page that shows synthetic demonstration figures raises the header's "Synthetic demo data" badge while mounted. */
@@ -42,6 +55,10 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     <ToastProvider>
       <PageTitleProvider>
         <Frame>{children}</Frame>
+        {/* What a security key is about to confirm, shown before it is asked (security review D2, lib/api.ts). It draws
+            itself in a layer above every page dialog (components/ActionConfirmation.tsx: being placed after the frame
+            is not enough). It shows nothing until a platform write asks. */}
+        <ActionConfirmationHost />
       </PageTitleProvider>
     </ToastProvider>
   );
@@ -49,11 +66,17 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
 function Frame({ children }: { children: React.ReactNode }) {
   const path = usePathname();
-  const { me, ready } = useAuth();
+  const { me, ready, sessionProblem, mfa } = useAuth();
   const [collapsed, setCollapsed] = useState(false);
   const [mobile, setMobile] = useState(false);
   const [synthetic, setSynthetic] = useState(false);
   const [work, setWork] = useState<OpenWork | null>(null);
+  // The legal-entity count for the organisation sidebar's scope: undefined until read, null when this person's roles do
+  // not read the organisation record.
+  const [entities, setEntities] = useState<number | null | undefined>(undefined);
+  // Whether this account's alert-count read failed. The alerts menu's state (alertState, below) is worked out from it
+  // and the counts, so the layout effect that makes the read still sets no state while it runs.
+  const [alertsFailed, setAlertsFailed] = useState(false);
   const { title } = usePageTitle();
   // A new page fades in place (no remount, so nothing about the page's own state changes).
   const mainRef = useRef<HTMLElement>(null);
@@ -64,33 +87,74 @@ function Frame({ children }: { children: React.ReactNode }) {
   // are named as their own sidebar names them.
   useEffect(() => {
     const meta = (personaOf(me) === "tenant" ? orgRouteMeta(path) : null) ?? routeMeta(path);
-    const page = path === "/login" ? "Sign in" : title ? (meta?.isDetail ? `${title} · ${meta.item.label}` : title) : meta?.item.label;
+    const page = publicPageTitle(path) ?? (path === APPROVAL_STATUS_PATH ? "Organisation under review" : null)
+      ?? (title ? (meta?.isDetail ? `${title} · ${meta.item.label}` : title) : meta?.item.label);
     document.title = page ? `${page} · Zoiko Assure` : "Zoiko Assure";
   }, [path, title, me]);
   useEffect(() => { try { setCollapsed(localStorage.getItem("za-nav-collapsed") === "1"); } catch {} }, []);
   const toggle = () => { const v = !collapsed; setCollapsed(v); try { localStorage.setItem("za-nav-collapsed", v ? "1" : "0"); } catch {} };
   useEffect(() => setMobile(false), [path]);
-  useEffect(() => {
-    setWork(null);
+  // A layout effect, so that these two reads are sent before the page's own (useApi reads start in passive effects),
+  // which would otherwise queue ahead of them for the browser's few connections to the API. It sets no state while it
+  // runs: a state update from a layout effect makes React run every pending page effect at once, before the sidebar is
+  // painted. The counts are cleared instead when the account changes or signs out (the cleanup below).
+  useLayoutEffect(() => {
     if (!me?.tenant_id || !mayRead(SHELL.attention, me.permissions)) return;
     // Only the two counts (/dashboard/attention), not the full /dashboard aggregation: this runs on every full page
     // load. The organisation sidebar's entity count comes from the organisation record, the same legal entities.
-    const entities = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
-    Promise.all([api("/dashboard/attention"), entities])
-      .then(([a, t]) => setWork({ issues: a.open_issues, facts: a.open_fact_requests, entities: t ? t.entities.length : null })).catch(() => {});
+    // Each is shown as soon as its own read answers, neither waiting for the other; one that fails leaves its own
+    // display as it was (no counts, which the alerts menu says could not be loaded, or the entity scope still loading).
+    let current = true;  // counts that arrive after the account changed (a sign-out, another tab) belong to the earlier one
+    const tenant = mayRead(SHELL.entity_scope, me.permissions) ? api("/org/tenant") : Promise.resolve(null);
+    api("/dashboard/attention")
+      .then((a) => { if (current) setWork({ issues: a.open_issues, facts: a.open_fact_requests }); })
+      .catch(() => { if (current) setAlertsFailed(true); });
+    tenant
+      .then((t) => { if (current) setEntities(t ? t.entities.length : null); })
+      .catch(() => {});
+    // Leaving this account (a sign-out, another tab's sign-in, its access read again): its counts are cleared, and
+    // answers still on the way are dropped.
+    return () => { current = false; setWork(null); setEntities(undefined); setAlertsFailed(false); };
   }, [me]);
+  // The alerts menu: no read made for this role, the counts, a failed read, or one still on the way.
+  const alertState: AlertState = !me?.tenant_id || !mayRead(SHELL.attention, me.permissions) ? "skipped"
+    : work ? "ready" : alertsFailed ? "failed" : "loading";
 
-  // Sign-in is drawn for the light theme only (fixed artwork and colours), so it keeps the light palette in either theme.
-  if (path === "/login") return <div data-theme="light" className="contents">{children}</div>;
+  // The public account pages (sign-in, registration, verification, onboarding, password reset: lib/authFlow.ts) have no
+  // app chrome and need no session. They are drawn for the light theme only (fixed artwork and colours), so they keep
+  // the light palette in either theme.
+  if (isPublicAuthPath(path)) return <div data-theme="light" className="contents">{children}</div>;
+  // The public assistant preview is anonymous and holds no tenant data: no sign-in gate, no application chrome.
+  if (path === "/public-assistant") return <div data-theme="light" className="contents">{children}</div>;
+  // The session was neither confirmed nor refused: nothing protected is shown (or requested) until it is.
+  if (sessionProblem) return <SessionUnconfirmed />;
   if (!ready || !me) return <ShellSkeleton narrow={collapsed} />;
   if (me.must_change_password) return <ForcedPasswordChange />;
-  if (isStandalone(path)) return <>{children}</>;
+  // A platform Super Admin's password opens nothing until the sign-in is confirmed with a security key (security review
+  // D2); the backend refuses the session every other route meanwhile.
+  if (needsKeyConfirmation(mfa)) return <SignInKeyConfirmation />;
+  // An organisation awaiting review (a self-registration): its review status page alone, drawn like the account pages,
+  // and nothing of the app (lib/actor.tsx sends every other address there). The review page of an approved organisation
+  // is left at once for the dashboard. The backend refuses a pending organisation's people every module route.
+  const pending = isPendingReview(me);
+  if (pending || path === APPROVAL_STATUS_PATH) {
+    return pending && path === APPROVAL_STATUS_PATH ? <div data-theme="light" className="contents">{children}</div> : <ShellSkeleton narrow={collapsed} />;
+  }
+  // A screen this account cannot open (by the sidebar's own rules, components/nav.ts routeAccess) shows Access denied in
+  // the usual chrome, without rendering the page, so none of its reads is made. Record pages of organisation users and
+  // unknown addresses are left to the page and the server ("server").
+  const page = routeAccess(personaOf(me), path, me.permissions, PLATFORM_SCREENS) === "denied" ? <AccessDenied key={path} /> : children;
+  // The platform Super Admin's idle sign-out (SA3 · FE-05, components/IdleSignOut.tsx), on every page it can open, the
+  // standalone ones included; one per signed-in account. Other personas have none.
+  const idle = personaOf(me) === "platform" ? <IdleSignOut key={me.actor_id} /> : null;
+  if (isStandalone(path)) return <>{page}{idle}</>;
   // The platform Super Admin works in its own chrome (components/PlatformShell.tsx), drawn as the Organization Workspace
   // is, with the same collapsible sidebar setting.
   if (personaOf(me) === "platform") {
     return (
       <SyntheticCtx.Provider value={setSynthetic}>
-        <PlatformFrame path={path} synthetic={synthetic} collapsed={collapsed} onToggle={toggle}>{children}</PlatformFrame>
+        <PlatformFrame path={path} synthetic={synthetic} collapsed={collapsed} onToggle={toggle}>{page}</PlatformFrame>
+        {idle}
       </SyntheticCtx.Provider>
     );
   }
@@ -106,18 +170,19 @@ function Frame({ children }: { children: React.ReactNode }) {
         <aside aria-label="Primary navigation" data-theme={org ? "light" : undefined}
           className={`fixed inset-y-0 left-0 z-30 hidden flex-col border-r transition-[width] duration-200 ease-standard lg:flex
             ${org ? "border-navy-950 bg-navy-900 dark:border-white/[0.06] dark:bg-navy-950" : "border-slate-200 bg-white"} ${collapsed ? "w-16" : org ? "w-[240px]" : "w-[232px]"}`}>
-          {org ? <OrgSidebar narrow={collapsed} path={path} onToggle={toggle} entities={work?.entities} />
+          {org ? <OrgSidebar narrow={collapsed} path={path} onToggle={toggle} entities={entities} />
             : <SidebarBody narrow={collapsed} path={path} onToggle={toggle} />}
         </aside>
         <Drawer open={mobile} onClose={() => setMobile(false)} title="Navigation" side="left" width="max-w-[272px]">
           <div data-theme={org ? "light" : undefined} className={`-m-4 flex h-[calc(100vh-49px)] flex-col ${org ? "bg-navy-900 dark:bg-navy-950" : ""}`}>
-            {org ? <OrgSidebar narrow={false} path={path} entities={work?.entities} /> : <SidebarBody narrow={false} path={path} showContext />}
+            {org ? <OrgSidebar narrow={false} path={path} entities={entities} /> : <SidebarBody narrow={false} path={path} showContext />}
           </div>
         </Drawer>
         <div className={`flex min-h-screen flex-col transition-[padding] duration-200 ease-standard ${collapsed ? "lg:pl-16" : org ? "lg:pl-[240px]" : "lg:pl-[232px]"}`}>
-          <Header path={path} org={org} synthetic={synthetic} alerts={work} onMenu={() => setMobile(true)} />
-          <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{children}</main>
+          <Header path={path} org={org} synthetic={synthetic} alerts={work} alertState={alertState} onMenu={() => setMobile(true)} />
+          <main ref={mainRef} id="main" key={me.actor_id} className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8">{page}</main>
         </div>
+        {COPILOT_ON && org && <CopilotPanel key={me.actor_id} actorId={me.actor_id} />}
       </div>
     </SyntheticCtx.Provider>
   );
@@ -303,7 +368,7 @@ function OrgSidebar({ narrow, path, onToggle, entities }: { narrow: boolean; pat
   // null: this person's roles do not read the organisation record (e.g. a security administrator or external auditor).
   const unreadable = entities === null || (entities === undefined && !mayRead(SHELL.entity_scope, me?.permissions));
   const scope = unreadable ? "policy checked" : entities === undefined ? null : `${entities} ${entities === 1 ? "entity" : "entities"} • policy checked`;
-  const scopeTitle = `Organization ${me?.tenant_name ?? ""}. The server authorizes every request against your roles and this organization's boundary; ${
+  const scopeTitle = `Organisation ${me?.tenant_name ?? ""}. The server authorises every request against your roles and this organisation's boundary; ${
     unreadable ? "your roles do not include reading its legal entities." : scope ? `it returned ${entities} legal ${entities === 1 ? "entity" : "entities"}.` : "entities are loading."}`;
 
   // Every entry carries its icon; collapsed, the icon alone with the label as a tooltip. The open entry is a lighter
@@ -341,7 +406,7 @@ function OrgSidebar({ narrow, path, onToggle, entities }: { narrow: boolean; pat
             <Link href="/" aria-label="Overview" className={`rounded ${ORG_NAV_FOCUS}`}><Logo width={110} onDark /></Link>
             <span className="-mr-2">{toggleButton}</span>
           </div>
-          <p className="za-fade-in -mt-1 text-[12px] font-medium leading-4 text-slate-400">Organization workspace</p>
+          <p className="za-fade-in -mt-1 text-[12px] font-medium leading-4 text-slate-400">Organisation workspace</p>
         </div>
       )}
 
@@ -403,7 +468,8 @@ export function OrgBreadcrumb({ items }: { items: { label: string; href?: string
   );
 }
 
-function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: boolean; synthetic: boolean; alerts: OpenWork | null; onMenu: () => void }) {
+function Header({ path, org, synthetic, alerts, alertState, onMenu }:
+  { path: string; org: boolean; synthetic: boolean; alerts: OpenWork | null; alertState: AlertState; onMenu: () => void }) {
   const { me, logout } = useAuth();
   const router = useRouter();
   const { title } = usePageTitle();
@@ -413,17 +479,17 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   const [mac, setMac] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  // The record watermark, polled only for someone the server will serve it to (lib/screen-access.json `shell`); for
-  // anyone else every poll would be a refusal recorded in the audit trail.
+  // The record watermark, read only by a header that shows it (the staff header below; the organisation header does
+  // not) and only for someone the server will serve it to (lib/screen-access.json `shell`): for anyone else every read
+  // would be a refusal recorded in the audit trail. It is read every 10 s while the tab is visible, not at all while it
+  // is hidden, and at once on return if a read is due (lib/visiblePoll.ts).
   const watermarkReadable = mayRead(SHELL.watermark, me?.permissions);
+  const watermarkShown = !org;
   useEffect(() => {
     setWm(null);
-    if (!watermarkReadable) return;
-    const t = () => api("/watermark").then(setWm).catch(() => setWm(null));
-    t();
-    const h = setInterval(t, 10000);
-    return () => clearInterval(h);
-  }, [watermarkReadable]);
+    if (!watermarkPolled({ shown: watermarkShown, readable: watermarkReadable })) return;
+    return pollWhileVisible(() => { api("/watermark").then(setWm).catch(() => setWm(null)); }, WATERMARK_POLL_MS);
+  }, [watermarkReadable, watermarkShown]);
   // Organisation header: "/" (when not typing) or ⌘K / Ctrl+K moves focus to the search, unless a dialog is open.
   useEffect(() => {
     if (!org) return;
@@ -450,7 +516,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   // Organisation users' screens are named and grouped as their sidebar shows them (a group named like its only entry is
   // not repeated); a screen that sidebar does not offer keeps its NAV name.
   const om = org ? orgRouteMeta(path) ?? meta : null;
-  const orgCrumbs = path === "/" ? [{ label: "Zoiko Assure" }, { label: "Organization" }]
+  const orgCrumbs = path === "/" ? [{ label: "Zoiko Assure" }, { label: "Organisation" }]
     : [{ label: "Zoiko Assure", href: "/" }, ...(om && om.group !== om.item.label ? [{ label: om.group }] : []),
       ...(om ? [{ label: om.item.label, href: om.item.href }] : []), ...(om?.isDetail && title ? [{ label: title }] : [])];
   // Organisation users search their sidebar's entries and tabs, by current and former names; staff search NAV.
@@ -485,17 +551,27 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
       ))}
     </ul>
   );
+  /* The bell counts what GET /dashboard/attention returns (open issues and open fact requests, counted as the Overview's
+     tiles count them), so the two always agree. It never claims that nothing is open: controls, decisions awaiting
+     attestation, approvals and evidence gaps are listed on the Overview's Needs attention, which the menu links to. */
   const alertItems = (close: () => void) => (
     <>
-      <div className="border-b border-slate-200 px-3 py-2.5 text-[11px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-500">Needs attention</div>
+      <div className="border-b border-slate-200 px-3 py-2.5 text-[11px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-500">Open issues &amp; fact requests</div>
       {!me?.tenant_id ? <p className="px-3 py-3 text-[13px] text-slate-500">Notifications cover customer-organisation work, so Zoiko staff accounts have none.</p>
-        : !alerts ? <p className="px-3 py-3 text-[13px] text-slate-500">No notifications.</p>
-        : pending === 0 ? <p className="px-3 py-3 text-[13px] text-slate-500">Nothing open right now.</p> : (
+        : alertState === "skipped" ? <p className="px-3 py-3 text-[13px] text-slate-500">Open issues and fact requests aren&apos;t available to your role.</p>
+        : alertState === "failed" ? <p className="px-3 py-3 text-[13px] text-slate-500">These counts couldn&apos;t be loaded. Reload the page to try again.</p>
+        : !alerts ? <p role="status" className="px-3 py-3 text-[13px] text-slate-500">Loading…</p>
+        : pending === 0 ? <p className="px-3 py-3 text-[13px] text-slate-500">No open issues or fact requests.</p> : (
           <>
-            {alerts.issues > 0 && <DropdownItem href="/governance" onClick={close}>{alerts.issues} open issue(s)</DropdownItem>}
-            {alerts.facts > 0 && <DropdownItem href="/fact-requests" onClick={close}>{alerts.facts} open fact request(s)</DropdownItem>}
+            {alerts.issues > 0 && <DropdownItem href="/governance?tab=issues" onClick={close}>{alerts.issues} open {alerts.issues === 1 ? "issue" : "issues"}</DropdownItem>}
+            {alerts.facts > 0 && <DropdownItem href="/fact-requests" onClick={close}>{alerts.facts} open fact {alerts.facts === 1 ? "request" : "requests"}</DropdownItem>}
           </>
         )}
+      {me?.tenant_id && mayRead(SCREEN_ACCESS.panels.overview, me.permissions) && (
+        <div className="border-t border-slate-200">
+          <DropdownItem href="/" onClick={close}>See everything that needs attention</DropdownItem>
+        </div>
+      )}
     </>
   );
   const dot = pending > 0 && <span className={`absolute h-2 w-2 rounded-full bg-brand-500 ring-2 ring-white ${org ? "right-2 top-2" : "right-1 top-1"}`} aria-hidden />;
@@ -521,7 +597,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
             </ul>
           </div>
           <AccountContext />
-          <DropdownItem icon={UserCog} href="/admin/users" onClick={close}>My access & permissions</DropdownItem>
+          <DropdownItem icon={UserCog} href="/admin/users?tab=account" onClick={close}>My access & permissions</DropdownItem>
           <DropdownItem icon={Palette} href="/design-system" onClick={close}>Design system &amp; UI kit</DropdownItem>
           <div className="my-1 border-t border-slate-200" />
           <DropdownItem icon={LogOut} danger onClick={logout}>Sign out</DropdownItem>
@@ -535,7 +611,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   // "pages". It does not show the record watermark. Phones put the badge on the second line so the breadcrumb keeps its room.
   if (org) {
     const badge = (placement: string) => synthetic && (
-      <span title="This page includes synthetic demonstration figures, each marked SYNTHETIC. Unmarked figures are read from your organization's records."
+      <span title="This page includes synthetic demonstration figures, each marked SYNTHETIC. Unmarked figures are read from your organisation's records."
         className={`${placement} shrink-0 items-center whitespace-nowrap rounded-full border border-slate-200 bg-slate-100 px-2.5 py-[3px] text-[10px] font-semibold uppercase leading-4 tracking-[0.06em] text-slate-600 md:text-[11px]`}>
         Synthetic<span className="hidden lg:inline">&nbsp;demo data</span>
       </span>
@@ -565,7 +641,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
             {hitList}
           </div>
 
-          <Dropdown label={pending ? `Alerts, ${pending} open item(s)` : "Alerts"} menuClassName="w-72"
+          <Dropdown label={pending ? `Alerts, ${countOf(pending, "open item")}` : "Alerts"} menuClassName="w-72"
             buttonClassName={control} button={<><Bell size={17} aria-hidden />{dot}</>}>
             {alertItems}
           </Dropdown>
@@ -594,7 +670,7 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
         <div className="hidden min-w-0 max-w-[240px] md:flex"><WorkContext /></div>
 
         {watermark("hidden md:flex")}
-        <Dropdown label={pending ? `Notifications, ${pending} open item(s)` : "Notifications"} menuClassName="w-72"
+        <Dropdown label={pending ? `Notifications, ${countOf(pending, "open item")}` : "Notifications"} menuClassName="w-72"
           buttonClassName="relative inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-navy-400"
           button={<><Bell size={16} aria-hidden />{dot}</>}>
           {alertItems}
@@ -608,13 +684,29 @@ function Header({ path, org, synthetic, alerts, onMenu }: { path: string; org: b
   );
 }
 
-function ChangePassword({ onClose }: { onClose: () => void }) {
+/** Changing one's own password from the account menu (POST /auth/password; the Super Admin's menu opens it,
+ *  components/PlatformShell.tsx). While the request runs the dialog cannot be closed (Escape, the backdrop, Close and
+ *  Cancel do nothing) and the form is not sent again, so its outcome is always shown (H15, components/ui.tsx Modal).
+ *  On success, focus moves to Done, which the result describes. The passwords live only in the form's state while it
+ *  is open: never stored, logged or shown in a toast. */
+export function ChangePassword({ onClose }: { onClose: () => void }) {
   const [done, setDone] = useState(false);
   const toast = useToast();
+  const action = useAction();
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const resultId = useId();
+  useEffect(() => { if (done) doneRef.current?.focus(); }, [done]);
   return (
-    <Modal open onClose={onClose} title="Change password" size="sm">
-      {done ? <p className="text-[13px] text-emerald-800">Password changed. Your other sessions have been signed out.</p>
-        : <PasswordForm onCancel={onClose} onChanged={async () => { toast("Password changed", "good"); setDone(true); }} />}
+    <Modal open onClose={onClose} title="Change password" size="sm" busy={action.busy}>
+      {done ? (
+        <>
+          <p id={resultId} role="status" className="text-[13px] text-emerald-800">Password changed. Your other sessions have been signed out.</p>
+          <div className="mt-4 flex justify-end">
+            <button ref={doneRef} type="button" className="btn-primary" aria-describedby={resultId} onClick={onClose}>Done</button>
+          </div>
+        </>
+      ) : <PasswordForm action={action} busyLabel="Updating password…" onCancel={onClose}
+          onChanged={async () => { toast("Password changed", "good"); setDone(true); }} />}
     </Modal>
   );
 }
@@ -637,13 +729,80 @@ function ForcedPasswordChange() {
   );
 }
 
-function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", currentLabel = "Current password" }:
-  { onChanged: () => Promise<void>; onCancel?: () => void; submitLabel?: string; currentLabel?: string }) {
+/** Shown instead of the app until a platform Super Admin's sign-in is confirmed with a security key (or, with none yet,
+ *  one is registered with the operator's enrolment code and then used). The session is then replaced by the confirmed
+ *  one and the app opens; the account is read again so what the server says is what is shown. */
+function SignInKeyConfirmation() {
+  const { me, reloadAccess, logout } = useAuth();
+  const [busy, setBusy] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  return (
+    <main className="flex min-h-screen items-center justify-center px-4">
+      <div className="w-full max-w-md">
+        <div className="mb-5 flex justify-center"><Logo /></div>
+        <div className="card space-y-3 p-5">
+          <h1 className="text-base font-semibold text-slate-900">One more step, {shortName(me?.display_name)}</h1>
+          <StepUpPanel onBusy={setBusy} onConfirmed={() => { void reloadAccess().catch(() => {}); }} />
+          <button type="button" className="btn-ghost w-full justify-center" disabled={busy || leaving} aria-busy={leaving || undefined}
+            onClick={() => { setLeaving(true); void logout(); }}>
+            {leaving ? "Signing out…" : "Sign out"}
+          </button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+const problemText = (p: SessionProblem | null) => !p ? ""
+  : p.kind === "timeout" ? `The Zoiko Assure server didn't answer within ${SESSION_CHECK_TIMEOUT_MS / 1000} seconds.`
+  : p.kind === "unreachable" ? "Couldn't reach the Zoiko Assure server. Check your connection."
+  : p.kind === "unreadable" ? "The server's answer could not be read."
+  : errText(p.error);
+
+/** Shown instead of the app when the session check reached no verdict (lib/actor.tsx SessionProblem): the server did
+ *  not answer in time, could not be reached, or answered with an error other than 401. The session was neither
+ *  confirmed nor refused, so nothing protected is shown or requested, and the sign-in on this device is kept. Try again
+ *  repeats the check (as happens by itself when the browser comes back online); Sign in again ends the session. */
+function SessionUnconfirmed() {
+  const { sessionProblem, refresh, logout } = useAuth();
+  const [busy, setBusy] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  const retry = async () => {
+    if (busy) return;
+    setBusy(true);
+    try { await refresh(); } finally { setBusy(false); }
+  };
+  return (
+    <main className="flex min-h-screen items-center justify-center px-4">
+      <div className="w-full max-w-sm">
+        <div className="mb-5 flex justify-center"><Logo /></div>
+        <div className="card p-5">
+          <h1 ref={heading} tabIndex={-1} className="text-base font-semibold text-slate-900 focus:outline-none">We couldn&apos;t confirm your session</h1>
+          <p role="alert" className="mt-1 text-[13px] text-slate-600">{problemText(sessionProblem)}</p>
+          <p className="mt-2 text-[13px] text-slate-600">Your sign-in on this device has been kept, so you can carry on as soon as the server confirms it. Nothing is shown until then.</p>
+          <div className="mt-4 grid gap-2">
+            <button type="button" className="btn-primary w-full justify-center" disabled={busy} aria-busy={busy} onClick={retry}>{busy ? "Checking…" : "Try again"}</button>
+            <button type="button" className="btn-ghost w-full justify-center" onClick={() => void logout()}>Sign in again</button>
+          </div>
+          <p className="mt-3 text-[12px] text-slate-500">This page also checks again by itself when your connection comes back.</p>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/** `action`: the run state of a dialog that holds this form, so the dialog can stay open while the request runs (the
+ *  form's own otherwise). `busyLabel`: the submit button's text while it runs (unchanged without one). */
+function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", busyLabel, currentLabel = "Current password", action }:
+  { onChanged: () => Promise<void>; onCancel?: () => void; submitLabel?: string; busyLabel?: string; currentLabel?: string;
+    action?: ReturnType<typeof useAction> }) {
   const [cur, setCur] = useState("");
   const [nw, setNw] = useState("");
   const [conf, setConf] = useState("");
   const mismatch = !!conf && conf !== nw;
-  const a = useAction();
+  const own = useAction();
+  const a = action ?? own;
   return (
     <>
       <ErrorBox error={a.error} />
@@ -660,8 +819,8 @@ function PasswordForm({ onChanged, onCancel, submitLabel = "Update password", cu
             className="input" value={conf} onChange={(e) => setConf(e.target.value)} />
         </Field>
         <div className="flex justify-end gap-2">
-          {onCancel && <button type="button" className="btn-ghost" onClick={onCancel}>Cancel</button>}
-          <button className="btn-primary" disabled={!cur || !nw || nw !== conf || a.busy}>{submitLabel}</button>
+          {onCancel && <button type="button" className="btn-ghost" disabled={a.busy} onClick={onCancel}>Cancel</button>}
+          <button className="btn-primary" disabled={!cur || !nw || nw !== conf || a.busy}>{a.busy && busyLabel ? busyLabel : submitLabel}</button>
         </div>
       </form>
     </>

@@ -1,11 +1,12 @@
 # Zoiko Assure CD. Documented in docs/ci-cd.md.
 #
 #   push to main -> CI succeeds -> verify-ci -> build-release -> staging (deploy + verify)
+#                -> production-approval (the approval is set up on GitHub)
 #                -> production (manual approval on the `production` environment) -> deploy + verify
 #
-# CURRENT STATE: fails closed. No deployment target is defined in this repository ("DEPLOYMENT TARGET REQUIRED") and
-# there is no versioned migration system yet ("BLOCKED — VERSIONED MIGRATION SYSTEM REQUIRED"), so the environment
-# jobs stop at their first deployment step and nothing is deployed. See .github/workflows/deploy-environment.yml.
+# CURRENT STATE: fails closed. No deployment target is defined in this repository ("DEPLOYMENT TARGET REQUIRED"), so the
+# environment jobs stop at their first deployment step and nothing is deployed. See
+# .github/workflows/deploy-environment.yml.
 name: Deploy
 
 on:
@@ -118,11 +119,33 @@ jobs:
       sha: ${{ needs.verify-ci.outputs.sha }}
     # No `secrets: inherit`: the called job reads only the secrets of the environment it deploys to.
 
+  production-approval:
+    name: production-approval
+    # The approval below exists only if the `production` environment requires it, which is a setting on GitHub: a missing
+    # environment is created without any rule. Fails closed, and approves nothing itself.
+    needs: [verify-ci, staging]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # read the environment's settings
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify-ci.outputs.sha }}
+          persist-credentials: false
+
+      - name: Require an approval for production
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/production_gate.py
+
   production:
     name: production
     # Runs only after staging deployed and verified. The `production` environment's required reviewers provide
     # the manual approval before this job starts (configured in repository settings, see docs/ci-cd.md).
-    needs: [verify-ci, staging]
+    needs: [verify-ci, staging, production-approval]
     uses: ./.github/workflows/deploy-environment.yml
     with:
       environment: production

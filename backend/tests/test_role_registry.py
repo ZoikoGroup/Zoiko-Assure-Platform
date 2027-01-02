@@ -27,7 +27,7 @@ B_TSA, B_USER, SUPER, COMMITTER = "rr-b-tsa", "rr-b-cco", "rr-super", "rr-commit
 
 
 @pytest.fixture(scope="module")
-def principals(client):
+def principals(client, demo_assurance):  # _ids packages a current snapshot
     """A tenant with an Organisation Admin, an appointed security admin and people without roles; a second tenant with
     its own security admin and CCO; a Zoiko Super Admin. The security admin is appointed through the API."""
     from app.db import CELL_ID, AdminSession
@@ -170,7 +170,8 @@ def test_every_operation_declares_its_authorization_or_is_explicitly_public(clie
     assert unguarded_operations(ROUTERS) == []
     assert len(ops) >= 140 and len({o.operation_id for o in ops}) == len(ops)
     assert set(PUBLIC_READS) == {"/api/health", "/api/dictionary", "/api/trust/public-key", "/api/auth/session",
-                                 "/api/auth/demo-accounts"}
+                                 "/api/auth/demo-accounts", "/api/auth/options",  # + self-service registration
+                                 "/api/auth/sso/{provider_id}/callback"}          # + federated sign-in (0018)
     public = {(o.method, o.path) for o in ops if o.public}
     assert public == {("GET", p) for p in PUBLIC_READS} | {("POST", p) for p in PUBLIC_MUTATIONS}
     assert all(o.requirement is not None for o in ops if o.method == "GET" and (o.method, o.path) not in public)
@@ -473,7 +474,9 @@ def test_cross_tenant_reads_fail_on_every_identifier_route(client, principals):
     from app.security import operations
     ids = _ids(client)
     # Zoiko content / platform registry, not tenant data (source_id, odef_id: global catalogue records, 4 Nov 2026)
-    global_params = {"rv_id", "draft_id", "release_id", "tenant_id", "source_id", "odef_id"}
+    # provider_id: the public federated sign-in callback names an identity provider (microsoft, google, apple, sso),
+    # not a record (app/federation.py, migration 0018)
+    global_params = {"rv_id", "draft_id", "release_id", "tenant_id", "source_id", "odef_id", "provider_id"}
     before, checked, leaked = db_fingerprint(), 0, []
     for op in operations(ROUTERS):
         params = set(re.findall(r"\{([^}]+)\}", op.path))
@@ -499,18 +502,25 @@ def test_super_admin_has_no_tenant_authority_and_appointment_is_recorded(client,
     assert [(a["role_code"], a["scope_type"], a["tenant_id"]) for a in me["role_assignments"]] == [("SUPER_ADMIN", "PLATFORM", None)]
     for path in ("/api/evidence", "/api/audit", "/api/obligations", "/api/catalog/sources", "/api/dashboard"):
         assert client.get(path, headers=H(SUPER)).status_code == 403, path
-    r = client.post(f"/api/platform/organisations/{TENANT_B}/admins", headers=H(SUPER),
-                    json={"display_name": "RR B Admin", "email": f"rr-b-admin-{secrets.token_hex(3)}@test.example"})
+    body = {"display_name": "RR B Admin", "email": f"rr-b-admin-{secrets.token_hex(3)}@test.example"}
+    # The appointment needs a key confirmation (security review D2), which the development header cannot carry ...
+    r = client.post(f"/api/platform/organisations/{TENANT_B}/admins", headers=H(SUPER), json=body)
+    assert (r.status_code, r.json()["detail"]["error"]) == (403, "STEP_UP_REQUIRED")
+    # ... so a Super Admin signed in with its key makes it (TENANT_B has no admin yet, so no second approval is needed).
+    import platform_helpers as helpers
+    root = helpers.super_admin(client)
+    r = helpers.post(client, root, f"/api/platform/organisations/{TENANT_B}/admins", json=body)
     assert r.status_code == 201, r.text
     new_admin = next(a for a in r.json()["admins"] if a["display_name"] == "RR B Admin")["actor_id"]
     with AdminSession() as db:
         rows = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == new_admin)).scalars().all()
         assert [(a.role_code, a.scope_type, a.tenant_id, a.source, a.granted_by) for a in rows] == [
-            ("TENANT_OWNER", "TENANT", TENANT_B, "PLATFORM_APPOINTMENT", SUPER)]
-        mine = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == SUPER)).scalars().all()
-        assert [(a.role_code, a.tenant_id) for a in mine] == [("SUPER_ADMIN", None)]  # gained nothing in the tenant
+            ("TENANT_OWNER", "TENANT", TENANT_B, "PLATFORM_APPOINTMENT", root["id"])]
+        for sa in (SUPER, root["id"]):
+            mine = db.execute(select(RoleAssignment).where(RoleAssignment.principal_id == sa)).scalars().all()
+            assert [(a.role_code, a.tenant_id) for a in mine] == [("SUPER_ADMIN", None)]  # gained nothing in the tenant
     au = _latest_audit("role.assigned", object_id=rows[0].assignment_id)
-    assert (au.actor_id, au.tenant_id) == (SUPER, TENANT_B)
+    assert (au.actor_id, au.tenant_id) == (root["id"], TENANT_B)
 
 
 # ------------------------------------------------------------------------------------------------ commit-time authority

@@ -18,12 +18,11 @@ OK = ("PASS", "PASS_WITH_WARNINGS")
 
 
 @pytest.fixture(scope="module")
-def package(client) -> bytes:
+def package(client, demo_assurance) -> bytes:
     from app.engines.evidence import PACKAGE_DIR
-    obls = client.get("/api/obligations", headers=H("actor-cco")).json()
     pkg = client.post("/api/packages", headers=H("actor-audit"), json={
         "entity_id": "entity-eu", "period_from": "2026-07-01T00:00:00Z", "period_to": "2026-10-01T00:00:00Z",
-        "obligation_lineage_ids": [o["lineage_id"] for o in obls if o["latest_snapshot"]]}).json()
+        "obligation_lineage_ids": demo_assurance}).json()
     return (PACKAGE_DIR / pkg["file_ref"]).read_bytes()
 
 
@@ -232,3 +231,127 @@ def test_verifier_cli_function_applies_the_same_limits_directly(package, monkeyp
     assert v.verify(package)["result"] in OK
     monkeypatch.setenv("ZA_VERIFY_MAX_ARCHIVE_BYTES", "100")
     assert v.verify(package)["reason_codes"] == ["LIMIT_EXCEEDED"]
+
+
+# ---------------------------------------------------------------- step 8: RFC 3161 timestamp token (EIP-08)
+def _resigned(raw: bytes, name: str, data: bytes) -> bytes:
+    """`raw` with member `name` replaced by `data`, its manifest digest updated and the manifest signed again with the
+    cell key, so the package is intact in every step except the one under test."""
+    import hashlib
+    import json
+    from app.engines import keys
+    from app.platform import canonical_json
+    src = zipfile.ZipFile(io.BytesIO(raw))
+    manifest = json.loads(src.read("package-manifest.json"))
+    manifest["members"][name] = hashlib.sha256(data).hexdigest()
+    mbytes = canonical_json(manifest)
+    return rebuild(raw, replace={name: data, "package-manifest.json": mbytes, "SIGNATURE": keys.sign(mbytes)})
+
+
+def _with_tsa_token(raw: bytes, token) -> bytes:
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(raw)).read("timestamp/checkpoint.json"))
+    return _resigned(raw, "timestamp/checkpoint.json", canonical_json({**ts, "tsa_token": token}))
+
+
+def _step(body: dict, name: str) -> dict:
+    return next(s for s in body["steps"] if s["step"] == name)
+
+
+@pytest.mark.parametrize("token", ["not-a-token", "MIIBYzADAgEAMIIBWg==", "00" * 64])
+def test_an_unvalidated_timestamp_token_is_a_warning_never_a_pass(client, package, token):
+    """ZA-EVD-001 §18 step 8 passes only when the token's imprint, signature, certificate and policy checks pass. The
+    verifier cannot check them yet, so any token, however it looks, is reported as not validated."""
+    from app.routers.evidence import _load_verifier
+    data = _with_tsa_token(package, token)
+    for body in (_load_verifier().verify(data), upload(client, data).json()):
+        assert body["result"] == "PASS_WITH_WARNINGS" and body["reason_codes"] == [], body
+        assert _step(body, "8. RFC 3161") == {"step": "8. RFC 3161", "result": "WARN",
+                                              "detail": "token present, not validated"}
+        assert [w for w in body["warnings"] if w.startswith("TIMESTAMP_")] == [
+            "TIMESTAMP_TOKEN_NOT_VALIDATED: this verifier does not yet validate RFC 3161 tokens (imprint, signature, "
+            "certificate, policy); the token was not checked"]
+        assert all(s["result"] == "PASS" for s in body["steps"] if s["step"][0] in "1234567" and s["step"][1] == ".")
+        assert not any(s["result"] == "PASS" for s in body["steps"] if s["step"].startswith("8."))
+
+
+def test_a_package_without_a_timestamp_token_keeps_its_not_available_warning(client, package):
+    """The generator records no token while no TSA is configured: step 8 stays WARN with the TSA status, unchanged."""
+    import json
+    from app.routers.evidence import _load_verifier
+    assert json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))["tsa_token"] is None
+    for data in (package, _with_tsa_token(package, "")):
+        body = _load_verifier().verify(data)
+        assert body["result"] == "PASS_WITH_WARNINGS" and _step(body, "8. RFC 3161")["result"] == "WARN", body
+        assert any(w.startswith("TIMESTAMP_NOT_AVAILABLE: ") for w in body["warnings"])
+        assert not any(w.startswith("TIMESTAMP_TOKEN_NOT_VALIDATED") for w in body["warnings"])
+
+
+def test_a_token_on_an_otherwise_tampered_package_does_not_hide_the_failure(client, package):
+    """The warning never softens a real failure: a token added without re-signing breaks the member digests."""
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))
+    data = rebuild(package, replace={"timestamp/checkpoint.json": canonical_json({**ts, "tsa_token": "x"})})
+    body = failed(upload(client, data), "3. Member digests")
+    assert _step(body, "8. RFC 3161")["result"] == "WARN"
+
+
+# ---------------------------------------------------------------- signature, trust and timestamp outcomes stay separate (P2)
+def _signed_by_another_key(raw: bytes) -> bytes:
+    """`raw` signed throughout by a key that is not the cell's, with that key's public part inside the package: it is
+    consistent in itself, and only a verifier that pins the cell's key can tell."""
+    import hashlib
+    import json
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from app.platform import canonical_json
+    key = Ed25519PrivateKey.generate()
+    pem = key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    src = zipfile.ZipFile(io.BytesIO(raw))
+    ts = json.loads(src.read("timestamp/checkpoint.json"))
+    ts["cell_signature"] = key.sign(canonical_json(ts["manifest"])).hex()
+    changed = {"signer-public-key.pem": pem, "timestamp/checkpoint.json": canonical_json(ts)}
+    manifest = json.loads(src.read("package-manifest.json"))
+    manifest["members"].update({name: hashlib.sha256(data).hexdigest() for name, data in changed.items()})
+    mbytes = canonical_json(manifest)
+    return rebuild(raw, replace={**changed, "package-manifest.json": mbytes, "SIGNATURE": key.sign(mbytes).hex()})
+
+
+def test_a_signature_over_another_manifest_fails_the_signature_step_alone(client, package):
+    from app.engines import keys
+    for signature in (keys.sign(b"another manifest"), "00" * 64):
+        body = failed(upload(client, rebuild(package, replace={"SIGNATURE": signature})))
+        assert body["reason_codes"] == ["2. Package signature"], body
+        assert _step(body, "8. RFC 3161")["result"] == "WARN"  # the timestamp outcome is reported on its own
+
+
+def test_a_tampered_checkpoint_signature_fails_its_own_step_in_a_correctly_signed_package(client, package):
+    import json
+    from app.platform import canonical_json
+    ts = json.loads(zipfile.ZipFile(io.BytesIO(package)).read("timestamp/checkpoint.json"))
+    data = _resigned(package, "timestamp/checkpoint.json", canonical_json({**ts, "cell_signature": "00" * 64}))
+    body = failed(upload(client, data))
+    assert body["reason_codes"] == ["7. Checkpoint signature"] and _step(body, "2. Package signature")["result"] == "PASS"
+
+
+def test_an_untrusted_signer_is_refused_by_a_pinned_key_and_never_passes_without_a_warning(package):
+    from app.engines import keys
+    from app.routers.evidence import _load_verifier
+    v, forged = _load_verifier(), _signed_by_another_key(package)
+    pinned = v.verify(forged, keys.public_key_pem().encode())
+    assert pinned["result"] == "FAIL"
+    assert pinned["reason_codes"] == ["2. Package signature", "7. Checkpoint signature"], pinned
+    unpinned = v.verify(forged)  # consistent in itself: only the trust warning says who signed it is not established
+    assert unpinned["result"] == "PASS_WITH_WARNINGS"
+    assert any(w.startswith("SIGNER_KEY_FROM_PACKAGE") for w in unpinned["warnings"])
+
+
+def test_a_pinned_key_settles_trust_but_not_the_timestamp(package):
+    from app.engines import keys
+    from app.routers.evidence import _load_verifier
+    body = _load_verifier().verify(_with_tsa_token(package, "not-a-token"), keys.public_key_pem().encode())
+    assert _step(body, "2. Package signature")["result"] == "PASS"
+    assert not any(w.startswith("SIGNER_KEY_FROM_PACKAGE") for w in body["warnings"])
+    assert _step(body, "8. RFC 3161")["result"] == "WARN" and body["result"] == "PASS_WITH_WARNINGS"

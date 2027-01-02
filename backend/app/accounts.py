@@ -9,7 +9,8 @@ Credentials come only from the backend environment (the git-ignored backend/.env
 Repeat-safe: an account is created only when no actor with that email exists. An existing account is never modified,
 its password is never reset, and nothing is recreated on later start-ups, so the environment values only matter on
 first creation. Passwords are stored as scrypt hashes only and are never logged. A weak password or an unknown
-organisation creates nothing (fail closed).
+organisation creates nothing (fail closed). A new Super Admin must change its bootstrap password and enrol a security
+key before it can act (security review D2).
 """
 from __future__ import annotations
 
@@ -44,7 +45,12 @@ def _create(db: Session, *, email: str, password: str, name: str, role: str, ten
                   authority_basis=authority_basis)
     db.add(actor)
     db.flush()
-    db.add(AuthCredential(actor_id=actor.actor_id, password_hash=hash_password(password), must_change=False))
+    # A Super Admin's bootstrap password sits in a deployment's environment, so it is a temporary one: it must be
+    # changed at first sign-in, and the account reaches nothing else before it has also enrolled a security key (with
+    # the operator's single-use code) and confirmed the sign-in with it (app/security.py get_ctx). Accounts that already
+    # exist are never touched.
+    db.add(AuthCredential(actor_id=actor.actor_id, password_hash=hash_password(password),
+                          must_change=role == SUPER_ADMIN_ROLE))
     audit(db, action="account.bootstrap_created", object_type="Actor", object_id=actor.actor_id, tenant_id=tenant_id,
           new=role, reason="Created once from the backend environment at start-up")
     # Its authority is a recorded, scoped assignment in the role registry (ZA-IAM-001 §22; Stage 4b).

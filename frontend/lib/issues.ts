@@ -91,12 +91,17 @@ export function unavailableReason(issue: Pick<Issue, "state" | "issue_type" | "o
   return now.blocked ?? null;
 }
 
-/** governance._remediation_started_seq: the record sequence of the latest event whose to_state is IN_REMEDIATION (of any
- *  event type, a migration BASELINE included), or null when none is recorded (the server then answers
- *  REMEDIATION_NOT_RECORDED). A verifying result must have a record cutoff at or after it. */
-export function remediationStartSeq(events: readonly Pick<IssueEvent, "to_state" | "record_seq">[]): number | null {
+/** governance._remediation_started_seq: the record sequence of the latest event that entered IN_REMEDIATION from another
+ *  state (a migration BASELINE, whose from_state is null, included; an owner reassignment, recorded IN_REMEDIATION ->
+ *  IN_REMEDIATION, is not an entry and starts no cycle), or null when none is recorded (the server then answers
+ *  REMEDIATION_NOT_RECORDED). A verifying result must have a record cutoff at or after it. The shared contract is
+ *  backend/tests/remediation_cycle_vectors.json. */
+export function remediationStartSeq(events: readonly Pick<IssueEvent, "from_state" | "to_state" | "record_seq">[]): number | null {
   let start: number | null = null;
-  for (const e of events) if (e.to_state === "IN_REMEDIATION" && (start === null || e.record_seq > start)) start = e.record_seq;
+  for (const e of events) {
+    const entered = e.to_state === "IN_REMEDIATION" && e.from_state !== "IN_REMEDIATION";
+    if (entered && (start === null || e.record_seq > start)) start = e.record_seq;
+  }
   return start;
 }
 
@@ -104,10 +109,12 @@ export type VerificationRow = { state: string; record_cutoff_seq: number };
 
 /** Splits the records a closure could cite into those the server can accept and those it refuses for a reason visible
  *  here: the wrong result (VERIFICATION_NOT_PROVEN / VERIFICATION_NOT_OPERATING), no recorded remediation cycle
- *  (REMEDIATION_NOT_RECORDED) or a record cutoff before remediation started (VERIFICATION_PREDATES_REMEDIATION). The
- *  server also requires a TestRun or evidence recorded after remediation started (RETEST_REQUIRED), which these rows do
- *  not show, so it can still refuse an eligible one. */
-export function partitionVerification<T extends VerificationRow>(rows: readonly T[], kind: "SNAPSHOT" | "EVALUATION", startedSeq: number | null) {
+ *  (REMEDIATION_NOT_RECORDED), a record cutoff before remediation started (VERIFICATION_PREDATES_REMEDIATION), or a
+ *  snapshot that `notCurrent` (lib/currentAssurance.ts notCurrentReason) says is not current (VERIFICATION_NOT_CURRENT).
+ *  The server also requires a TestRun or evidence recorded after remediation started
+ *  (RETEST_REQUIRED), refuses any other result that newer records have overtaken, and one whose period ends before the
+ *  condition does (VERIFICATION_WRONG_PERIOD). These rows do not show that, so it can still refuse an eligible one. */
+export function partitionVerification<T extends VerificationRow>(rows: readonly T[], kind: "SNAPSHOT" | "EVALUATION", startedSeq: number | null, notCurrent: (row: T) => string | null = () => null) {
   const required = kind === "SNAPSHOT" ? "PROVEN" : "OPERATING";
   const eligible: T[] = [];
   const excluded: { row: T; reasons: string[] }[] = [];
@@ -116,6 +123,8 @@ export function partitionVerification<T extends VerificationRow>(rows: readonly 
     if (row.state !== required) reasons.push(`${row.state}, not ${required}`);
     if (startedSeq === null) reasons.push("no remediation cycle is recorded for this issue");
     else if (row.record_cutoff_seq < startedSeq) reasons.push(`record cutoff #${row.record_cutoff_seq} is before remediation started (#${startedSeq})`);
+    const overtaken = notCurrent(row);
+    if (overtaken) reasons.push(overtaken);
     if (reasons.length) excluded.push({ row, reasons });
     else eligible.push(row);
   }

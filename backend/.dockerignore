@@ -1,0 +1,18 @@
+# Nothing enters the backend image unless it is named here: backend/.env, var/ (evidence, keys), .venv and tests stay out.
+*
+!requirements.txt
+!requirements.lock.txt
+!alembic.ini
+!migrations
+!verifier
+!app
+
+# Never, not even inside the folders above.
+**/__pycache__
+**/*.py[cod]
+**/.env*
+**/*.pem
+**/*.key
+**/*.db*
+**/*.sqlite*
+**/*.log

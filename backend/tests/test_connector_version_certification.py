@@ -142,7 +142,7 @@ def test_audit_and_outbox_record_the_exact_subject(client, world):
         "connector.certification_changed", "MappingContractVersion", None, "UNASSESSED", "SUSPENDED", "schema drift")
     (o,) = [x for x in _rows(OutboxEvent, aggregate_id=w["m1"]) if x.record_seq == ev.record_seq]
     assert (o.event_type, o.aggregate_type, o.tenant_id) == ("connector.certification_changed", "MappingContractVersion", None)
-    assert o.payload == {"resource_id": w["m1"], "resource_type": "MAPPING_CONTRACT_VERSION",
+    assert o.data == {"resource_id": w["m1"], "resource_type": "MAPPING_CONTRACT_VERSION",
                          "prior_state": {"certification": "UNASSESSED"}, "new_state": {"certification": "SUSPENDED"},
                          "revision_ref": ev.event_id, "prior_revision_ref": None,
                          "effective_scope": {"connector_id": w["connector"], "contract_version": 1,

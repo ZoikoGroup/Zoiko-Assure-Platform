@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, store_refused_draft
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -261,9 +261,12 @@ def test_an_invalid_ast_is_refused_at_review_with_its_rul_code(client, world, ba
             p["args"][1]["value"] = None
         else:
             p["script"] = "1"
-    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=_body(mutate=corrupt))
-    assert d.status_code == 200, d.text
-    did = d.json()["draft_id"]
+    if bad in ("missing_args", "null_literal"):  # incomplete: saved, and stopped at review
+        d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=_body(mutate=corrupt))
+        assert d.status_code == 200, d.text
+        did = d.json()["draft_id"]
+    else:  # not in the rule language: not saved, and a draft stored before that is stopped at review
+        did = store_refused_draft(client, _body(mutate=corrupt), AUTHOR)
     r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
     assert r.status_code == 409 and code in [i["code"] for i in r.json()["detail"]["validation"]["issues"]], r.text
     assert _draft_row(did).status == "VALIDATION_FAILED"
@@ -302,18 +305,28 @@ def test_shadow_runs_the_draft_candidate_against_the_latest_knowledge_outcome(cl
 
 
 def test_shadow_execution_errors_are_counted_reconciled_and_block_publication(client, world):
-    """RUL §15: a runtime invariant breach is an execution error, never an outcome; it is counted against its target,
-    the counts reconcile, and a report carrying one cannot authorise publication."""
-    did = _reviewed(client, _body("single"))
-    before = _shadow(client, did)
+    """RUL §15: a runtime invariant breach is an execution error, never an outcome; it is counted against its target and
+    the counts reconcile. The SINGLE_MATCH node over two branches a subject may both meet has no exclusivity proof
+    (RUL-REQ-013, now proven on AST content too), so it is refused at review with RUL_DECISION_OVERLAP and can never be
+    published; the shadow's accounting of the breach it would cause is checked on the engine. (A shadow report carrying
+    execution errors refusing publication through the API: test_rule_runtime_invariant_validation, uncomparable
+    timestamp.)"""
+    from conftest import shadow_impact_of
+    body = _body("single")
+    d = client.post("/api/rules/drafts", headers=H(AUTHOR), json=body)
+    assert d.status_code == 200, d.text
+    did = d.json()["draft_id"]
+    r = client.post(f"/api/rules/drafts/{did}/submit-review", headers=H(AUTHOR))
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "RUL_DECISION_OVERLAP", r.text
+    before = shadow_impact_of(S["odef"], body["ast"])
     _subject(client, "breach", IN_SCOPE)
-    after = _shadow(client, did)
+    after = shadow_impact_of(S["odef"], body["ast"])
     assert after["execution_errors"] - before["execution_errors"] == 1
     assert after["transition_buckets"] == before["transition_buckets"]
     for rep in (before, after):
         assert sum(rep["transition_buckets"].values()) + rep["execution_errors"] == rep["subjects_evaluated"]
     fp = db_fingerprint()
     r = _publish(client, did)
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "SHADOW_IMPACT_INCOMPLETE", r.text
+    assert r.status_code == 409, r.text
     assert db_fingerprint() == fp
 

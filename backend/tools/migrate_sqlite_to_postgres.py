@@ -7,6 +7,14 @@ Target: the owner role in DATABASE_ADMIN_URL (real environment variables overrid
 The owner is not subject to row-level security, as for the schema migrations and demo seed. The target must already be
 at the head schema revision (`python -m app.migrate upgrade`); this tool never creates or alters the schema.
 
+It stops before it writes anything, in the dry run too, unless
+* ZA_ENVIRONMENT is development or test: the demo is never set up in any other environment (app/migrate.py);
+* the settings given here are the target installation's own (app/migrate.py refuse_wrong_installation): DATABASE_URL leads
+  to the same database, which holds the context key given here and is not recorded as one of another environment;
+* both databases belong to the installation whose keys are stored in ZA_DATA_DIR. The records of its keys are copied with
+  the rest: those of another installation would count as the target's own, which would refuse its own keys from then on,
+  and nothing could take that back. The evidence of another installation could not be opened either.
+
 Guarantees
 * Insert-only and repeatable. A row whose primary key already exists in PostgreSQL is never updated: a repeat run
   inserts nothing, and rows that changed in PostgreSQL since are reported and kept as they are.
@@ -41,7 +49,7 @@ from sqlalchemy import (JSON, Numeric, String, Text, bindparam, cast, create_eng
 from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
-from app import models  # noqa: E402,F401  (registers every table on Base.metadata)
+from app import environment, models  # noqa: E402  (models registers every table on Base.metadata)
 from app.db import ADMIN_DATABASE_URL, Base, admin_engine  # noqa: E402
 
 SEQ_TABLE = "platform_record_sequence"
@@ -128,23 +136,40 @@ def account_conflicts(src_actors: list[dict], dst: Session) -> tuple[set[str], l
     return skip, notes, problems
 
 
+def other_keys(src, src_tables: set[str], dst: Session) -> list[str]:
+    """Why the source or the target does not belong to the installation whose keys are stored here, or []. Read-only."""
+    from app import key_provisioning as kp
+    written_with_keys = (models.AuditEvent, models.EvidenceArtifact, models.EvidenceLedgerEvent, models.LedgerCheckpoint,
+                         models.EvidencePackage, models.ContentRelease)
+    if lacking := sorted({m.__tablename__ for m in written_with_keys} - src_tables):
+        return [f"source: it has no {', '.join(lacking)}, so whose keys it was written with cannot be told"]
+    found = []
+    with Session(src) as source:
+        for key in (kp.EVIDENCE_KEY, kp.SIGNING_KEY):
+            if (state := kp.state(dst, key)) not in (kp.READY, kp.NOT_RECORDED, kp.NOT_PROVISIONED):
+                found.append(f"target: {key.reason(state)}")
+            elif not (kp.recorded(source, key) or key.was_used(source)):
+                continue  # nothing of this key to copy
+            elif not key.is_stored():
+                found.append(f"source: it was written with an installation's {key.name}, and none is stored here")
+            elif not key.is_ours(source):
+                found.append(f"source: the {key.name} stored here is not the one it was written with")
+    return found
+
+
 def migrate(sqlite_path: Path, apply: bool) -> int:
-    if not make_url(ADMIN_DATABASE_URL).drivername.startswith("postgresql"):
+    if not ADMIN_DATABASE_URL.startswith("postgresql"):
         print("DATABASE_ADMIN_URL is not a PostgreSQL URL; nothing to migrate into.")
+        return 2
+    if environment.deployed():  # everywhere but in development and test
+        print("STOP: the old demo database is imported in development and test only. "
+              f"{environment.problem() or f'{environment.SETTING} is {os.environ[environment.SETTING]}'}. Nothing was changed.")
         return 2
     if not sqlite_path.exists():
         print(f"SQLite source not found: {sqlite_path}")
         return 2
     print(f"source : {sqlite_path} (read-only)")
     print(f"target : {safe_target(ADMIN_DATABASE_URL)}  [{'APPLY' if apply else 'DRY RUN, rolled back'}]")
-
-    # The schema comes only from the versioned migrations (docs/database-migrations.md); this tool never creates it.
-    from app.migrate import SchemaVersionError, require_current
-    try:
-        require_current()
-    except SchemaVersionError as e:
-        print(f"STOP: {e}")
-        return 2
 
     src = create_engine(f"sqlite:///file:{sqlite_path.resolve().as_posix()}?mode=ro&uri=true")
     src_tables = set(inspect(src).get_table_names())
@@ -159,6 +184,19 @@ def migrate(sqlite_path: Path, apply: bool) -> int:
 
     report, problems = [], []
     with Session(admin_engine) as dst:
+        from app.migrate import refuse_wrong_installation, require_current
+        try:
+            refuse_wrong_installation(dst.connection())  # first, and in the transaction itself
+            require_current()  # the schema comes only from the versioned migrations (docs/database-migrations.md)
+            problems = other_keys(src, src_tables, dst)
+        except RuntimeError as e:
+            print(f"STOP: {e}")
+            return 2
+        if problems:
+            print("STOP: this is not one installation. Nothing was changed.")
+            for p in problems:
+                print("  -", p)
+            return 2
         dst.execute(text("SET LOCAL TimeZone = 'UTC'"))
         dst.execute(text("SELECT pg_advisory_xact_lock(724501)"))  # serialise with schema migrations (app.migrate)
         dst.execute(text("SELECT pg_advisory_xact_lock(724502)"))  # and with account bootstrap

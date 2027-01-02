@@ -159,14 +159,16 @@ def _engine(lineage, left, right, instant: str, tenant=TA, actor=CCO) -> dict:
     from fastapi.encoders import jsonable_encoder
     from app.db import SessionLocal, set_principal
     from app.engines.assurance_comparison import compare
+    from app.platform import utc_instants
     with SessionLocal() as db:
         set_principal(db, tenant, actor)
         try:
             spec = lambda side: ({"record_seq": side["record_cutoff_seq"]} if "record_cutoff_seq" in side  # noqa: E731
                                   else side)  # the API's side, as the engine takes it
-            return jsonable_encoder(compare(db, tenant_id=tenant, obligation_lineage_id=lineage, period_from=SEP,
-                                            period_to=OCT, left=spec(left), right=spec(right), actor_id=actor,
-                                            evaluated_at=datetime.fromisoformat(instant.replace("Z", "+00:00"))))
+            # As the route writes it: datetimes as UTC instants with "Z" (ZA-API-001 §03; TASK-033)
+            return jsonable_encoder(utc_instants(compare(
+                db, tenant_id=tenant, obligation_lineage_id=lineage, period_from=SEP, period_to=OCT, left=spec(left),
+                right=spec(right), actor_id=actor, evaluated_at=datetime.fromisoformat(instant.replace("Z", "+00:00")))))
         finally:
             db.rollback()
 
@@ -176,7 +178,9 @@ def test_audit_compare_a_frozen_snapshot_with_the_current_reconstruction(client,
     w = S["one"]
     now = _watermark()
     body = _ok(_post(client, w["lineage"], {"snapshot_id": w["snapshot"]["snapshot_id"]}, {"record_cutoff_seq": now}))
-    assert body["valid_period"] == {"kind": "INSTANT_RANGE", "from": SEP.isoformat(), "until_exclusive": OCT.isoformat()}
+    # UTC instants with "Z" (ZA-API-001 §03; TASK-033)
+    assert body["valid_period"] == {"kind": "INSTANT_RANGE", "from": "2026-09-01T00:00:00Z",
+                                    "until_exclusive": "2026-10-01T00:00:00Z"}
     left, right = body["left"], body["right"]
     assert (left["snapshot_id"], left["known_at"]["record_seq"], left["state"]) == (
         w["snapshot"]["snapshot_id"], w["snapshot"]["record_cutoff_seq"], "PROVEN")

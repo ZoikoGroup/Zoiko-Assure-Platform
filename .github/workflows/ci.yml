@@ -1,9 +1,11 @@
 # Zoiko Assure CI. Documented in docs/ci-cd.md.
 #
-#   frontend          npm ci -> tsc --noEmit -> next build                 (public NEXT_PUBLIC_* config only)
-#   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL)
-#   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite
-#   security          repository hygiene (secrets / private runtime files) + npm advisories (report only)
+#   frontend          npm ci -> tsc --noEmit -> Team & Access unit tests -> next build  (public NEXT_PUBLIC_* config only)
+#   backend-unit      pip install -> pip check -> pytest on throwaway SQLite (no PostgreSQL), in four parts at once
+#   backend-postgres  PostgreSQL 17 -> RLS tests (must execute) -> full backend suite, in four parts at once
+#   security          repository hygiene (secrets / private runtime files) + npm and Python advisories (report only)
+#   docker            build both images -> run the Compose stack on a database of its own -> remove it (nothing is pushed)
+#   restore           back up a disposable installation -> restore it on a second PostgreSQL 17 -> verify and use it
 #   ci-success        single required check: fails unless every job above succeeded
 #
 # CI references no repository or environment secrets. The PostgreSQL credentials are generated per run, masked,
@@ -66,6 +68,77 @@ jobs:
       - name: Type-check (tsc --noEmit)
         run: npx tsc --noEmit
 
+      # The gate below decides whether the frontend tests count, so its own rules are tested first.
+      - name: Frontend test gate's own tests
+        run: node --test ../.github/scripts/node_test_gate.test.mjs
+
+      # Every frontend test file, by name, with the number of tests it holds (CTO directive P12). The gate fails when a
+      # file is missing or not named here, and when any test fails or is skipped or todo. Node 22.18 and later strip the
+      # TypeScript types.
+      - name: Frontend tests (node:test, all files)
+        run: >-
+          node ../.github/scripts/node_test_gate.mjs
+          --summary-json "$RUNNER_TEMP/frontend-tests/summary.json"
+          --context "commit=$GITHUB_SHA" --context "node=$(node --version)"
+          lib/actionVisibility.test.mjs=16
+          lib/actorDirectory.test.mjs=16
+          lib/appointmentSafeguard.test.mjs=10
+          lib/assistantAdmin.test.mjs=6
+          lib/authFlow.test.mjs=20
+          lib/backendDependencies.test.mjs=7
+          lib/buildStamp.test.mjs=5
+          lib/codeLabels.test.mjs=12
+          lib/contentOps.test.mjs=9
+          lib/controlRecords.test.mjs=14
+          lib/controlShortcut.test.mjs=8
+          lib/copilot/copilot.test.mjs=12
+          lib/crossOrgAppointments.test.mjs=15
+          lib/currentAssurance.test.mjs=11
+          lib/dashboardSummary.test.mjs=9
+          lib/errors.test.mjs=17
+          lib/evidenceConflicts.test.mjs=17
+          lib/evidox/evidox.test.mjs=21
+          lib/expressionVersions.test.mjs=16
+          lib/factImpact.test.mjs=17
+          lib/governanceHistory.test.mjs=12
+          lib/idleSession.test.mjs=10
+          lib/invitations.test.mjs=9
+          lib/issues.test.mjs=11
+          lib/keyConfirmation.test.mjs=10
+          lib/keyEnrolment.test.mjs=17
+          lib/keyRecovery.test.mjs=15
+          lib/legalHold.test.mjs=5
+          lib/listLayout.test.mjs=5
+          lib/obligationIssues.test.mjs=13
+          lib/pagedList.test.mjs=15
+          lib/platformAccess.test.mjs=13
+          lib/platformAdmin.test.mjs=39
+          lib/platformRequests.test.mjs=10
+          lib/reasonCodes.test.mjs=6
+          lib/registryFigures.test.mjs=13
+          lib/registryRetry.test.mjs=7
+          lib/registrySnapshot.test.mjs=14
+          lib/roleWording.test.mjs=7
+          lib/securityHeaders.test.mjs=7
+          lib/securityInformation.test.mjs=14
+          lib/securityKeys.test.mjs=14
+          lib/signInRedirect.test.mjs=11
+          lib/sourceIntegrity.test.mjs=16
+          lib/staffDesignAndSearch.test.mjs=7
+          lib/tabCounts.test.mjs=14
+          lib/teamAccess.test.mjs=22
+          lib/visiblePoll.test.mjs=13
+          lib/webauthn.test.mjs=26
+
+      - name: Upload frontend test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-test-results
+          path: ${{ runner.temp }}/frontend-tests/
+          retention-days: 14
+          if-no-files-found: warn
+
       # `next lint` is not run: the project has no ESLint configuration yet and the command would prompt to set
       # one up. Add a lint step here once a lint configuration is committed.
       - name: Production build (next build)
@@ -106,6 +179,7 @@ jobs:
         working-directory: backend
     env:
       ZA_SKIP_DOTENV: "1"  # never read a backend/.env (none is committed; this makes it explicit)
+      ZA_ENVIRONMENT: test  # it has no default (backend/app/environment.py)
       ZA_DEMO_MODE: "0"
     steps:
       - name: Check out
@@ -134,11 +208,26 @@ jobs:
 
       # Everything that does not need PostgreSQL: pure engine tests plus the API suite on a throwaway SQLite
       # database created by tests/conftest.py. PostgreSQL-only tests skip here and must run in backend-postgres.
+      # One pytest process uses one of the runner's four processors, and the suite outgrew this job's 20 minutes that way:
+      # it runs as four at once (.github/scripts/pytest_parts.py). The gate below checks that every collected test ran.
       - name: Backend tests (no PostgreSQL)
         id: tests
         run: |
           mkdir -p "$RUNNER_TEMP/reports"
-          python -m pytest tests -ra --tb=short -p no:cacheprovider --junitxml="$RUNNER_TEMP/reports/backend-unit.xml"
+          list="$RUNNER_TEMP/reports/backend-collected.txt"
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$list" || { tail -n 60 "$list"; exit 1; }
+          python ../.github/scripts/pytest_parts.py --parts 4 --collected "$list" \
+            --junitxml "$RUNNER_TEMP/reports/backend-unit.xml" -- -ra --tb=short -p no:cacheprovider
+
+      # Evidox evidence merge gate: every mapped acceptance/contract case must have a real, non-skipped passing test.
+      # It reads the pytest report above; the node:test cases are gated by the frontend job.
+      - name: Evidox evidence merge gate
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        run: >-
+          python -m app.evidox.evidence
+          --pytest-junit "$RUNNER_TEMP/reports/backend-unit.xml"
+          --build-commit "$GITHUB_SHA" --skip-node --check-merge
+          --out "$RUNNER_TEMP/reports/evidox-evidence.json"
 
       - name: Test gate
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
@@ -147,7 +236,14 @@ jobs:
           --report "$RUNNER_TEMP/reports/backend-unit.xml"
           --label "Backend unit (no PostgreSQL)"
           --allow-skip-reason PostgreSQL-only
+          --collected "$RUNNER_TEMP/reports/backend-collected.txt"
           --summary-json "$RUNNER_TEMP/reports/backend-unit-summary.json"
+
+      # ZA-API-001 §29 breaking-change detection (T5-01): the app must still serve every route and field of the
+      # committed backend/openapi/openapi.json. Builds the document without a database; see tools/openapi_contract.py.
+      - name: API contract (no removed routes or fields)
+        if: ${{ !cancelled() }}
+        run: python tools/openapi_contract.py check
 
       - name: Upload test reports
         if: ${{ !cancelled() }}
@@ -161,17 +257,21 @@ jobs:
   backend-postgres:
     name: backend-postgres
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60   # reached on 30 December 2026, when the suite still ran as one process; since then it runs in parts
     defaults:
       run:
         working-directory: backend
     env:
       ZA_SKIP_DOTENV: "1"
+      ZA_ENVIRONMENT: test  # it has no default; `python -m app.migrate upgrade` below refuses without it
       # Platform setting for this job. tests/conftest.py opts its own pytest process into the synthetic Customer
       # Zero fixture, which is seeded only into the disposable databases created below.
       ZA_DEMO_MODE: "0"
       PG_IMAGE: postgres:17
       PG_CONTAINER: za-ci-postgres
+      # The full suite runs as this many pytest processes at once (.github/scripts/pytest_parts.py), each on a server of its
+      # own: the tests change roles, which belong to a whole server. Server 1 listens on port 5432, server 2 on 5433, ...
+      PARTS: "4"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,43 +292,50 @@ jobs:
           echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install --report "$RUNNER_TEMP/pip-report.json" -r requirements.txt
 
       - name: Check dependency consistency (pip check)
         run: python -m pip check
 
+      # With the hash of every file installed here: a release installs these files and no others (deploy-environment.yml).
       - name: Record resolved dependency set
         run: |
           mkdir -p "$RUNNER_TEMP/lock"
-          python -m pip freeze > "$RUNNER_TEMP/lock/backend-requirements.lock.txt"
+          python -m pip freeze > "$RUNNER_TEMP/pip-freeze.txt"
+          python ../.github/scripts/dependency_lock.py --report "$RUNNER_TEMP/pip-report.json" \
+            --freeze "$RUNNER_TEMP/pip-freeze.txt" --out "$RUNNER_TEMP/lock/backend-requirements.lock.txt"
 
-      # A container started here rather than a `services:` container: service containers take their environment
-      # when the job starts, so they cannot receive a password generated inside the run. This one listens on the
-      # runner's loopback only and is removed at the end of the job.
+      # Containers started here rather than `services:` containers: service containers take their environment
+      # when the job starts, so they cannot receive a password generated inside the run. These listen on the
+      # runner's loopback only and are removed at the end of the job.
       - name: Start PostgreSQL 17 (disposable)
         run: |
           superuser_pw="$(openssl rand -hex 32)"
           echo "::add-mask::$superuser_pw"
-          # Only the container receives the superuser password. It is never written to GITHUB_ENV, so the backend
+          # Only the containers receive the superuser password. It is never written to GITHUB_ENV, so the backend
           # and the tests cannot see it.
-          POSTGRES_PASSWORD="$superuser_pw" docker run --detach --name "$PG_CONTAINER" \
-            --env POSTGRES_PASSWORD \
-            --publish 127.0.0.1:5432:5432 \
-            --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres" \
-            --health-interval 2s --health-timeout 5s --health-retries 45 \
-            "$PG_IMAGE" > /dev/null
-          status=starting
-          for _ in $(seq 1 60); do
-            status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER")"
-            if [ "$status" = healthy ] || [ "$status" = unhealthy ]; then break; fi
-            sleep 2
+          for part in $(seq 1 "$PARTS"); do
+            POSTGRES_PASSWORD="$superuser_pw" docker run --detach --name "$PG_CONTAINER-$part" \
+              --env POSTGRES_PASSWORD \
+              --publish "127.0.0.1:$((5431 + part)):5432" \
+              --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres" \
+              --health-interval 2s --health-timeout 5s --health-retries 45 \
+              "$PG_IMAGE" > /dev/null
           done
-          if [ "$status" != healthy ]; then
-            echo "::error title=PostgreSQL::the service did not become healthy (status: $status)"
-            docker logs --tail 50 "$PG_CONTAINER" || true
-            exit 1
-          fi
-          docker exec "$PG_CONTAINER" postgres --version
+          for part in $(seq 1 "$PARTS"); do
+            status=starting
+            for _ in $(seq 1 60); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER-$part")"
+              if [ "$status" = healthy ] || [ "$status" = unhealthy ]; then break; fi
+              sleep 2
+            done
+            if [ "$status" != healthy ]; then
+              echo "::error title=PostgreSQL::server $part did not become healthy (status: $status)"
+              docker logs --tail 50 "$PG_CONTAINER-$part" || true
+              exit 1
+            fi
+            docker exec "$PG_CONTAINER-$part" postgres --version
+          done
 
       - name: Provision disposable test roles and databases
         run: |
@@ -236,23 +343,30 @@ jobs:
           app_pw="$(openssl rand -hex 32)"
           echo "::add-mask::$owner_pw"
           echo "::add-mask::$app_pw"
-          # Runs as the container's superuser over its local socket. The owner password reaches psql through an
+          # Runs as each container's superuser over its local socket. The owner password reaches psql through an
           # environment variable, never a command line, and the SQL file never echoes it.
-          ZA_CI_OWNER_PASSWORD="$owner_pw" docker exec -i --env ZA_CI_OWNER_PASSWORD "$PG_CONTAINER" \
-            psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
-            < "$GITHUB_WORKSPACE/.github/scripts/ci_postgres_bootstrap.sql"
-          # The variables tests/conftest.py reads. The runtime role assure_app is created with app_pw by
-          # `python -m app.migrate upgrade`, as in a real deployment (the API itself never creates it).
+          for part in $(seq 1 "$PARTS"); do
+            ZA_CI_OWNER_PASSWORD="$owner_pw" docker exec -i --env ZA_CI_OWNER_PASSWORD "$PG_CONTAINER-$part" \
+              psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres \
+              < "$GITHUB_WORKSPACE/.github/scripts/ci_postgres_bootstrap.sql"
+          done
+          # The variables tests/conftest.py reads, on server 1, and those that pytest_parts.py gives to the other parts. The
+          # runtime role assure_app is created with app_pw by `python -m app.migrate upgrade`, as in a real deployment (the
+          # API itself never creates it). The servers have the same two passwords, which the gates below redact.
           host="127.0.0.1:5432"
           {
             echo "ZA_TEST_DATABASE_ADMIN_URL=postgresql+psycopg://assure:${owner_pw}@${host}/assure_test"
             echo "ZA_TEST_DATABASE_URL=postgresql+psycopg://assure_app:${app_pw}@${host}/assure_test"
             echo "ZA_RLS_TEST_DATABASE_ADMIN_URL=postgresql+psycopg://assure:${owner_pw}@${host}/assure_test_rls"
             echo "ZA_RLS_TEST_DATABASE_URL=postgresql+psycopg://assure_app:${app_pw}@${host}/assure_test_rls"
+            for part in $(seq 2 "$PARTS"); do
+              echo "ZA_TEST_DATABASE_ADMIN_URL_$part=postgresql+psycopg://assure:${owner_pw}@127.0.0.1:$((5431 + part))/assure_test"
+              echo "ZA_TEST_DATABASE_URL_$part=postgresql+psycopg://assure_app:${app_pw}@127.0.0.1:$((5431 + part))/assure_test"
+            done
           } >> "$GITHUB_ENV"
 
       # tests/conftest.py silently falls back to SQLite when ZA_TEST_DATABASE_URL is missing. Refuse that here, and
-      # prove the server really is PostgreSQL 17 and the owner role is not a superuser.
+      # prove every server really is PostgreSQL 17 and the owner role is not a superuser.
       - name: Verify PostgreSQL 17 is reachable
         run: |
           python - <<'PY'
@@ -260,12 +374,12 @@ jobs:
           import sys
           from sqlalchemy import create_engine, text
 
-          names = ("ZA_TEST_DATABASE_URL", "ZA_TEST_DATABASE_ADMIN_URL",
-                   "ZA_RLS_TEST_DATABASE_URL", "ZA_RLS_TEST_DATABASE_ADMIN_URL")
-          for name in names:
+          parts = ["", *(f"_{part}" for part in range(2, int(os.environ["PARTS"]) + 1))]
+          owners = ["ZA_RLS_TEST_DATABASE_ADMIN_URL", *(f"ZA_TEST_DATABASE_ADMIN_URL{part}" for part in parts)]
+          for name in ("ZA_RLS_TEST_DATABASE_URL", *(f"ZA_TEST_DATABASE_URL{part}" for part in parts), *owners):
               if not os.environ.get(name, "").startswith("postgresql+psycopg://"):
                   sys.exit(f"{name} is not a PostgreSQL URL; refusing to let the tests fall back to SQLite")
-          for name in ("ZA_RLS_TEST_DATABASE_ADMIN_URL", "ZA_TEST_DATABASE_ADMIN_URL"):
+          for name in owners:
               engine = create_engine(os.environ[name])
               with engine.connect() as conn:
                   version = int(conn.execute(text("SHOW server_version_num")).scalar())
@@ -276,7 +390,7 @@ jobs:
                   sys.exit(f"expected PostgreSQL 17, found server_version_num {version}")
               if superuser:
                   sys.exit("the test owner role must not be a superuser")
-              print(f"{db}: PostgreSQL {version} reachable as {user} (NOSUPERUSER)")
+              print(f"{db} on port {engine.url.port}: PostgreSQL {version} reachable as {user} (NOSUPERUSER)")
           PY
 
       # The migration tool exactly as the deploy step runs it (docs/database-migrations.md), on the empty RLS
@@ -318,9 +432,24 @@ jobs:
 
       - name: Full backend suite on PostgreSQL 17
         id: full
-        run: >-
-          python -m pytest tests -ra --tb=short -p no:cacheprovider
-          --junitxml="$RUNNER_TEMP/reports/backend-postgres.xml"
+        run: |
+          # What there is to run, and what it runs on: the gate below compares the first with what ran, and records both.
+          list="$RUNNER_TEMP/reports/backend-collected.txt"
+          python -m pytest tests --collect-only -q -p no:cacheprovider > "$list" || { tail -n 60 "$list"; exit 1; }
+          python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from sqlalchemy import create_engine, text
+          for name, url in (("OWNER", "ZA_TEST_DATABASE_ADMIN_URL"), ("RUNTIME", "ZA_TEST_DATABASE_URL")):
+              with create_engine(os.environ[url]).connect() as c:
+                  version, role, superuser, bypass = c.execute(text(
+                      "SELECT current_setting('server_version'), rolname, rolsuper, rolbypassrls FROM pg_roles "
+                      "WHERE rolname = current_user")).one()
+              print(f"GATE_{name}_ROLE={role} (superuser={superuser}, bypassrls={bypass})")
+          print(f"GATE_PG_VERSION={version}")
+          PY
+          # xfail_strict: an expected failure that passes fails; one that fails counts as skipped, which the gate refuses.
+          python ../.github/scripts/pytest_parts.py --parts "$PARTS" --collected "$list" \
+            --junitxml "$RUNNER_TEMP/reports/backend-postgres.xml" -- -ra --tb=short -p no:cacheprovider -o xfail_strict=true
 
       - name: Full-suite gate (no skips; RLS, runtime-role, migration, immutability, snapshot-determinism, rule-integrity, tenant-security, session-security and role-registry/read-authorization proofs included)
         if: ${{ !cancelled() && (steps.full.outcome == 'success' || steps.full.outcome == 'failure') }}
@@ -329,14 +458,20 @@ jobs:
           --report "$RUNNER_TEMP/reports/backend-postgres.xml"
           --label "Backend suite on PostgreSQL 17"
           --no-skips
+          --collected "$RUNNER_TEMP/reports/backend-collected.txt"
+          --context "commit=$GITHUB_SHA"
+          --context "postgresql=$GATE_PG_VERSION"
+          --context "owner_role=$GATE_OWNER_ROLE"
+          --context "runtime_role=$GATE_RUNTIME_ROLE"
+          --context "fixtures=${{ hashFiles('backend/tests/conftest.py', 'backend/app/seed*.py') }}"
           --require test_rls=5
-          --require test_pg_bootstrap=3
+          --require test_pg_bootstrap=8
           --require test_migrations=16
           --require test_immutability=7
           --require test_snapshot_determinism=4
           --require test_rule_integrity=19
-          --require test_tenant_security=28
-          --require test_auth_session_security=10
+          --require test_tenant_security=49
+          --require test_auth_session_security=11
           --require test_role_registry=16
           --require test_your_access=8
           --require test_governance_events=10
@@ -354,7 +489,7 @@ jobs:
           --require test_obligation_definition_authoring=12
           --require test_backend_remediation=56
           --require test_control_mappings=31
-          --require test_redis_cache=32
+          --require test_redis_cache=66
           --require test_issue_remediation=13
           --require test_control_issues=10
           --require test_mapping_traceability=18
@@ -401,8 +536,8 @@ jobs:
           --require test_inline_set_literal_validation=46
           --require test_rule_runtime_invariant_validation=29
           --require test_evaluator_build_replay_governance=8
-          --require test_decision_table_semantic_duplicates=16
-          --require test_raw_ast_decision_table_duplicates=26
+          --require test_decision_table_semantic_duplicates=50
+          --require test_raw_ast_decision_table_duplicates=47
           --require test_decimal_canonicalization_guard=33
           --require test_date_timestamp_input_integrity=17
           --require test_effective_date_utc=31
@@ -411,7 +546,7 @@ jobs:
           --require test_temporal_failure_paths=10
           --require test_obligation_transition_integrity=10
           --require test_attestation_api_contract=7
-          --require test_idempotency_replay_integrity=10
+          --require test_idempotency_replay_integrity=20
           --require test_regulatory_obligation_chain=6
           --require test_rule_supersession_adoption=6
           --require test_catalog_api_contract=10
@@ -427,20 +562,187 @@ jobs:
           --require test_fact_change_impact=20
           --require test_manual_issue_creation=18
           --require test_control_state_history=10
-          --require test_assurance_comparison=17
+          --require test_assurance_comparison=22
           --require test_obligation_register_queries=8
           --require test_subject_applicability_history=16
           --require test_fact_request_resolution_view=17
           --require test_source_snapshot_diff=9
+          --require test_source_rights=42
+          --require test_event_contract=36
+          --require test_event_delivery=35
+          --require test_exception_expiry=48
+          --require test_unit_entity_placement=54
+          --require test_rule_schema_strict=101
           --require test_test_run_view=9
           --require test_historical_comparison_api=16
           --require test_golden_vector_effective_time=18
           --require test_editorial_change_shadow_gate=5
           --require test_shadow_report_binding=6
           --require test_rule_diff_executable_consistency=12
-          --require test_control_evaluation_integrity=54
+          --require test_control_evaluation_integrity=62
           --require test_issue_creation_events=11
           --require test_evidence_conflict_integrity=16
+          --require test_historical_knowledge_comparison=15
+          --require test_requirement_lifecycle_integrity=9
+          --require test_source_lifecycle_concurrency=8
+          --require test_remediation_cycle=16
+          --require test_fact_request_resolution_integrity=25
+          --require test_obligation_closure_valid_time=6
+          --require test_dashboard_uncertain_applicability=18
+          --require test_controlled_code_writers=27
+          --require test_unknown_fact_reason_codes=20
+          --require test_coverage_mode_reads=7
+          --require test_rule_engine_regression_coverage=107
+          --require test_assurance_rollup_regression_coverage=65
+          --require test_exception_treatment_scope=7
+          --require test_control_state_provenance=12
+          --require test_dossier_control_resolution=9
+          --require test_applicability_evaluator_purity=37
+          --require test_fact_temporal_lineage=29
+          --require test_fact_profile_perspective=15
+          --require test_exception_time_bounds=11
+          --require test_instant_utc_storage=41
+          --require test_utc_instant_serialization=40
+          --require test_compensation_expression_temporal=20
+          --require test_requirement_verification_concurrency=15
+          --require test_correction_impact_knowledge_order=7
+          --require test_rule_draft_put_and_test_consistency=36
+          --require test_extraction_without_proposals=12
+          --require test_exception_reason_validation=25
+          --require test_occurrence_closure_serialisation=15
+          --require test_compensation_chain_composition=34
+          --require test_correction_lifecycle_integrity=8
+          --require test_regulatory_seed_remediation=14
+          --require test_engines=27
+          --require test_risk_acceptance_statement=27
+          --require test_rule_peer_approval_human=16
+          --require test_non_human_governance_refusal=22
+          --require test_core_invariant_regressions=22
+          --require test_publication_and_valid_time=10
+          --require test_rule_draft_optimistic_revision=25
+          --require test_rule_diff_deterministic_order=8
+          --require test_ast_node_id_identity=33
+          --require test_attestation_mandatory_pins=12
+          --require test_rule_diff_sides=22
+          --require test_platform_email_uniqueness=12
+          --require test_organisation_reactivation_guard=7
+          --require test_organisation_admin_events=10
+          --require test_platform_staff_accounts=10
+          --require test_account_email_unique_index=11
+          --require test_account_lifecycle=34
+          --require test_blank_value_validation=13
+          --require test_step_up_webauthn=30
+          --require test_webauthn_config=97
+          --require test_enrolment_security=27
+          --require test_removed_admin_access=1
+          --require test_platform_registry_retry=22
+          --require test_admin_removal_suspension_concurrency=16
+          --require test_lock_order_concurrency=169
+          --require test_account_email_lock_order=66
+          --require test_organisation_status_sign_in_lock_order=24
+          --require test_evidence_ledger_lock_order=26
+          --require test_organisation_suspension_sign_in_race=16
+          --require test_account_deactivation_sign_in_race=25
+          --require test_admin_enrolment_deactivation_race=9
+          --require test_auth_abuse_controls=5
+          --require test_enrolment_code_lifecycle=10
+          --require test_recovery_rejection_confirmation=19
+          --require test_golden_vector_id_validation=47
+          --require test_creation_idempotency=48
+          --require test_team_access_role_administration=18
+          --require test_org_invitations=41
+          --require test_control_obligation_lookup=10
+          --require test_assurance_list_pagination=59
+          --require test_closed_period_assurance_gap=5
+          --require test_api=15
+          --require test_authorization=23
+          --require test_database_config=4
+          --require test_demo_mode=13
+          --require test_deploy_healthcheck=11
+          --require test_enrolment_cli=8
+          --require test_federated_sign_in=17
+          --require test_package_verifier=31
+          --require test_ipe_required_checks=12
+          --require test_evidence_package_integrity=18
+          --require test_rls_coverage=10
+          --require test_dashboard_summary_rls=3
+          --require test_dashboard_tab_counts_rls=3
+          --require test_org_list_pagination_rls=3
+          --require test_tenant_status_read_once=20
+          --require test_connection_reset=9
+          --require test_startup_environment_guard=40
+          --require test_operator_command_guards=65
+          --require test_migration_environment_guard=67
+          --require test_database_isolation=69
+          --require test_operator_installation_guards=35
+          --require test_evidox_cli_isolation=64
+          --require test_evidox_startup_environment_guard=49
+          --require test_evidox_startup_configuration_guard=83
+          --require test_key_custody_at_use=25
+          --require test_request_protection=72
+          --require test_current_assurance=37
+          --require test_current_period=19
+          --require test_issue_closure_current_result=14
+          --require test_recovery_verification=27
+          --require test_logs=64
+          --require test_production_gate=20
+          --require test_dependency_lock=12
+          --require test_access_and_identifier_invariants=9
+          --require test_ai_governance_writes=42
+          --require test_commercial_access_rls=34
+          --require test_commercial_roles=10
+          --require test_compensation_separation_of_duties=5
+          --require test_connector_run_outcome=16
+          --require test_context_key_protection=38
+          --require test_cors_configuration=164
+          --require test_environment_startup=43
+          --require test_evidence_capture_retries=19
+          --require test_evidence_erasure_and_holds=35
+          --require test_evidence_key_provisioning=40
+          --require test_evidence_period_coverage=12
+          --require test_fact_source_conflicts=26
+          --require test_installation_provisioning=30
+          --require test_junit_gate=22
+          --require test_key_and_evidence_integrity=141
+          --require test_key_custody_requirements=2
+          --require test_key_storage_provider=66
+          --require test_outbox_and_ledger_pages=33
+          --require test_package_scope_and_chain=52
+          --require test_platform_audit_events=72
+          --require test_platform_org_read_refusal=2
+          --require test_platform_pending_appointments=11
+          --require test_provision_roles_hardening=4
+          --require test_record_time_and_state_codes=11
+          --require test_request_correlation=4
+          --require test_safe_value_errors=14
+          --require test_signing_key_integrity=48
+          --require test_super_admin_release_access=16
+          --require test_platform=6
+          --require test_platform_admin_security=26
+          --require test_self_registration=54
+          --require test_step_up_body_binding=9
+          --require test_super_admin_mfa_pause=8
+          --require test_openapi_contract=25
+          --require test_lock_order_registry=35
+          --require test_federated_token_no_store=14
+          --require test_audit_list_limit_cap=29
+          --require test_copilot=105
+          --require test_ledger_checkpoint_isolation=8
+          --require test_restricted_serialization=7
+          --require test_admin_api=5
+          --require test_groq_adapter=8
+          --require test_policy_gaps=37
+          --require test_wave1_boundary_and_ops=16
+          --require test_wave1_public_api=16
+          --require test_wave2_cli=1
+          --require test_wave2_source_governance=34
+          --require test_wave3_answers=69
+          --require test_wave4_handoff=30
+          --require test_wave5_drills=10
+          --require test_wave5_evidence=7
+          --require test_wave5_privacy=6
+          --require test_wave5_redteam=38
+          --require test_wave5_release_gate=7
           --redact-env ZA_TEST_DATABASE_URL
           --redact-env ZA_TEST_DATABASE_ADMIN_URL
           --summary-json "$RUNNER_TEMP/reports/backend-postgres-summary.json"
@@ -463,9 +765,9 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Remove PostgreSQL container
+      - name: Remove PostgreSQL containers
         if: ${{ always() }}
-        run: docker rm --force --volumes "$PG_CONTAINER" > /dev/null 2>&1 || true
+        run: docker rm --force --volumes $(seq -f "$PG_CONTAINER-%g" 1 "$PARTS") > /dev/null 2>&1 || true
 
   security:
     name: security
@@ -520,6 +822,41 @@ jobs:
               print(f"::warning title=npm audit (non-blocking)::{counts['total']} advisory(ies); see the job summary")
           PY
 
+      # Report only, like the one above: whether an advisory may block a merge is not decided (docs/ci-cd.md). It reads the
+      # packages of the backend image; what CI itself installs is the newest that requirements.txt allows.
+      - name: Backend dependency advisories (pip-audit, non-blocking)
+        run: |
+          mkdir -p "$RUNNER_TEMP/security"
+          python3 -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/python" -m pip install --quiet pip-audit==2.10.1 || true
+          "$RUNNER_TEMP/audit-venv/bin/pip-audit" --disable-pip --require-hashes --progress-spinner off --format json \
+            -r backend/requirements.lock.txt > "$RUNNER_TEMP/security/pip-audit.json" || true
+          python3 - "$RUNNER_TEMP/security/pip-audit.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              packages = json.load(open(sys.argv[1], encoding="utf-8"))["dependencies"]
+          except (OSError, ValueError, KeyError, TypeError) as e:
+              print(f"::warning title=pip-audit::no audit result ({type(e).__name__}); the index may be unreachable")
+              sys.exit(0)
+          found = {(p["name"], p.get("version"), v["id"], ", ".join(v.get("fix_versions") or []) or "none")
+                   for p in packages for v in p.get("vulns", [])}
+          skipped = sorted(p["name"] for p in packages if p.get("skip_reason"))
+          text = "\n".join(["### Backend dependency advisories (pip-audit, non-blocking)", "",
+                            f"packages: {len(packages)}, advisories: {len(found)}", "",
+                            *(f"- `{name}` {version}: {i}, fixed in: {fix}" for name, version, i, fix in sorted(found)),
+                            *(f"- `{name}`: not checked" for name in skipped)])
+          print(text)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+                  fh.write(text + "\n\n")
+          if found or skipped:
+              print(f"::warning title=pip-audit (non-blocking)::{len(found)} advisory(ies), {len(skipped)} package(s) not "
+                    "checked; see the job summary")
+          PY
+
       - name: Upload advisory report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -529,10 +866,61 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  # The container images and docker-compose.yml (docs/docker.md): the Compose configuration, both image builds, a new
+  # installation on a disposable database, isolation, and evidence that outlives its containers. The passwords are generated
+  # by the script and end with the stack. No image is pushed, and no registry or repository secret is used.
+  docker:
+    name: docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images and check the stack
+        run: python3 .github/scripts/docker_smoke.py
+
+  # docs/backup-and-recovery.md carried out: back up an installation in use, restore it on a server that has never run Zoiko
+  # Assure, prove it whole with `python -m app.recovery verify`, use it, and prove that the same check refuses a damaged,
+  # outdated or incomplete copy. The script starts both servers itself, holds demo data only, takes no address of any other
+  # database, and removes everything at the end.
+  restore:
+    name: restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Create isolated virtualenv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Back up, restore, verify and use a disposable installation
+        run: python ../.github/scripts/restore_rehearsal.py
+
   ci-success:
     name: ci-success
     if: ${{ always() }}
-    needs: [frontend, backend-unit, backend-postgres, security]
+    needs: [frontend, backend-unit, backend-postgres, security, docker, restore]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -1,0 +1,28 @@
+{
+ "schema": "evidox-retention-schedule/1",
+ "status": "OPEN",
+ "approved_by": [],
+ "recorded_at_utc": null,
+ "evidence_digest": null,
+ "note": "D-06. No retention period has been decided, so every value is null and purge() refuses to run. Only Privacy/DPO + Legal may fill these in and set status APPROVED with approver, UTC time and evidence digest. No numbers are assumed here.",
+ "classes": {
+  "anonymous_session": {
+   "ttl_seconds": null
+  },
+  "request_ledger": {
+   "ttl_seconds": null
+  },
+  "feedback": {
+   "ttl_seconds": null
+  },
+  "operational_events": {
+   "ttl_seconds": null
+  },
+  "handoff_case_contact_data": {
+   "ttl_seconds": null
+  },
+  "outbox_terminal": {
+   "ttl_seconds": null
+  }
+ }
+}

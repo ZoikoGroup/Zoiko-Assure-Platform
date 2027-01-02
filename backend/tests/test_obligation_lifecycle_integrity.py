@@ -26,7 +26,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins, attest_pins_db
 from test_authorization import db_fingerprint
 
 TAG = secrets.token_hex(3).upper()
@@ -102,8 +102,12 @@ def _evaluate(client, sid, actor=CCO):
 
 
 def _attest(client, lineage, decision="ADOPT", actor=CCO, **extra):
+    """An attestation of the revision the module's CCO reads as current, pinned with the evaluation it rests on (both
+    required); `extra` may name other pins. An actor that cannot read the lineage still sends a well-formed request,
+    which the server refuses itself."""
+    pins = {} if {"revision_id", "evaluation_id"} <= extra.keys() else attest_pins(client, H(CCO), lineage)
     return client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(actor),
-                       json={"decision": decision, "authority_basis": "Board delegation OLI", **extra})
+                       json={"decision": decision, "authority_basis": "Board delegation OLI", **pins, **extra})
 
 
 def _challenge(client, lineage, cls="FACT_WRONG", actor=CCO, detail="The entity type is wrong"):
@@ -443,7 +447,7 @@ def _engine_attest(lineage, decision="ADOPT", reason=None):
     from app.engines import applicability as appl
     with _session() as db:
         appl.attest(db, ctx=_ctx(db), determination_lineage_id=lineage, decision=decision,
-                    authority_basis="Board delegation OLI", reason=reason)
+                    authority_basis="Board delegation OLI", reason=reason, **attest_pins_db(db, TA, lineage))
         db.commit()
 
 

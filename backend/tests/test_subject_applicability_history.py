@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import event, select
 
-from conftest import H, add_principal
+from conftest import H, add_principal, attest_pins
 
 TAG = secrets.token_hex(3)
 TA, TB = f"tenant-sah-a-{TAG}", f"tenant-sah-b-{TAG}"
@@ -161,7 +161,8 @@ def world(client):
     assert (e1["outcome"], e2["outcome"], e3["outcome"]) == ("APPLIES", "APPLIES", "UNCERTAIN")
     lineage = e2["current_determination"]["lineage_id"]
     r = client.post(f"/api/applicability/determinations/{lineage}/attest", headers=H(CCO_A),
-                    json={"decision": "ADOPT", "authority_basis": "Board resolution (history probe)"})
+                    json={"decision": "ADOPT", "authority_basis": "Board resolution (history probe)",
+                          **attest_pins(client, H(CCO_A), lineage)})
     assert r.status_code == 200, r.text
     e4 = _evaluate(client, CCO_A, S["one"], S["odef"][A], ago(300))
     S["e"] = [e1, e2, e3, e4]

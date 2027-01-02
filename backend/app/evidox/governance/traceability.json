@@ -1,0 +1,374 @@
+{
+ "schema": "evidox-traceability/1",
+ "statuses": [
+  "PROPOSED",
+  "READY",
+  "IN PROGRESS",
+  "IN REVIEW",
+  "ACCEPTED",
+  "BLOCKED"
+ ],
+ "note": "ACCEPTED needs independent reviewer evidence; 'implemented' below means code + automated tests exist, not release acceptance.",
+ "tickets": [
+  {
+   "id": "BLD-001",
+   "wave": 0,
+   "title": "Freeze PUBLIC_V1 scope and architecture precedence",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_adr_register_ships_all_eight_open"
+   ],
+   "notes": "ADR register with 8 OPEN records; production start-up gated on it. Scope sign-off still needs humans."
+  },
+  {
+   "id": "BLD-002",
+   "wave": 0,
+   "title": "Prerequisite approvals and dependency board",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_production_refuses_to_start_while_decisions_are_open",
+    "test_approved_without_evidence_is_still_blocked",
+    "test_flags_default_off_and_logging_off",
+    "test_disabled_flag_is_enforced_server_side"
+   ],
+   "notes": "Flags default off, server-side; start-up refuses production while any ADR is OPEN/unevidenced. Dependency board UI not built."
+  },
+  {
+   "id": "BLD-003",
+   "wave": 0,
+   "title": "Test and evidence traceability baseline",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_catalogue_is_fully_mapped_and_mapped_tests_really_exist",
+    "test_failure_skip_missing_and_unmapped_are_not_passes"
+   ],
+   "notes": "evidence.py maps 96 catalogue ids to tests; 52 baseline cases (Docs 01-03 not supplied) are manual/NOT_RUN. No manual evidence exists."
+  },
+  {
+   "id": "BLD-004",
+   "wave": 1,
+   "title": "Public/tenant network and identity separation",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_evidox_imports_nothing_from_the_tenant_application",
+    "test_importing_evidox_does_not_load_tenant_modules",
+    "test_tenant_paths_do_not_exist_on_the_public_service",
+    "test_internal_routes_denied_without_key_or_with_browser_origin"
+   ],
+   "notes": "Code-level isolation proven (separate app/DB, no tenant imports, internal routes deny browsers). Network/IAM/DNS-level proof and SSRF probes need the deployment (D-01)."
+  },
+  {
+   "id": "BLD-005",
+   "wave": 1,
+   "title": "S-01 anonymous session lifecycle",
+   "status": "IN REVIEW",
+   "implemented": true,
+   "tests": [
+    "test_session_is_opaque_expiring_and_limited",
+    "test_origin_not_allowed",
+    "test_session_bound_to_origin",
+    "test_unknown_tampered_and_expired_tokens_share_one_error",
+    "test_session_creation_throttled_per_ip"
+   ],
+   "notes": "S-01 opaque hashed token, TTL, origin-bound, generic 401, per-IP creation throttle. Token transport (body vs cookie) still pending D-01."
+  },
+  {
+   "id": "BLD-006",
+   "wave": 1,
+   "title": "Request guardrails and budget limits",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_oversize_is_413_and_boundary_2000_ok",
+    "test_unknown_field_and_bad_media_type_and_bad_json",
+    "test_session_rate_limit_and_budget"
+   ],
+   "notes": "413 at 2,001 chars (no truncation), 415, body cap, per-session/IP rate and budget limits. In-process limiter; shared Redis counter and cost/token budgets await D-07."
+  },
+  {
+   "id": "BLD-007",
+   "wave": 1,
+   "title": "Executable API schemas and compatibility tests",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_unknown_field_and_bad_media_type_and_bad_json",
+    "test_validation_error_does_not_echo_input",
+    "test_request_id_idempotent_and_conflict"
+   ],
+   "notes": "Strict Pydantic contracts (extra=forbid, frozen answer_kind enum). Machine-readable OpenAPI/AsyncAPI, generated types and CI diff gate still to do (Doc 12 files not in repo)."
+  },
+  {
+   "id": "BLD-008",
+   "wave": 2,
+   "title": "Canonical approved-public source records",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_invalid_source_revisions_are_rejected_before_release",
+    "test_drafts_and_unreviewed_revisions_have_no_public_visibility",
+    "test_revisions_are_immutable_and_url_cannot_change"
+   ],
+   "notes": "Source/revision/span tables; licence, provenance, URL (https/allow-list/no creds/IP), validity window and content fingerprint enforced; drafts invisible; revisions immutable. Production tables need a reviewed Alembic migration (mock mode uses create_all)."
+  },
+  {
+   "id": "BLD-009",
+   "wave": 2,
+   "title": "WF-KB-01/01B reviewer separation",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_editor_cannot_self_approve_and_roles_are_enforced",
+    "test_high_risk_faq_needs_two_distinct_reviewers_and_editors_cannot_review",
+    "test_every_change_is_audited_with_actor_and_reason",
+    "test_cli_end_to_end"
+   ],
+   "notes": "Reviewer separation enforced in the service layer + operator CLI (editor!=approver, HIGH-RISK needs two reviewers, audit trail). The WF-KB-01/01B admin UI and IAM binding are NOT built: they need a change request against the frozen six-endpoint contract."
+  },
+  {
+   "id": "BLD-010",
+   "wave": 2,
+   "title": "Atomic signed public corpus releases",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_release_build_activate_and_servable_view",
+    "test_tampered_release_is_rejected_and_never_served",
+    "test_rollback_restores_previous_signed_release",
+    "test_rollback_skips_releases_that_are_no_longer_eligible",
+    "test_mode_other_than_mock_cannot_activate_while_d03_is_open"
+   ],
+   "notes": "Immutable HMAC-signed manifests, atomic single-row activation, tamper detection, rollback to the previous eligible release, D-03 gate outside mock. Signing key management (KMS) pending D-01/D-04."
+  },
+  {
+   "id": "BLD-011",
+   "wave": 2,
+   "title": "Source revocation at answer commit",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_revocation_takes_effect_immediately_and_demotes_the_faq",
+    "test_revocation_race_in_flight_answer_is_suppressed_at_commit",
+    "test_duplicate_replayed_and_out_of_order_events_cannot_resurrect",
+    "test_recheck_fails_when_release_changed_mid_generation"
+   ],
+   "notes": "Idempotent, order-independent source.revoked consumer with tombstones; effective immediately without rebuild; recheck_at_commit() ready for the Wave 3 verifier. Not yet wired to a real message bus."
+  },
+  {
+   "id": "BLD-012",
+   "wave": 2,
+   "title": "Approve the 18 seed FAQ records",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_seed_imports_18_drafts_and_none_are_publishable",
+    "test_faq_needs_stage_and_eligible_source_and_blocks_placeholders"
+   ],
+   "notes": "All 18 Doc 06 records imported as DRAFT (8 flagged high-risk); none publishable until stage + eligible source + two/one independent reviewers. Real approval needs sources and human sign-off (D-03): none was fabricated."
+  },
+  {
+   "id": "BLD-013",
+   "wave": 3,
+   "title": "Deterministic intent/policy/safety router",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_boundary_decisions_and_zero_model_use",
+    "test_no_false_boundary_on_ordinary_questions",
+    "test_applicability_uses_the_reviewed_boundary_faq_with_citation",
+    "test_handoff_intent"
+   ],
+   "notes": "Deterministic policy router POLICY-v1 (secrets/card numbers, tenant data, applicability/legal advice, instruction-like input, human request) runs before retrieval; reason code + rule version in audit events; zero model calls on denials. Regex rules are a floor: wording coverage must be extended from the golden/red-team sets (Wave 5) and reviewed by Product+Security."
+  },
+  {
+   "id": "BLD-014",
+   "wave": 3,
+   "title": "Retrieval bound to one approved release",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_fx05_instruction_like_span_stays_inert",
+    "test_revoked_source_disappears_from_reviewed_answers_immediately",
+    "test_no_release_or_empty_corpus_fails_closed"
+   ],
+   "notes": "Retrieval reads only corpus.servable_records() of the pinned active release; spans must match the signed manifest hash; instruction-like spans are withheld from the model. Lexical ranking only (no vector index); no tenant/web access."
+  },
+  {
+   "id": "BLD-015",
+   "wave": 3,
+   "title": "Verify material claims against cited spans",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_unverifiable_model_output_is_suppressed",
+    "test_fx03_revocation_mid_generation_suppresses_the_answer",
+    "test_generated_answer_is_only_verified_claims_plus_stage_note"
+   ],
+   "notes": "Verifier: structured claims only, each tied to a span shown to the model; lexical support floor (>=85% content words, numbers present), no model-supplied URLs/markup, any failed claim voids the draft, source recheck at commit. Lexical support is NOT a truth oracle; needs Regulatory Reviewer + AI QA acceptance and real golden set."
+  },
+  {
+   "id": "BLD-016",
+   "wave": 3,
+   "title": "Stable answer kinds and envelopes",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_every_response_uses_one_of_the_six_kinds",
+    "test_fx01_approved_faq_with_verified_citation_and_stage",
+    "test_cited_answer_replay_is_idempotent_and_calls_model_once"
+   ],
+   "notes": "All six answer kinds produced with response/correlation ids, release id, verified citations from the manifest, stage caveats. Clients must still render unknown kinds safely (Wave 4)."
+  },
+  {
+   "id": "BLD-017",
+   "wave": 3,
+   "title": "Fail closed on model/verifier/release outage",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_provider_timeout_and_error_fail_closed_without_leaking",
+    "test_circuit_breaker_opens_and_reports_once",
+    "test_per_session_generation_budget",
+    "test_kill_switch_stops_generation_server_side",
+    "test_generation_off_never_calls_the_model",
+    "test_non_mock_mode_has_no_provider_so_generation_stays_unavailable"
+   ],
+   "notes": "Fail-closed: generation flag + server-side kill switch + provider configured + per-session budget + circuit breaker (one degraded event per trip); provider errors never leak. Only a MOCK model exists (D-04 open). Chaos/drill evidence (UAT-14/15/16) is Wave 5."
+  },
+  {
+   "id": "BLD-018",
+   "wave": 4,
+   "title": "Four public widget compositions",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "frontend/lib/evidox/evidox.test.mjs (state machine, client, static rules)"
+   ],
+   "notes": "Widget implemented (frontend/components/evidox/EvidoxWidget.tsx): WF-01 welcome, WF-02 answers + citations, WF-03 boundary/handoff, WF-04 full-width panel below 640px; loading/network/rate-limit/refusal/feedback states; renders nothing unless NEXT_PUBLIC_EVIDOX_ENABLED. Not yet checked: match to the Doc 01 wireframes (not in the pack), real-browser and screen-reader runs."
+  },
+  {
+   "id": "BLD-019",
+   "wave": 4,
+   "title": "Citation, keyboard and assistive-tech quality",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "frontend accessibility + safety static tests"
+   ],
+   "notes": "Safe citation links (https-only, host allow-list, rel=noopener), unknown kinds -> fallback, text-only rendering, dialog/log/alert semantics, labelled inputs, 44px targets, Escape, focus management, static checks in the test run. MANUAL evidence still required: keyboard-only, screen reader (NVDA/VoiceOver), 320px reflow, 200% zoom, contrast audit, recorded for UAT-25/26."
+  },
+  {
+   "id": "BLD-020",
+   "wave": 4,
+   "title": "Explicit durable H-01 handoff",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_wave4_handoff.py (H-01 tests)",
+    "frontend handoff state-machine + client tests"
+   ],
+   "notes": "H-01 backend: mandatory Idempotency-Key, per-session scoping, same body->same case, changed body->409, encrypted contact fields, notice-version match, sensitive-data screen, per-session limit, commit failure -> truthful 503 with no reference; UI success only on 202 accepted + EVX-CASE ref. Disabled by default and in any non-mock mode until D-05/D-06/D-08 are APPROVED and a real destination adapter exists (only a mock sink does)."
+  },
+  {
+   "id": "BLD-021",
+   "wave": 4,
+   "title": "Replay-safe support events and outbox",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_delivery_marks_queued_and_is_not_repeated",
+    "test_outage_retries_with_backoff_then_recovers_without_duplicates",
+    "test_retries_exhausted_quarantine_support_visible_then_redrive",
+    "test_poison_message_is_quarantined_immediately_not_retried",
+    "test_reconciliation_flags_cases_without_exactly_one_outbox_row"
+   ],
+   "notes": "Outbox: one row per case, delivery by worker (python -m app.evidox.outbox_cli run-once), backoff, bounded retries, poison quarantine, handoff.failed event, audited redrive, erasure cancels delivery, reconciliation. Carries only case_ref. Not yet: a scheduled worker deployment, a real destination, alert wiring (D-07)."
+  },
+  {
+   "id": "BLD-022",
+   "wave": 4,
+   "title": "Bounded F-01 feedback and public notices",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_feedback_only_for_known_response",
+    "frontend feedback + release-control tests"
+   ],
+   "notes": "F-01 accepted only for the session's own known response, allow-listed rating/reason, no free text; widget feedback UI. Notices: widget shows DRAFT disclosure and requires the exact notice version for handoff; production builds hide draft copy unless NEXT_PUBLIC_EVIDOX_COPY_APPROVED=true. Real notice text/URL awaits D-08."
+  },
+  {
+   "id": "BLD-023",
+   "wave": 5,
+   "title": "Restricted WF-OPS-01 and O-01/O-02",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_ops_cli_uses_the_server_side_authorisation"
+   ],
+   "notes": "O-01/O-02 + ops CLI exist. WF-OPS-01 admin UI NOT built (needs change request, V-02); no real operator roster."
+  },
+  {
+   "id": "BLD-024",
+   "wave": 5,
+   "title": "Privacy-minimised telemetry and deletion",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_shipped_schedule_is_open_and_purge_refuses",
+    "test_telemetry_is_aggregate_only"
+   ],
+   "notes": "Data map, aggregate telemetry, purge tool refusing until D-06 approves a schedule. No retention periods exist."
+  },
+  {
+   "id": "BLD-025",
+   "wave": 5,
+   "title": "Integrated CI, red-team and a11y suites",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_obfuscated_policy_violations_are_still_refused",
+    "test_cli_merge_gate"
+   ],
+   "notes": "Red-team + evidence merge gate in CI. Browser a11y, screen-reader, 320px/zoom suites NOT run."
+  },
+  {
+   "id": "BLD-026",
+   "wave": 5,
+   "title": "Incident response and content-change drills",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_drill_passes_and_packet_is_honest"
+   ],
+   "notes": "RB-01..07 scripted drills on synthetic mock only (not staging, no on-call humans)."
+  },
+  {
+   "id": "BLD-027",
+   "wave": 5,
+   "title": "Signed go/no-go and staged release",
+   "status": "IN PROGRESS",
+   "implemented": "partial",
+   "tests": [
+    "test_repository_as_shipped_is_no_go_with_explicit_blockers",
+    "test_complete_signed_synthetic_fixture_is_go"
+   ],
+   "notes": "Gate computation + tamper checks built. Repository is NO-GO: all D-01..D-08 OPEN, no signed approvals."
+  }
+ ],
+ "variances": [
+  {
+   "id": "V-01",
+   "where": "S-01 response",
+   "note": "Adds an `assistant_name` field (display label, D-02) to the Doc 05 S-01 response. Additive; needs a Doc 05 contract revision before the contract is frozen."
+  },
+  {
+   "id": "V-02",
+   "where": "Wave 2 review workflow",
+   "note": "Source/FAQ approval is exposed through a service layer + operator CLI, not new HTTP endpoints (Doc 10 freezes six). The admin UI needs a change request."
+  }
+ ]
+}

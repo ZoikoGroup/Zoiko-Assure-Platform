@@ -1,78 +1,78 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { DEMO_CHECKS, DEMO_SOURCES } from "./sourceIntegrityMockData";
-import type { SourceIntegrityData } from "./types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, useApi } from "@/lib/api";
+import { useActor } from "@/lib/actor";
+import {
+  NO_RUNS, RELEASES_PATH, createVerifier, parseReleases, verifyPath, type Release, type Verifier, type VerifierState,
+} from "@/lib/sourceIntegrity";
 
-/* The one place the Source Integrity screen gets its data.
+/* The one place the Source Integrity screen gets its data (T20), through the only two reads it makes
+   (lib/sourceIntegrity.ts):
 
-   Today it returns the static demonstration records in sourceIntegrityMockData.ts and makes no network request of any
-   kind. A short pause before they appear keeps the loading state honest to how the screen will behave once real reads
-   exist. When the backend serves Source Integrity reads, replace loadDemo() below with those reads, map the responses
-   onto the types in types.ts, and leave the components unchanged.
+   - The release list, GET /catalog/releases. It is read when the page opens and again on each explicit refresh. The
+     read goes through useApi, so only the newest read counts, and a refresh that fails for now keeps the list already
+     shown, beside its error. Listing verifies nothing.
+   - Verification of one release, GET /catalog/releases/{id}/verify. It is sent only by verify(), which the screen calls
+     only from a person's click on Verify. It is never sent when the page opens, on a timer, on a refresh or while
+     rendering. A release already being verified is not requested again until its answer arrives. Results are kept for
+     this page and this account only: another sign-in starts with none, and answers for the previous one are dropped. */
 
-   Preview states: adding ?demo-state=loading, ?demo-state=empty or ?demo-state=error to the page address shows that
-   state with the demonstration data, so the screen's loading, empty and error presentations can be reviewed without a
-   backend. Nothing is sent in any of them. */
+/** The verification read. Sent only through a Verifier, whose verify() only a click calls; `fresh`, so every click
+ *  reaches the server itself (lib/api.ts never shares a fresh read with one already in flight). */
+const requestVerification = (releaseId: string) => api<unknown>(verifyPath(releaseId), { fresh: true });
 
-const DEMO_PAUSE_MS = 350;
-
-type PreviewState = "loading" | "empty" | "error" | null;
-
-function previewState(): PreviewState {
-  if (typeof window === "undefined") return null;
-  const v = new URLSearchParams(window.location.search).get("demo-state");
-  return v === "loading" || v === "empty" || v === "error" ? v : null;
-}
-
-function loadDemo(preview: PreviewState): Promise<SourceIntegrityData> {
-  if (preview === "loading") return new Promise<SourceIntegrityData>(() => {});  // never settles: the loading state stays
-  return new Promise<SourceIntegrityData>((resolve, reject) => {
-    window.setTimeout(() => {
-      if (preview === "error") reject(new Error("This is a preview of the error state (?demo-state=error). Nothing was requested."));
-      else if (preview === "empty") resolve({ sources: [], checks: [] });
-      else resolve({ sources: DEMO_SOURCES, checks: DEMO_CHECKS });
-    }, DEMO_PAUSE_MS);
-  });
-}
-
-export type SourceIntegrityLoad = {
-  data: SourceIntegrityData | null;
+export type SourceIntegrityData = {
+  /** The releases from the last successful read, or null before one. */
+  releases: Release[] | null;
   error: unknown;
   loading: boolean;
-  /** When the data on screen was loaded (ISO 8601). */
+  /** When the list on screen was read (ISO 8601, this browser's clock). */
   loadedAt: string | null;
+  /** Reads the list again. Verifies nothing. */
   reload: () => void;
+  verification: VerifierState;
+  /** Verifies one release unless it is already being verified, and says whether a request was sent. Clicks only. */
+  verify: (releaseId: string, label: string) => boolean;
 };
 
-/** The screen's data, loaded on mount and again on each explicit reload. A failed reload keeps the last good data. */
-export function useSourceIntegrityData(): SourceIntegrityLoad {
-  const [data, setData] = useState<SourceIntegrityData | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadedAt, setLoadedAt] = useState<string | null>(null);
-  const seq = useRef(0);
-
-  const load = useCallback(async () => {
-    const id = ++seq.current;
-    setLoading(true);
-    setError(null);
+export function useSourceIntegrityData(): SourceIntegrityData {
+  const list = useApi<unknown>(RELEASES_PATH);
+  const answered = !list.loading && !list.error;  // the newest read has answered
+  const parsed = useMemo(() => {
+    if (list.data === null && !answered) return { releases: null, problem: null };
     try {
-      const next = await loadDemo(previewState());
-      if (id !== seq.current) return;  // superseded, or the page closed
-      setData(next);
-      setLoadedAt(new Date().toISOString());
-    } catch (e) {
-      if (id === seq.current) setError(e);
-    } finally {
-      if (id === seq.current) setLoading(false);
+      return { releases: parseReleases(list.data), problem: null };
+    } catch (problem) {
+      return { releases: null, problem };  // an answer that is not a list of releases: "couldn't be read"
     }
-  }, []);
+  }, [list.data, answered]);
+  const [loadedAt, setLoadedAt] = useState<string | null>(null);
+  useEffect(() => { setLoadedAt(list.data !== null ? new Date().toISOString() : null); }, [list.data]);
 
+  const { actorId } = useActor();
+  const [verification, setVerification] = useState<VerifierState>(NO_RUNS);
+  const verifier = useRef<Verifier | null>(null);
   useEffect(() => {
-    void load();
-    return () => { seq.current++; };
-  }, [load]);
+    // One verifier per page and account. Creating it sends nothing.
+    const current = createVerifier(requestVerification, setVerification);
+    verifier.current = current;
+    setVerification(NO_RUNS);
+    return () => {
+      current.close();
+      if (verifier.current === current) verifier.current = null;
+    };
+  }, [actorId]);
+  const verify = useCallback((releaseId: string, label: string) => verifier.current?.verify(releaseId, label) ?? false, []);
+  const { reload } = list;
 
-  return { data, error, loading, loadedAt, reload: () => void load() };
+  return {
+    releases: parsed.releases,
+    error: list.error ?? parsed.problem,
+    loading: list.loading,
+    loadedAt,
+    reload: useCallback(() => { void reload(); }, [reload]),
+    verification,
+    verify,
+  };
 }

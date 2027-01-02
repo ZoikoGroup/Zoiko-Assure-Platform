@@ -18,9 +18,9 @@ from ..db import CELL_ID
 from ..models import (AdoptionAttestation, ApplicabilityDetermination, ApplicabilityEvaluation, AssuranceSnapshot,
                       ContentRelease, FactDefinition, FactRequest, Issue, ObligationDefinition, ObligationInstance,
                       RuleVersion, SatisfactionExpressionVersion, SetVersion, Subject, new_id)
-from ..platform import audit, canonical_json, digest, emit, ensure_utc, next_record_seq, sha256_hex
+from ..platform import audit, canonical_json, caused_by, digest, emit, ensure_utc, next_record_seq, sha256_hex, utc_instants
 from . import idempotency, rules, selection
-from .facts import display_value, overlaps, resolve_fact, visible_at
+from .facts import display_value, frozen_values, overlaps, recorded_at_of_slice, resolve_fact, visible_at
 from .locks import xact_lock
 
 ATTESTATION_STATEMENT_V = "ATT-STMT-1.0"
@@ -266,6 +266,126 @@ def require_within_limits(rv: RuleVersion) -> None:
         raise resource_limit_refusal(rv.rule_version_id, violations)
 
 
+def require_rule_schema(rv: RuleVersion) -> None:
+    """ZA-RUL-001 §11 stage 1 and §16 for a new evaluation: a RuleVersion holding a structure the evaluator does not
+    implement, or a field RuleSchemaVersion 1.0 does not define (released before validation refused them), decides nothing
+    new. Refused before input freeze and without fallback to another RuleVersion, as an unsupported version is
+    (require_supported_versions). A recorded evaluation is still replayed: a field nothing reads changed no result."""
+    bad = rules.execution_problem(rv.canonical_ast)
+    problems = [bad] if bad else rules.unknown_field_problems(rv.canonical_ast)
+    if problems:
+        raise HTTPException(409, {
+            "error": "SCHEMA_INCOMPATIBLE", "reason": problems[0]["code"], "rule_version_id": rv.rule_version_id,
+            "validation": {"ok": False, "issues": problems, "error_count": len(problems)},
+            "message": f"RuleVersion {rv.rule_version_id} does not conform to the rule schema this evaluator implements; "
+                       "it is not evaluated. Publish a corrected version."})
+
+
+def _freeze_inputs(db: Session, *, tenant_id: str, subject: Subject, odef: ObligationDefinition, rv: RuleVersion,
+                   effective_at: datetime, record_cutoff_seq: int, fact_defs: dict, create_conflicts: bool,
+                   ages_from=None) -> tuple[dict, dict]:
+    """The rule's facts as resolved for ``effective_at`` with what was known at the record cutoff: the values the
+    evaluator reads, and the EvaluationInputBundle (ZA-APP-001 §03) that names each revision or why there is none."""
+    fdmodels = {fd.key: fd for fd in db.execute(select(FactDefinition)).scalars()}
+    facts, fact_inputs, unknowns = {}, [], []
+    for key in rv.required_facts:
+        fd = fdmodels.get(key)
+        if fd is None:
+            raise HTTPException(409, {"error": "SCHEMA_INCOMPATIBLE", "message": f"FactDefinition {key} unavailable"})
+        r = resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fd, effective_at=effective_at,
+                         known_seq=record_cutoff_seq, create_conflicts=create_conflicts, ages_from=ages_from)
+        if r["known"]:
+            facts[key] = {"known": True, "value": r["value"], "revision_id": r["revision_id"],
+                          "display": _display(fact_defs[key], r["value"])}
+            fact_inputs.append({"fact_definition": key, "fact_assertion_revision_id": r["revision_id"],
+                                "typed_value_hash": digest({"v": r["value"]}), "provenance_class": r["provenance_class"]})
+        else:
+            facts[key] = {"known": False, "reason": r["reason"]}
+            unknowns.append({"fact_definition": key, "reason_code": r["reason"]})
+    return facts, {
+        "tenant_id": tenant_id, "subject_ref": {"type": subject.subject_type, "id": subject.subject_id},
+        "obligation_definition_id": odef.obligation_definition_id, "rule_version_id": rv.rule_version_id,
+        "rule_ast_hash": rv.ast_hash, "effective_at": effective_at, "record_cutoff_seq": record_cutoff_seq,
+        "fact_inputs": sorted(fact_inputs, key=lambda x: x["fact_definition"]),
+        "unknown_facts": sorted(unknowns, key=lambda x: x["fact_definition"]),
+        "evaluator_build": codes.EVALUATOR_BUILD}
+
+
+def _run_rule(db: Session, rv: RuleVersion, facts: dict, fact_defs: dict, legal_day: date, bundle_hash: str) -> dict:
+    """The pure evaluator on frozen facts. A refusal is an error, never an outcome."""
+    try:
+        return rules.evaluate(rv.canonical_ast, facts, {k: v["data_type"] for k, v in fact_defs.items()},
+                              load_sets(db), {"effective_at": legal_day.isoformat()})
+    except rules.RuleResourceLimitError as e:  # the evaluator's own guard (RUL-REQ-029); same refusal as before the run
+        raise resource_limit_refusal(rv.rule_version_id, e.violations) from None
+    except rules.RuleError as e:  # invariant breach is an infrastructure/content error, never UNCERTAIN
+        refusal = HTTPException(500, {"error": e.code, "message": e.message, "node_id": e.node_id})
+        # The hash of the inputs frozen before the refusal (not part of the response): a read-only replay compares it
+        # with the record, so a refusal by another evaluator build is told apart from altered historical inputs.
+        refusal.input_bundle_hash = bundle_hash
+        raise refusal from e
+
+
+def _recorded_facts(db: Session, ev: ApplicabilityEvaluation, rv: RuleVersion, fact_defs: dict) -> dict | None:
+    """The evaluator's facts exactly as a recorded evaluation froze them: the value of each fact revision its bundle
+    names, and the recorded reason for each unknown. Nothing is resolved again, so a later expiry, correction or change of
+    a resolution rule cannot reach them. None when the record no longer gives them: the bundle was altered, or a revision
+    it names is missing or no longer holds the value and provenance it was frozen with."""
+    stored = ev.input_bundle
+    try:
+        if digest(stored) != ev.input_bundle_hash:
+            return None
+        values = frozen_values(db, tenant_id=ev.tenant_id, fact_inputs=stored["fact_inputs"],
+                               definition_ids={k: d["fact_definition_id"] for k, d in fact_defs.items()})
+        if values is None:
+            return None
+        facts = {u["fact_definition"]: {"known": False, "reason": u["reason_code"]} for u in stored["unknown_facts"]}
+        for i in stored["fact_inputs"]:
+            key = i["fact_definition"]
+            facts[key] = {"known": True, "value": values[key], "revision_id": i["fact_assertion_revision_id"],
+                          "display": _display(fact_defs[key], values[key])}
+    except (KeyError, TypeError):  # not a bundle this code froze
+        return None
+    return facts if set(facts) == set(rv.required_facts) else None
+
+
+def replay(db: Session, ev: ApplicabilityEvaluation, *, subject: Subject, odef: ObligationDefinition, rv: RuleVersion,
+           recorded_inputs: str) -> dict:
+    """Run a recorded evaluation again, read-only. ZA-TIM-001 §06: "Replaying the stored frozen input bundle is the
+    primary reproducibility path; historical lookup is a verification path".
+
+    outcome, trace       the evaluator on the frozen inputs (_recorded_facts), under the recorded RuleVersion and
+                         effective time. Where the record no longer gives them, on what the look-up gives.
+    input_bundle_hash    the look-up: the facts known at the record cutoff, resolved and hashed again. It is held to
+                         ``recorded_inputs`` exactly (the caller compares).
+    fact_age_rule        the expiry rule under which the look-up was made. A surviving slice of an expiring fact used to
+                         age from the write that cut it (facts.recorded_at_of_slice); evaluations recorded then are
+                         verified under that rule, and only when it gives their recorded hash exactly. Such a record is
+                         named SLICE_RECORDED_AT, never presented as today's result; a new evaluation never uses it."""
+    verify_rule_integrity(db, rv)
+    require_supported_versions(rv)
+    require_within_limits(rv)
+    effective_at = ensure_utc(ev.effective_at)
+    fact_defs = load_fact_defs(db)
+
+    def look_up(ages_from=None) -> tuple[dict, str]:
+        facts, bundle = _freeze_inputs(db, tenant_id=ev.tenant_id, subject=subject, odef=odef, rv=rv,
+                                       effective_at=effective_at, record_cutoff_seq=ev.record_cutoff_seq,
+                                       fact_defs=fact_defs, create_conflicts=False, ages_from=ages_from)
+        return facts, digest(bundle)
+
+    found, bundle_hash = look_up()
+    age_rule = "ASSERTED_AT"
+    if bundle_hash != recorded_inputs:
+        earlier = look_up(recorded_at_of_slice)
+        if earlier[1] == recorded_inputs:
+            (found, bundle_hash), age_rule = earlier, "SLICE_RECORDED_AT"
+    frozen = _recorded_facts(db, ev, rv, fact_defs)
+    out = _run_rule(db, rv, found if frozen is None else frozen, fact_defs, rules.legal_date(effective_at), bundle_hash)
+    return {"outcome": out["outcome"], "trace": out["trace"], "input_bundle_hash": bundle_hash,
+            "fact_age_rule": age_rule, "evaluated_from": "FROZEN_INPUTS" if frozen is not None else "RECORD_LOOKUP"}
+
+
 def evaluate(db: Session, *, tenant_id: str, subject: Subject, odef: ObligationDefinition,
              effective_at: datetime, record_cutoff_seq: int | None, trigger: str, actor_id: str,
              rule_version: RuleVersion | None = None, persist: bool = True) -> ApplicabilityEvaluation | dict:
@@ -291,45 +411,14 @@ def evaluate(db: Session, *, tenant_id: str, subject: Subject, odef: ObligationD
     verify_rule_integrity(db, rv)  # before input freeze (ZA-APP-001 §13); raises RuleIntegrityError
     require_supported_versions(rv)  # before input freeze; never an approximate interpretation (RUL-REQ-028)
     require_within_limits(rv)  # before input freeze; a budget breach is an infrastructure error (RUL-REQ-029)
+    if persist:  # a new evaluation; a replay of a recorded one is judged by the evaluator alone
+        require_rule_schema(rv)
     fact_defs = load_fact_defs(db)
-    sets = load_sets(db)
-    fdmodels = {fd.key: fd for fd in db.execute(select(FactDefinition)).scalars()}
-
-    facts, fact_inputs, unknowns = {}, [], []
-    for key in rv.required_facts:
-        fd = fdmodels.get(key)
-        if fd is None:
-            raise HTTPException(409, {"error": "SCHEMA_INCOMPATIBLE", "message": f"FactDefinition {key} unavailable"})
-        r = resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fd, effective_at=effective_at,
-                         known_seq=record_cutoff_seq, create_conflicts=persist)
-        if r["known"]:
-            facts[key] = {"known": True, "value": r["value"], "revision_id": r["revision_id"],
-                          "display": _display(fact_defs[key], r["value"])}
-            fact_inputs.append({"fact_definition": key, "fact_assertion_revision_id": r["revision_id"],
-                                "typed_value_hash": digest({"v": r["value"]}), "provenance_class": r["provenance_class"]})
-        else:
-            facts[key] = {"known": False, "reason": r["reason"]}
-            unknowns.append({"fact_definition": key, "reason_code": r["reason"]})
-
-    bundle = {"tenant_id": tenant_id, "subject_ref": {"type": subject.subject_type, "id": subject.subject_id},
-              "obligation_definition_id": odef.obligation_definition_id, "rule_version_id": rv.rule_version_id,
-              "rule_ast_hash": rv.ast_hash, "effective_at": effective_at, "record_cutoff_seq": record_cutoff_seq,
-              "fact_inputs": sorted(fact_inputs, key=lambda x: x["fact_definition"]),
-              "unknown_facts": sorted(unknowns, key=lambda x: x["fact_definition"]),
-              "evaluator_build": codes.EVALUATOR_BUILD}
+    facts, bundle = _freeze_inputs(db, tenant_id=tenant_id, subject=subject, odef=odef, rv=rv, effective_at=effective_at,
+                                   record_cutoff_seq=record_cutoff_seq, fact_defs=fact_defs, create_conflicts=persist)
     bundle_hash = digest(bundle)  # unchanged contract: the frozen bundle and its hash are not affected by the key below
     eval_key = evaluation_key(bundle)
-    try:
-        out = rules.evaluate(rv.canonical_ast, facts, {k: v["data_type"] for k, v in fact_defs.items()},
-                             sets, {"effective_at": legal_day.isoformat()})
-    except rules.RuleResourceLimitError as e:  # the evaluator's own guard (RUL-REQ-029); same refusal as above
-        raise resource_limit_refusal(rv.rule_version_id, e.violations) from None
-    except rules.RuleError as e:  # invariant breach is an infrastructure/content error, never UNCERTAIN
-        refusal = HTTPException(500, {"error": e.code, "message": e.message, "node_id": e.node_id})
-        # The hash of the inputs frozen before the refusal (not part of the response): a read-only replay compares it
-        # with the record, so a refusal by another evaluator build is told apart from altered historical inputs.
-        refusal.input_bundle_hash = bundle_hash
-        raise refusal from e
+    out = _run_rule(db, rv, facts, fact_defs, legal_day, bundle_hash)
 
     if not persist:
         return {"outcome": out["outcome"], "trace": out["trace"], "missing_facts": out["missing_facts"],
@@ -353,12 +442,14 @@ def evaluate(db: Session, *, tenant_id: str, subject: Subject, odef: ObligationD
         non_material_unknowns=out["non_material_unknowns"], trigger=trigger, requested_by=actor_id, record_seq=seq)
     db.add(ev)
     db.flush()
-    emit(db, event_type="applicability.evaluated", aggregate_type="ApplicabilityEvaluation",
-         aggregate_id=ev.evaluation_id, tenant_id=tenant_id, entity_id=subject.entity_id, record_seq=seq,
-         payload={"subject_ref": bundle["subject_ref"], "obligation_definition_id": odef.obligation_definition_id,
-                  "outcome": ev.outcome, "rule_version_id": rv.rule_version_id, "effective_at": effective_at,
-                  "trigger": trigger})
-    _derive(db, ev, subject, odef, seq, actor_id)
+    event = emit(db, event_type="applicability.evaluated", aggregate_type="ApplicabilityEvaluation",
+                 aggregate_id=ev.evaluation_id, tenant_id=tenant_id, entity_id=subject.entity_id, record_seq=seq,
+                 payload={"evaluation_id": ev.evaluation_id, "subject_ref": bundle["subject_ref"],
+                          "obligation_definition_id": odef.obligation_definition_id, "outcome": ev.outcome,
+                          "rule_version_id": rv.rule_version_id, "effective_at": effective_at, "trigger": trigger,
+                          "input_bundle_hash": bundle_hash})
+    with caused_by(db, event.event_id):
+        _derive(db, ev, subject, odef, seq, actor_id)
     return ev
 
 
@@ -470,20 +561,22 @@ def _derive(db: Session, ev: ApplicabilityEvaluation, subject: Subject, odef: Ob
             # flags nor raises requests against the current decision (TIM-REQ-007; APP §10 "no silent rewrite").
             return
     if ev.outcome == "UNCERTAIN":
-        _fact_requests(db, ev, subject, odef)
+        requested = _fact_requests(db, ev, subject, odef)
         if cur and cur.state == "ADOPTED":
             _flag_review(db, cur, ev, seq, actor_id, "New evaluation is UNCERTAIN against adopted determination.")
         emit(db, event_type="applicability.uncertain_raised", aggregate_type="ApplicabilityEvaluation",
-             aggregate_id=ev.evaluation_id, tenant_id=ev.tenant_id, record_seq=seq,
-             payload={"missing_facts": ev.missing_facts})
+             aggregate_id=ev.evaluation_id, tenant_id=ev.tenant_id, entity_id=ev.entity_id, record_seq=seq,
+             payload={"evaluation_id": ev.evaluation_id, "missing_facts": ev.missing_facts, "fact_request_ids": requested})
         return
     if cur is None:
         rev = _new_det_revision(db, None, tenant_id=ev.tenant_id, subject_id=subject.subject_id,
                                 odef_id=odef.obligation_definition_id, evaluation=ev, state="PROPOSED", seq=seq,
                                 actor_id=actor_id)
         emit(db, event_type="determination.proposed", aggregate_type="ApplicabilityDetermination",
-             aggregate_id=rev.lineage_id, tenant_id=ev.tenant_id, record_seq=seq,
-             payload={"evaluation_id": ev.evaluation_id, "outcome": ev.outcome, "material": odef.material})
+             aggregate_id=rev.lineage_id, tenant_id=ev.tenant_id, entity_id=ev.entity_id, record_seq=seq,
+             payload={"determination_revision_id": rev.revision_id, "evaluation_id": ev.evaluation_id,
+                      "subject_id": subject.subject_id, "obligation_definition_id": odef.obligation_definition_id,
+                      "outcome": ev.outcome, "material": odef.material})
         return
     if cur.state in ("PROPOSED", "IN_REVIEW", "REJECTED"):
         _new_det_revision(db, cur, tenant_id=ev.tenant_id, subject_id=subject.subject_id,
@@ -495,12 +588,40 @@ def _derive(db: Session, ev: ApplicabilityEvaluation, subject: Subject, odef: Ob
                      f"New evaluation outcome {ev.outcome} differs from adopted {cur.outcome}.")
     if ev.outcome != cur.outcome:
         emit(db, event_type="applicability.changed", aggregate_type="ApplicabilityEvaluation",
-             aggregate_id=ev.evaluation_id, tenant_id=ev.tenant_id, record_seq=seq,
-             payload={"prior_evaluation_id": cur.evaluation_id, "prior_outcome": cur.outcome, "new_outcome": ev.outcome})
+             aggregate_id=ev.evaluation_id, tenant_id=ev.tenant_id, entity_id=ev.entity_id, record_seq=seq,
+             payload={"prior_evaluation_id": cur.evaluation_id, "new_evaluation_id": ev.evaluation_id,
+                      "prior_outcome": cur.outcome, "new_outcome": ev.outcome, "trigger": ev.trigger})
+
+
+def _finding(ev: ApplicabilityEvaluation) -> tuple:
+    """What an evaluation found, whenever it was made: its outcome, the rule and the facts that gave it (the values, not
+    the revisions that hold them)."""
+    b = ev.input_bundle or {}
+    return (ev.outcome, ev.rule_version_id,
+            {f["fact_definition"]: f["typed_value_hash"] for f in b.get("fact_inputs") or []},
+            {u["fact_definition"]: u["reason_code"] for u in b.get("unknown_facts") or []})
+
+
+def _covering_review(db: Session, cur: ApplicabilityDetermination, ev: ApplicabilityEvaluation) -> Issue | None:
+    """The active review issue of this determination that already reports what ``ev`` found (ZA-WRK-001 §17 "Link to
+    existing issue/workflow when exact control/scope/root cause already active"). An issue that has ended covers nothing."""
+    from .governance import TERMINAL_ISSUE_STATES
+    for issue, raised_by in db.execute(select(Issue, ApplicabilityEvaluation).join(
+            ApplicabilityEvaluation, ApplicabilityEvaluation.evaluation_id == Issue.source_ref_id).where(
+            Issue.tenant_id == cur.tenant_id, ApplicabilityEvaluation.tenant_id == cur.tenant_id,
+            Issue.issue_type == "DETERMINATION_REVIEW", Issue.dedupe_key.startswith(f"detreview:{cur.lineage_id}:"),
+            Issue.state.notin_(sorted(TERMINAL_ISSUE_STATES))).order_by(Issue.created_at, Issue.issue_id)):
+        if _finding(raised_by) == _finding(ev):
+            return issue
+    return None
 
 
 def _flag_review(db, cur, ev, seq, actor_id, reason):
-    if cur.needs_review and cur.review_reason == reason:
+    covering = _covering_review(db, cur, ev) if cur.needs_review else None
+    if covering is not None:  # under review for this already: nothing new to flag (as governance.raise_control_issue)
+        audit(db, action="issue.evaluation_linked", object_type="Issue", object_id=covering.issue_id, actor="system",
+              tenant_id=cur.tenant_id, new=covering.state, record_seq=seq,
+              reason=f"ApplicabilityEvaluation {ev.evaluation_id} ({ev.outcome}) is covered by this open issue")
         return
     rev = ApplicabilityDetermination(
         lineage_id=cur.lineage_id, tenant_id=cur.tenant_id, subject_id=cur.subject_id,
@@ -521,7 +642,9 @@ def _flag_review(db, cur, ev, seq, actor_id, reason):
     record_issue_created(db, issue=iss, actor_id="system", reason=rev.review_reason)
 
 
-def _fact_requests(db: Session, ev, subject, odef):
+def _fact_requests(db: Session, ev, subject, odef) -> list[str]:
+    """Open, or link the evaluation to, the request for each material fact it lacks; the IDs of those requests."""
+    ids = []
     fds = {fd.key: fd for fd in db.execute(select(FactDefinition)).scalars()}
     reasons = {u["fact_definition"]: u["reason_code"] for u in ev.input_bundle.get("unknown_facts", [])}
     for key in ev.missing_facts:
@@ -535,14 +658,22 @@ def _fact_requests(db: Session, ev, subject, odef):
         if fr:
             if ev.evaluation_id not in fr.linked_evaluation_ids:
                 fr.linked_evaluation_ids = fr.linked_evaluation_ids + [ev.evaluation_id]
+            ids.append(fr.request_id)
             continue
         days = 10 if odef.material else 30
-        db.add(FactRequest(tenant_id=ev.tenant_id, subject_id=holder.subject_id, fact_definition_id=fd.fact_definition_id,
-                           reason_code=reasons.get(key, "MISSING_REQUIRED_FACT"), owner_role=fd.owner_role,
-                           due_at=datetime.now(timezone.utc) + timedelta(days=days),
-                           linked_evaluation_ids=[ev.evaluation_id]))
-        emit(db, event_type="fact.requested", aggregate_type="FactRequest", aggregate_id=holder.subject_id,
-             tenant_id=ev.tenant_id, payload={"fact_definition": key, "reason_code": reasons.get(key)})
+        fr = FactRequest(tenant_id=ev.tenant_id, subject_id=holder.subject_id, fact_definition_id=fd.fact_definition_id,
+                         reason_code=reasons.get(key, "MISSING_REQUIRED_FACT"), owner_role=fd.owner_role,
+                         due_at=datetime.now(timezone.utc) + timedelta(days=days),
+                         linked_evaluation_ids=[ev.evaluation_id])
+        db.add(fr)
+        db.flush()  # assigns the request's ID
+        ids.append(fr.request_id)
+        # APP §12 minimum payload: "FactRequest ID, subject, FactDefinition, due_at, reason code"
+        emit(db, event_type="fact.requested", aggregate_type="FactRequest", aggregate_id=fr.request_id,
+             tenant_id=ev.tenant_id, entity_id=holder.entity_id,
+             payload={"fact_request_id": fr.request_id, "subject_id": holder.subject_id, "fact_definition": key,
+                      "due_at": fr.due_at, "reason_code": reasons.get(key)})
+    return ids
 
 
 # ZA-GLS-001 §05 "Determination workflow" transition rules, for the two attestation decisions:
@@ -599,18 +730,27 @@ def as_committed(response: dict) -> dict:
 
 
 def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, authority_basis: str,
-           reason: str | None = None, expected_revision_id: str | None = None,
-           expected_evaluation_id: str | None = None, idempotency_key: str | None = None) -> dict:
+           expected_revision_id: str, expected_evaluation_id: str, reason: str | None = None,
+           idempotency_key: str | None = None) -> dict:
     """Customer adoption / rejection (FR-APP-004, INV-01, DOM-INV-03/04) of the exact current determination revision.
 
-    `expected_revision_id` / `expected_evaluation_id`: the revision the attestor reviewed and the evaluation it is based
-    on. When given, a decision on anything else is refused (409) instead of being applied to a newer state: APP §12
-    "Adopt/reject exact determination revision"; APP §16 "stale/superseded revision cannot be silently attested".
+    `expected_revision_id` / `expected_evaluation_id` (both required): the determination revision the attestor reviewed
+    and the evaluation the decision rests on. APP §12 "Adopt/reject exact determination revision"; APP §13 "exact
+    determination revision"; APP §16 "stale/superseded revision cannot be silently attested"; the APP §09 statement
+    names the evaluation. A missing or blank pin is refused (422) and never replaced by the current state; a decision on
+    any other revision or evaluation is refused (409) instead of being applied to a newer state. The evaluation a
+    revision rests on is its own, except for an ADOPTED revision flagged for review, which is re-decided on the latest
+    evaluation of its subject and obligation definition (the one that flagged it, or a newer one).
 
     `idempotency_key` (optional; engines/idempotency.py, ZA-API-001 §08): a retry of a committed attestation with the same
     key and request returns that attestation's result and writes nothing; the key with another request is 409."""
     ctx.require_human("Determination adoption")
     ctx.require("attest")
+    missing = [name for name, pin in (("revision_id", expected_revision_id), ("evaluation_id", expected_evaluation_id))
+               if not isinstance(pin, str) or not pin.strip()]
+    if missing:  # before the idempotency lookup and any read: such a request names nothing to attest
+        raise HTTPException(422, f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} required (APP §12/§13: "
+                                 f"the exact determination revision and the evaluation the decision rests on)")
     request = {"determination_lineage_id": determination_lineage_id, "decision": decision,
                "authority_basis": (authority_basis or "").strip(), "reason": (reason or "").strip() or None,
                "revision_id": expected_revision_id, "evaluation_id": expected_evaluation_id}
@@ -654,7 +794,7 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
     state = "ADOPTED_REVIEW" if cur.state == "ADOPTED" else cur.state
     if state not in ATTESTABLE[decision]:
         raise _transition_refused(state, decision)
-    if expected_revision_id is not None and expected_revision_id != cur.revision_id:
+    if expected_revision_id != cur.revision_id:
         raise HTTPException(409, {"error": "STALE_DETERMINATION_REVISION", "current_revision_id": cur.revision_id,
                                   "message": "The determination changed after it was reviewed; review the current "
                                              "revision before attesting."})
@@ -666,7 +806,7 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
         # stale-revision protection: the backing evaluation must be the latest for this subject/definition
         if latest and latest.evaluation_id != ev.evaluation_id:
             raise HTTPException(409, "A newer evaluation exists; re-review before attesting")
-    if expected_evaluation_id is not None and expected_evaluation_id != ev.evaluation_id:
+    if expected_evaluation_id != ev.evaluation_id:
         raise HTTPException(409, {"error": "STALE_EVALUATION", "evaluation_id": ev.evaluation_id,
                                   "message": "The decision would rest on a different evaluation than the one reviewed."})
     if ev.outcome == "UNCERTAIN":
@@ -696,16 +836,19 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
           actor=ctx.actor, tenant_id=ctx.tenant, prior=cur.state, new=new_state, reason=reason, record_seq=seq)
     obligation = closed = None
     if new_state == "ADOPTED":
-        if ev.outcome == "APPLIES":
-            obligation = _activate_obligation(db, rev, att, subject, odef, seq, ctx.actor.actor_id)
-        else:
-            closed = _close_obligation(db, ctx.tenant, subject.subject_id, odef.obligation_definition_id, seq,
-                                       rev.valid_from, closing_determination=rev, closing_attestation=att)
+        decision_event = new_id()  # of determination.adopted below, which names the obligation written before it
+        with caused_by(db, decision_event):
+            if ev.outcome == "APPLIES":
+                obligation = _activate_obligation(db, rev, att, subject, odef, seq, ctx.actor.actor_id)
+            else:
+                closed = _close_obligation(db, ctx.tenant, subject.subject_id, odef.obligation_definition_id, seq,
+                                           rev.valid_from, closing_determination=rev, closing_attestation=att)
         # ZA-EVT-001 / APP §12 minimum payload: "determination revision, attestation ID, actor, authority basis,
         # resulting obligation instance ID if applicable".
         resulting = obligation or closed
-        emit(db, event_type="determination.adopted", aggregate_type="ApplicabilityDetermination",
-             aggregate_id=rev.lineage_id, tenant_id=ctx.tenant, actor=ctx.actor_ref(), record_seq=seq,
+        emit(db, event_type="determination.adopted", aggregate_type="ApplicabilityDetermination", event_id=decision_event,
+             aggregate_id=rev.lineage_id, tenant_id=ctx.tenant, entity_id=subject.entity_id, actor=ctx.actor_ref(),
+             record_seq=seq,
              payload={"determination_revision_id": rev.revision_id, "attestation_id": att.attestation_id,
                       "authority_basis": authority_basis, "outcome": ev.outcome, "evaluation_id": ev.evaluation_id,
                       "obligation_lineage_id": resulting.lineage_id if resulting else None,
@@ -713,7 +856,8 @@ def attest(db: Session, *, ctx, determination_lineage_id: str, decision: str, au
     else:
         # ZA-EVT-001 "determination.rejected: Authorized customer rejected proposed determination."
         emit(db, event_type="determination.rejected", aggregate_type="ApplicabilityDetermination",
-             aggregate_id=rev.lineage_id, tenant_id=ctx.tenant, actor=ctx.actor_ref(), record_seq=seq,
+             aggregate_id=rev.lineage_id, tenant_id=ctx.tenant, entity_id=subject.entity_id, actor=ctx.actor_ref(),
+             record_seq=seq,
              payload={"determination_revision_id": rev.revision_id, "attestation_id": att.attestation_id,
                       "authority_basis": authority_basis, "outcome": ev.outcome, "evaluation_id": ev.evaluation_id})
     idempotency.remember(db, tenant_id=ctx.tenant, operation=ATTEST_OPERATION, key=idempotency_key, request=request,
@@ -729,6 +873,17 @@ def _close_obligation(db, tenant_id, subject_id, odef_id, seq, at, *, closing_de
     cur = current_obligation_for_scope(db, tenant_id, subject_id, odef_id)
     if not (cur and cur.lifecycle == "ADOPTED"):
         return None
+    if ensure_utc(at) <= ensure_utc(cur.valid_from):
+        # TIM-REQ-002: the CLOSED revision would be [start, at), empty or inverted. ZA-APP-001 §11 C step 6 does not yet
+        # specify the valid-time policy for a closure dated at or before the obligation's start, so it is refused and
+        # the caller's transaction writes nothing. A future valid-time policy may replace this refusal; no history is
+        # rewritten either way.
+        raise HTTPException(409, {
+            "error": "CLOSURE_PRECEDES_OBLIGATION_START", "obligation_revision_id": cur.revision_id,
+            "obligation_valid_from": utc_instants(cur.valid_from),  # UTC instants with "Z" (ZA-API-001 §03)
+            "closing_valid_from": utc_instants(at),
+            "message": "This determination would close the obligation at or before the date it starts. How such a "
+                       "closure is recorded is not yet decided (ZA-APP-001 §11 C step 6), so it was not recorded."})
     cur.record_to_seq = seq
     closed = ObligationInstance(lineage_id=cur.lineage_id, tenant_id=tenant_id, entity_id=cur.entity_id,
                                 subject_id=subject_id, obligation_definition_id=odef_id,
@@ -802,7 +957,11 @@ def _activate_obligation(db, det, att, subject, odef, seq, actor_id) -> Obligati
     db.flush()
     emit(db, event_type="obligation.adopted", aggregate_type="ObligationInstance", aggregate_id=lineage,
          tenant_id=det.tenant_id, entity_id=subject.entity_id, record_seq=seq,
-         payload={"obligation_definition": odef.key, "subject_id": subject.subject_id})
+         payload={"obligation_definition": odef.key, "subject_id": subject.subject_id,
+                  "obligation_revision_id": oi.revision_id, "prior_revision_id": cur.revision_id if cur else None,
+                  "prior_lifecycle": cur.lifecycle if cur else None, "lifecycle": oi.lifecycle,
+                  "valid_from": oi.valid_from, "determination_revision_id": det.revision_id,
+                  "attestation_id": att.attestation_id})
     return oi
 
 
@@ -850,6 +1009,7 @@ def reevaluate_for_fact(db: Session, *, tenant_id: str, holder: Subject, fd: Fac
     fact_impact_plan the caller computed and locked before writing the fact; without it the plan is computed and locked
     here, which is only safe in a transaction that has not yet taken the record sequence."""
     results = []
+    failed: set[tuple[str, str]] = set()  # (subject, definition) scopes whose re-run was refused
     if plan is None:
         plan = fact_impact_plan(db, tenant_id=tenant_id, holder=holder, fd=fd)
         lock_fact_impact(db, tenant_id, plan)
@@ -867,14 +1027,60 @@ def reevaluate_for_fact(db: Session, *, tenant_id: str, holder: Subject, fd: Fac
             results.append({"subject": s.display_name, "obligation": od.key, "outcome": ev.outcome})
         except HTTPException as e:
             results.append({"subject": s.display_name, "obligation": od.key, "error": e.detail})
-    # resolve fact requests satisfied by new knowledge
+            failed.add((s.subject_id, od.obligation_definition_id))
+    # Resolve the fact requests this write satisfies (ZA-APP-001 §11 B step 6 "Resolve FactRequest if requirement
+    # satisfied"), and only those: a request another linked evaluation still needs stays actionable (APP-REQ-010).
+    # A request one of whose linked evaluations this write failed to re-run is not resolved either: its note would say
+    # "linked evaluations re-run" (§11 B output "FRQ-1 RESOLVED + AE2": the resolution comes with the re-run). It stays
+    # OPEN / IN_PROGRESS, unchanged, and the failure is reported in this write's response.
+    from ..platform import current_watermark
+    known_seq = current_watermark(db)["record_seq"]  # this transaction's: the fact just written and the re-runs above
     for fr in db.execute(select(FactRequest).where(FactRequest.tenant_id == tenant_id,
                                                    FactRequest.subject_id == holder.subject_id,
                                                    FactRequest.fact_definition_id == fd.fact_definition_id,
                                                    FactRequest.status.in_(["OPEN", "IN_PROGRESS"]))).scalars():
-        fr.status = "RESOLVED"
-        fr.resolution = "Resolved by recorded FactAssertion; linked evaluations re-run."
+        if _request_satisfied(db, tenant_id, fr, fd, known_seq) and not _linked_rerun_failed(db, tenant_id, fr, failed):
+            fr.status = "RESOLVED"
+            fr.resolution = "Resolved by recorded FactAssertion; linked evaluations re-run."
     return results
+
+
+def _linked_rerun_failed(db: Session, tenant_id: str, fr: FactRequest, failed: set[tuple[str, str]]) -> bool:
+    """Whether the re-run of a scope (subject, obligation definition) of an evaluation `fr` links was refused by this
+    fact write. A refused re-run of a scope the request does not link does not concern it. Read-only."""
+    if not failed:
+        return False
+    linked = sorted({str(i) for i in (fr.linked_evaluation_ids or [])})
+    E = ApplicabilityEvaluation
+    return any(tuple(scope) in failed for scope in db.execute(
+        select(E.subject_id, E.obligation_definition_id).where(E.tenant_id == tenant_id, E.evaluation_id.in_(linked))))
+
+
+def _request_satisfied(db: Session, tenant_id: str, fr: FactRequest, fd: FactDefinition, known_seq: int) -> bool:
+    """Whether `fr` is satisfied: the fact is known (facts.resolve_fact, ZA-APP-001 §04: one admissible, unexpired,
+    agreeing value) at `known_seq` for the subject and effective date of every evaluation the request links (§08: the
+    request serves their valid-time need). A link that cannot be found in the organisation cannot be shown satisfied,
+    and neither can a request with no links. No conflict record is created; nothing is written. This is the resolution
+    the fact-request view shows for each linked evaluation (GET /fact-requests/{id}, current_resolution).
+
+    This is the "known where needed" reading of §11 B step 6 ("Resolve FactRequest if requirement satisfied") adopted
+    for APP-REQ-010."""
+    linked = sorted({str(i) for i in (fr.linked_evaluation_ids or [])})
+    if not linked:
+        return False
+    E = ApplicabilityEvaluation
+    needs = db.execute(select(E.subject_id, E.effective_at).where(E.tenant_id == tenant_id,
+                                                                    E.evaluation_id.in_(linked))).all()
+    if len(needs) != len(linked):
+        return False
+    subjects = {s.subject_id: s for s in db.execute(select(Subject).where(
+        Subject.tenant_id == tenant_id, Subject.subject_id.in_(sorted({sid for sid, _ in needs})))).scalars()}
+    for sid, at in sorted({(sid, ensure_utc(at)) for sid, at in needs}):
+        subject = subjects.get(sid)
+        if subject is None or not resolve_fact(db, tenant_id=tenant_id, subject=subject, fd=fd, effective_at=at,
+                                               known_seq=known_seq, create_conflicts=False)["known"]:
+            return False
+    return True
 
 
 def _consumed(ev: ApplicabilityEvaluation, fact_key: str) -> dict | None:

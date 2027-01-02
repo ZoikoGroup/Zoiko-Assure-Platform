@@ -89,7 +89,19 @@ def _has_version_table(pg, schema):
 # Columns that revisions after the 0002 baseline added to app/models.py. The old start-up never created them, so the
 # legacy schema below drops them again after create_all. Every later model change must be listed here with its revision;
 # an unlisted one still fails the baseline comparison.
-POST_BASELINE_COLUMNS = {("auth_session", "token_hash"): "0006"}
+POST_BASELINE_COLUMNS = {("auth_session", "token_hash"): "0006", ("org_actor", "status"): "0015",
+                         ("auth_session", "step_up_at"): "0016", ("org_actor", "job_title"): "0018",
+                         ("org_tenant", "website"): "0019", ("org_tenant", "industry"): "0019",
+                         ("org_tenant", "size_band"): "0019", ("org_tenant", "business_phone"): "0019",
+                         ("org_tenant", "business_address"): "0019"}
+# Indexes that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
+POST_BASELINE_INDEXES = {("org_actor", "uq_org_actor_email_lower"): "0014",
+                         ("assurance_obligation_instance_revision", "ix_obligation_instance_subject"): "0025",
+                         ("evidence_source_run", "ix_source_run_installation_started"): "0025",
+                         ("assurance_control_evaluation", "ix_control_evaluation_digest"): "0025",
+                         ("platform_audit_event", "ix_audit_event_tenant_seq"): "0025",
+                         ("applicability_determination_revision", "ix_determination_current"): "0025",
+                         ("evidence_ledger_checkpoint", "ix_ledger_checkpoint_tenant"): "0025"}
 POST_BASELINE_TABLES = {
     "assurance_exception_event": "0008",
     "assurance_compensation_event": "0008",
@@ -101,6 +113,17 @@ POST_BASELINE_TABLES = {
     "iam_role_assignment_event": "0009",
     "ai_authority_grant_event": "0011",
     "integration_connector_certification_event": "0012",
+    "auth_webauthn_credential": "0016",
+    "auth_webauthn_challenge": "0016",
+    "auth_enrolment_code": "0017",
+    "auth_recovery_request": "0017",
+    "auth_registration": "0018",
+    "auth_token": "0018",
+    "auth_identity": "0018",
+    "auth_federation_flow": "0018",
+    "org_admin_appointment": "0020",
+    "platform_registry_retry": "0022",
+    "org_invitation": "0024",
 }
 # Constraints that revisions after the baseline added to tables the old start-up created (dropped from the legacy schema).
 POST_BASELINE_CONSTRAINTS = {
@@ -132,6 +155,8 @@ def _legacy_startup(pg, schema):
             c.exec_driver_sql(f'ALTER TABLE "{schema}".{table} DROP COLUMN {column}')
         for table, constraint in POST_BASELINE_CONSTRAINTS:
             c.exec_driver_sql(f'ALTER TABLE "{schema}".{table} DROP CONSTRAINT {constraint}')
+        for _table, index in POST_BASELINE_INDEXES:
+            c.exec_driver_sql(f'DROP INDEX "{schema}".{index}')
         with c.connection.cursor() as cur:
             cur.execute(rls.replace("SCHEMA public", f'SCHEMA "{schema}"'))
 

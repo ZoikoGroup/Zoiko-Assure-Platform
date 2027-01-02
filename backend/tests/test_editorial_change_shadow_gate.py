@@ -1,9 +1,11 @@
-"""An EDITORIAL_METADATA release skips the shadow impact only if it leaves the executable artifact unchanged.
+"""A release skips the shadow impact only if it leaves the executable artifact unchanged, whatever class it declares.
 
 Controlling text:
   * ZA-RUL-001 §14 EDITORIAL_METADATA: "Label/help text typo with no executable/source interpretation change" — "only
     if executable artifact/hash unaffected"; §12 the executable artifact hash (rules.ast_hash: canonical AST, schema and
     operator-set versions, set hashes), stored on the RuleVersion and signed in the release manifest.
+  * ZA-RUL-001 §14 SOURCE_MAPPING: waived "only ... because result hash unchanged"; EXECUTABLE_NON_OUTCOME: "Equivalence
+    evidence", which no record holds, so a shadow impact is the evidence.
   * RUL-REQ-019 "Any executable outcome-affecting rule change MUST undergo shadow impact before publication where
     affected customer state exists"; RUL-REQ-020 publication fails closed; APP-REQ-013.
 
@@ -12,8 +14,9 @@ rule whose executable changed (here: its outcome) published with no shadow impac
 Pinned here: the exemption holds only when the release's executable artifact hash equals that of the version it
 supersedes (the latest version of the definition, named in the manifest); otherwise the existing "Shadow impact
 required before publication" refusal applies, nothing is written, and a shadow impact makes it publishable. A first
-release supersedes nothing, so it cannot be editorial. SOURCE_MAPPING and EXECUTABLE_NON_OUTCOME are not changed here
-(undefined "result hash"; risk-based shadow policy in tension with APP-REQ-013): their owners decide.
+release supersedes nothing, so it cannot be editorial. SOURCE_MAPPING and EXECUTABLE_NON_OUTCOME were exempt on their
+label alone, so an outcome change could be released under either; the same rule holds for them now (APP-REQ-013: rule
+changes MUST be shadow-evaluated before publication; RUL-REQ-020 fail closed).
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ AUTHOR, PEER, LEGAL, RELEASE = "actor-content-analyst", "actor-encoder", "actor-
 INSTR = f"ECS-{TAG.upper()}-REG"
 F = f"ecs{TAG}.flag"
 S: dict = {}
+WAIVED = ("EDITORIAL_METADATA", "SOURCE_MAPPING", "EXECUTABLE_NON_OUTCOME")  # rules.SHADOW_OPTIONAL_CHANGE_CLASSES
 
 
 def _ast(tag: str, value: bool, mapping: str) -> dict:
@@ -137,14 +141,16 @@ def world(client):
 
 
 # ------------------------------------------------------------------------------------------------------------ gate
-def test_an_outcome_change_labelled_editorial_needs_its_shadow_impact(client, world):
+@pytest.mark.parametrize("change_class", WAIVED)
+def test_an_outcome_change_under_another_label_needs_its_shadow_impact(client, world, change_class):
     from test_authorization import db_fingerprint
     odef = world["odef"]
-    did = _reviewed(client, _body(odef, False, "EDITORIAL_METADATA"))  # flips the outcome
+    in_force = _versions(odef)[-1]["canonical_ast"]["args"][1]["value"]
+    did = _reviewed(client, _body(odef, not in_force, change_class))  # flips the outcome
     before, count = db_fingerprint(), len(_versions(odef))
     r = _publish(client, did)
     assert r.status_code == 409 and "Shadow impact required before publication" in r.text, r.text
-    assert "EDITORIAL_METADATA" in r.json()["detail"]
+    assert change_class in r.json()["detail"]
     assert db_fingerprint() == before and len(_versions(odef)) == count  # nothing written
     # The refusal is the shadow requirement, not a new gate: with its shadow impact the same draft publishes.
     assert client.post(f"/api/rules/drafts/{did}/shadow", headers=H(RELEASE)).status_code == 200
@@ -153,10 +159,11 @@ def test_an_outcome_change_labelled_editorial_needs_its_shadow_impact(client, wo
     assert r.json()["content_release"]["shadow_summary"] is not None
 
 
-def test_an_editorial_release_with_the_same_executable_publishes_without_a_shadow_impact(client, world):
+@pytest.mark.parametrize("change_class", WAIVED)
+def test_a_release_with_the_same_executable_publishes_without_a_shadow_impact(client, world, change_class):
     odef = world["odef"]
     latest = _versions(odef)[-1]
-    did = _reviewed(client, _same_as(latest, "EDITORIAL_METADATA"))
+    did = _reviewed(client, _same_as(latest, change_class))
     r = _publish(client, did)
     assert r.status_code == 200, r.text
     assert r.json()["content_release"]["shadow_summary"] is None
@@ -164,24 +171,26 @@ def test_an_editorial_release_with_the_same_executable_publishes_without_a_shado
     assert new["version"] == latest["version"] + 1 and new["ast_hash"] == latest["ast_hash"]
 
 
-def test_the_baseline_is_the_version_superseded_not_an_earlier_one(client, world):
-    """The executable of version 1 differs from the latest version's: an editorial release reverting to it changes the
-    executable it supersedes, so it needs a shadow impact."""
+@pytest.mark.parametrize("change_class", WAIVED)
+def test_the_baseline_is_the_version_superseded_not_an_earlier_one(client, world, change_class):
+    """The executable of version 1 differs from the latest version's: a release reverting to it changes the executable
+    it supersedes, so it needs a shadow impact."""
     from test_authorization import db_fingerprint
     versions = _versions(world["odef"])
     first, latest = versions[0], versions[-1]
     assert first["ast_hash"] != latest["ast_hash"]
-    did = _reviewed(client, _same_as(first, "EDITORIAL_METADATA"))
+    did = _reviewed(client, _same_as(first, change_class))
     before = db_fingerprint()
     r = _publish(client, did)
     assert r.status_code == 409 and "Shadow impact required" in r.text, r.text
     assert db_fingerprint() == before
 
 
-def test_a_first_release_cannot_be_editorial(client, world):
+@pytest.mark.parametrize("change_class", WAIVED)
+def test_a_first_release_has_no_executable_to_leave_unchanged(client, world, change_class):
     from test_authorization import db_fingerprint
     odef = _odef(world["requirement"])  # no version to supersede
-    did = _reviewed(client, _body(odef, True, "EDITORIAL_METADATA"))
+    did = _reviewed(client, _body(odef, True, change_class))
     before = db_fingerprint()
     r = _publish(client, did)
     assert r.status_code == 409 and "Shadow impact required" in r.text, r.text

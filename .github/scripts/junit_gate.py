@@ -8,8 +8,11 @@ report and fails unless the run matches what the job is for:
   * any failure or error fails the gate, and so does an empty or missing report;
   * --require MODULE=N   at least N tests from MODULE ran and every one of them passed (none skipped);
   * --no-skips           any skipped test fails the gate;
-  * --allow-skip-reason  skips are tolerated only with exactly this reason (repeatable); any other skip fails.
+  * --allow-skip-reason  skips are tolerated only with exactly this reason (repeatable); any other skip fails;
+  * --collected FILE     every test ID that `pytest --collect-only -q` listed in FILE is in the report, and none was
+                         deselected: a floor counts tests, this names the ones that did not run.
 
+The summary JSON holds the ID and result of every test, and each --context NAME=VALUE (commit, database version, roles).
 It prints passed / failed / skipped / errors, appends them to the GitHub step summary, and can redact the
 passwords of database URLs held in named environment variables from the report before it is uploaded.
 Standard library only.
@@ -19,8 +22,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -40,6 +45,35 @@ def _cases(report: Path):
         reason = (kids.get("skipped").get("message") or "") if status == "skipped" else ""
         yield {"classname": case.get("classname") or "", "name": case.get("name") or "", "status": status,
                "reason": reason.strip()}
+
+
+def _node_id(case: dict) -> str:
+    """tests.test_x.TestY + test_z[1] -> tests/test_x.py::TestY::test_z[1], as pytest writes it."""
+    parts = case["classname"].split(".")
+    at = next((i for i, p in enumerate(parts) if p.startswith("test_")), len(parts) - 1)
+    return "::".join(["/".join(parts[:at + 1]) + ".py", *parts[at + 1:], case["name"]])
+
+
+def _masked(ids) -> Counter:
+    """How often each ID occurs, with the random token some fixtures put in a parameter (another in every process) masked."""
+    return Counter(re.sub(r"(?<![0-9A-Za-z])[0-9a-f]{6,8}(?![0-9A-Za-z])", "*", i) for i in ids)
+
+
+def _collection_problems(listing: Path, cases: list[dict]) -> list[str]:
+    if not listing.is_file():
+        return [f"no collection listing at {listing}"]
+    text = listing.read_text(encoding="utf-8")
+    wanted = _masked(line.strip() for line in text.splitlines() if ".py::" in line)
+    executed = _masked(_node_id(c) for c in cases)
+    problems = [] if wanted else ["the collection listing names no tests"]
+    if re.search(r"\d+ deselected", text):
+        problems.append("tests were deselected at collection")
+    missing = sorted(wanted - executed)
+    if missing:
+        problems.append(f"{len(missing)} collected test(s) did not run: {', '.join(missing[:5])}")
+    if executed - wanted:
+        problems.append(f"{len(executed - wanted)} test(s) ran that were not collected: {', '.join(sorted(executed - wanted)[:5])}")
+    return problems
 
 
 def _in_module(case: dict, module: str) -> bool:
@@ -76,6 +110,8 @@ def main() -> int:
     ap.add_argument("--allow-skip-reason", action="append", default=[])
     ap.add_argument("--redact-env", action="append", default=[], metavar="ENV_NAME")
     ap.add_argument("--summary-json", type=Path)
+    ap.add_argument("--collected", type=Path)
+    ap.add_argument("--context", action="append", default=[], metavar="NAME=VALUE")
     args = ap.parse_args()
 
     problems: list[str] = []
@@ -113,6 +149,9 @@ def main() -> int:
             problems.append(f"{len(unexpected)} test(s) skipped for an unexpected reason")
         skipped = unexpected
 
+    if args.collected:
+        problems += _collection_problems(args.collected, cases)
+
     required = []
     for spec in args.require:
         module, _, n = spec.partition("=")
@@ -147,6 +186,8 @@ def main() -> int:
         args.summary_json.parent.mkdir(parents=True, exist_ok=True)
         args.summary_json.write_text(json.dumps({"label": args.label, **counts, "gate": "FAIL" if problems else "PASS",
                                                  "problems": problems,
+                                                 "context": dict(c.partition("=")[::2] for c in args.context),
+                                                 "tests": {_node_id(c): c["status"] for c in cases},
                                                  "required": [{"module": m, "passed": ok, "ran": ran, "needed": w}
                                                               for m, ok, w, ran in required]}, indent=2),
                                      encoding="utf-8")

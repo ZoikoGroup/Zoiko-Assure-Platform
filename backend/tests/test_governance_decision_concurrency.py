@@ -56,8 +56,9 @@ def _exception(client) -> str:
 
 
 def _occurrence(client) -> str:
+    # Outside that period too, and in the past: an act that is still to come cannot be recorded as done (STA-REQ-006).
     r = client.post(f"/api/obligations/{_lineage()}/occurrences", headers=H(OWNER),
-                    json={"window_from": "2027-03-01T00:00:00Z", "due_at": "2027-03-31T00:00:00Z"})
+                    json={"window_from": "2025-03-01T00:00:00Z", "due_at": "2025-03-31T00:00:00Z"})
     assert r.status_code == 200, r.text
     return r.json()["occurrence_id"]
 
@@ -82,7 +83,7 @@ def _fulfil(db, actor, occurrence_id, evidence):
     from app.engines import governance
     from app.models import Actor
     return governance.fulfil_occurrence(db, TENANT, actor, db.get(Actor, actor), occurrence_id,
-                                        datetime(2027, 3, 20, tzinfo=timezone.utc), [evidence])
+                                        datetime(2025, 3, 20, tzinfo=timezone.utc), [evidence])
 
 
 def _records(object_id, audit_action, outbox_types) -> dict:
@@ -135,7 +136,7 @@ def test_a_fulfilment_on_a_stale_cached_row_re_reads_it_and_is_refused(client):
         assert cached.fulfilled_at is None
         stale.commit()
         r = client.post(f"/api/occurrences/{oid}/fulfil", headers=H(OWNER),
-                        json={"fulfilled_at": "2027-03-20T00:00:00Z", "evidence_ids": [ev]})
+                        json={"fulfilled_at": "2025-03-20T00:00:00Z", "evidence_ids": [ev]})
         assert r.status_code == 200, r.text
         with pytest.raises(HTTPException) as e:
             _fulfil(stale, OWNER, oid, ev)

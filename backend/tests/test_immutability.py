@@ -79,6 +79,43 @@ GUARDED = {  # columns a legitimate code path still writes in place; everything 
 }
 PROTECTED = IMMUTABLE | APPEND_ONLY | set(GUARDED)
 NO_RUNTIME_ACCESS = {"assure_context_key"}  # migration 0007: the context key pads; owner-only, no runtime privilege
+# Tables whose runtime writes are narrowed by column-level grants alone, with no guard trigger (their rows are not
+# records under DAT-REQ-011/039): the UPDATE columns granted, and whether DELETE is granted. Migration 0016 (SA5 BE-01,
+# SA1 BE-07 step-up; ZA-IAM-001 IAM-REQ-006): an enrolled security key's identifier, public key and owner never change
+# and the key is never deleted at runtime (only its signature counter and last use move); a challenge is spent once
+# (used_at) and spent challenges are cleared. Migration 0017 (BE-01 F1 enrolment security): a key can be revoked
+# (revoked_at, never cleared by the API); an enrolment code is used once (used_*) and never re-armed, revoked or deleted
+# at runtime (the operator command revokes); a recovery request records its decision only and is never deleted.
+COLUMN_GRANTED = {
+    "auth_webauthn_credential": ({"sign_count", "last_used_at", "revoked_at"}, False),
+    "auth_webauthn_challenge": ({"used_at"}, True),
+    "auth_enrolment_code": ({"used_at", "used_session_id", "used_credential_id"}, False),
+    "auth_recovery_request": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason"}, False),
+    # Migration 0018 (self-service registration and federated sign-in): a registration's id, email and creation time
+    # never change; a token is spent once (used_at); a federated identity's account, issuer and subject never change;
+    # a sign-in flow records its outcome only. Nothing is deleted at runtime.
+    # Migration 0019 (organisation review): the organisation details held until verification, and privacy acceptance.
+    "auth_registration": ({"display_name", "company_name", "job_title", "password_hash", "provider", "identity_issuer",
+                           "identity_subject", "terms_version", "terms_accepted_at", "updated_at", "email_verified_at",
+                           "failed_attempts", "locked_until", "completed_at", "actor_id", "organisation",
+                           "privacy_accepted_at"}, False),
+    "auth_token": ({"used_at"}, False),
+    "auth_identity": ({"last_used_at"}, False),
+    "auth_federation_flow": ({"callback_at", "outcome", "reason", "actor_id", "registration_id", "identity_issuer",
+                              "identity_subject", "identity_email", "handoff_hash", "handoff_expires_at", "exchanged_at",
+                              "link_ticket_hash", "linked_at"}, False),
+    # Migration 0020 (security review D1): an appointment request records its decision only (who, when, in which
+    # session, why, and the account an approval created); the request itself never changes and is never deleted.
+    "org_admin_appointment": ({"status", "decided_by", "decided_at", "decided_session_id", "decision_reason",
+                               "actor_id"}, False),
+    # Migration 0022 (SA5 BE-04, A13): a registry-write key never changes its key, operation or principal and is never
+    # deleted; only a key whose replay window has passed is taken over by its next request.
+    "platform_registry_retry": ({"request_hash", "result_ref", "response_status", "created_at", "expires_at"}, False),
+    # Migration 0024 (organisation invitations): who was invited, by whom, for which roles and why never changes; only
+    # the lifecycle does (a resend's new link and expiry, acceptance, revocation). Nothing is deleted at runtime.
+    "org_invitation": ({"status", "expires_at", "token_hash", "send_count", "last_sent_at", "last_sent_by",
+                        "accepted_at", "accepted_actor_id", "revoked_at", "revoked_by", "revoke_reason"}, False),
+}
 # Legitimate completion writes, and a write to a protected column of the same row, for the guarded tables.
 COMPLETION = {
     "evidence_source_run": ("lifecycle = 'COMPLETED', completed_at = now(), evidence_ids = CAST('[\"za-probe\"]' AS json)",
@@ -174,6 +211,11 @@ def _policy_mismatches(conn, schema: str) -> list[str]:
                 out.append(f"{t}: runtime role UPDATE columns {upd_cols}, DELETE {dele}; expected only {sorted(GUARDED[t])}")
             if guards.get("assure_forbid_mutation_except") != GUARDED[t]:
                 out.append(f"{t}: column guard trigger missing or wrong columns ({triggers or 'no triggers'})")
+        elif t in COLUMN_GRANTED:
+            cols, may_delete = COLUMN_GRANTED[t]
+            if upd or set(upd_cols) != cols or dele != may_delete:
+                out.append(f"{t}: runtime role UPDATE {upd} (columns {upd_cols}), DELETE {dele}; expected UPDATE on "
+                           f"{sorted(cols)} only and DELETE {may_delete}")
         elif not (upd and dele):
             out.append(f"{t}: unclassified table without UPDATE/DELETE; add it to the reviewed classification")
     return out

@@ -3,7 +3,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { api, describeDetail, useApi } from "@/lib/api";
 import { fmtDate } from "@/lib/format";
-import { Badge, Card, ErrorBox, Hash, Json, KV, LiveRegion, Notice, PageHeader, Table, useAction } from "@/components/ui";
+import { Badge, Card, ErrorBox, Hash, Json, KV, LiveRegion, Notice, PageHeader, ReasonList, Table, useAction } from "@/components/ui";
 import { RuleTrace } from "@/components/Trace";
 
 const SIDES = ["left", "right"] as const;
@@ -200,7 +200,7 @@ const raw = (v: unknown) => (v == null ? "—" : typeof v === "string" ? v : JSO
 function FactValue({ node }: { node?: any }) {
   if (!node) return <span className="text-xs text-slate-500">Not reached in this trace</span>;
   if (node.result === "UNKNOWN") {
-    return <span className="text-xs text-slate-600">Unknown{node.reason_code && <span className="mono ml-1 text-[11px] text-slate-500">{node.reason_code}</span>}</span>;
+    return <span className="text-xs text-slate-600">Unknown{node.reason_code && <span className="ml-1 text-[11px] text-slate-500"><ReasonList codes={[node.reason_code]} /></span>}</span>;
   }
   return (
     <span className="inline-flex flex-wrap items-center gap-1">

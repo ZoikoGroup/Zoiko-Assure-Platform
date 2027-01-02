@@ -6,10 +6,34 @@ COMPLIANT / NON_COMPLIANT code anywhere in this module (GLS-REQ-002).
 """
 from __future__ import annotations
 
+
+class ClientSafeValueError(ValueError):
+    """A ValueError whose message is approved for the API caller (security review I2). app/main.py ``value_error``
+    returns only this class's message to the client; any other ValueError gets a fixed message and a reference, and its
+    detail goes to the server log. Still a ValueError, so every existing ``except ValueError`` and
+    ``pytest.raises(ValueError)`` treats it exactly as before. Defined here, with no import, because this module is
+    part of the applicability evaluator's closure, which may load no other application module
+    (tests/test_applicability_evaluator_purity.py)."""
+
+
 DICTIONARY_VERSION = "ZA-GLS-001:1.0"
-ROLLUP_ENGINE_VERSION = "ZA-STA-001:rollup-1.0"
+ROLLUP_ENGINE_VERSION = "ZA-STA-001:rollup-1.2"
 EVALUATOR_BUILD = "za-applicability-evaluator:1.0.0"
-CONTROL_EVALUATOR_VERSION = "ZA-STA-001:control-eval-1.0"
+CONTROL_EVALUATOR_VERSION = "ZA-STA-001:control-eval-1.2"
+# The earlier roll-up engines this runtime can still run, each with the control evaluator it used: a stored snapshot is
+# reproduced by the rules it was computed with (TIM-REQ-015), never by newer ones. Each change names the versions it does
+# not apply to, so that adding a version never changes what an earlier one answers.
+# What 1.1 changed (28 December 2026):
+#   * a closed obligation stays in the assurance of the periods in which it applied (assurance.applicable_ranges);
+#   * a test run proves its window only where its evidence covers it (assurance.evaluate_control).
+# What 1.2 changed (29 December 2026, ASR-01), only admissible proof counts:
+#   * evidence whose latest integrity check failed is INVALID and proves nothing (STA §14, EVD §16);
+#   * the evidence of an occurrence's fulfilment has to be admissible as a test's has (STA §13, STA-REQ-006), its reasons
+#     are reported and it is a dependency; an act dated after the evaluation is not done yet;
+#   * where automation is REQUIRED, manual evidence covers no part of the period (STA §05, STA-REQ-025).
+ROLLUP_1_0, ROLLUP_1_1 = "ZA-STA-001:rollup-1.0", "ZA-STA-001:rollup-1.1"
+CONTROL_EVAL_1_0, CONTROL_EVAL_1_1 = "ZA-STA-001:control-eval-1.0", "ZA-STA-001:control-eval-1.1"
+EARLIER_ROLLUP_ENGINES = {ROLLUP_1_0: CONTROL_EVAL_1_0, ROLLUP_1_1: CONTROL_EVAL_1_1}
 IPE_ENGINE_VERSION = "ZA-IPE-001:engine-1.0"
 RULE_SCHEMA_VERSION = "1.0"
 OPERATOR_SET_VERSION = "1.0"
@@ -177,9 +201,18 @@ ACTOR_TYPES = ["HUMAN", "SERVICE", "AGENT", "SIGNED_CONTENT", "EXTERNAL_AUDITOR"
 
 
 def assert_code(dimension: str, code: str) -> str:
-    """Reject undeclared controlled codes (GLS-REQ-001)."""
+    """Reject undeclared controlled codes (GLS-REQ-001). The refusal names only the dimension and the refused code, so
+    the API may show it to the caller (ClientSafeValueError)."""
     if code not in DIMENSIONS[dimension]:
-        raise ValueError(f"Undeclared {dimension} code: {code}")
+        raise ClientSafeValueError(f"Undeclared {dimension} code: {code}")
+    return code
+
+
+def assert_reason_code(code: str) -> str:
+    """Reject reason codes the dictionary does not define (GLS-REQ-008, §08: REASON_CODES). Exact, case-sensitive
+    membership, as assert_code: nothing is trimmed, upper-cased or replaced."""
+    if code not in REASON_CODES:
+        raise ClientSafeValueError(f"Undeclared reason code: {code}")
     return code
 
 
